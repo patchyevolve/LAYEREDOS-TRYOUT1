@@ -596,6 +596,11 @@ static void xhci_dev_service(void) {
                                     (xhci_op_r32(XHCI_OP_PORTSC(
                                         xhci.dev_port)) >> 10) & 0xF);
                 xhci_setup_ep0_ctx(xhci.ictx_virt);
+                if (smp_cpu_id() != 0) {
+                    /* Non-BSP CPU: skip ADDRESS_DEVICE, let BSP handle it */
+                    xhci.dev_state = XHCI_DEV_NONE;
+                    break;
+                }
                 xhci_post_cmd(CR_ADDRESS_DEVICE, xhci.dev_slot, xhci.ictx_phys);
                 xhci.dev_state = XHCI_DEV_ADDRESS;
                 kprintf("[XHCI] slot %u enabled, addressing device\n",
