@@ -4,6 +4,7 @@
 #include "hal.h"
 #include "pmm.h"
 #include "sched.h"
+#include "sync.h"
 #include "keyboard.h"
 
 #define XHCI_MMIO_SIZE   0x4000
@@ -182,6 +183,8 @@ static struct {
     uint32_t status;
 } xhci;
 
+static spinlock_t xhci_cmd_lock = { .name = "xhci_cmd" };
+
 static inline uint32_t xhci_r32(uint64_t off) {
     return *(volatile uint32_t*)(xhci.bar + off);
 }
@@ -225,6 +228,8 @@ static uint32_t xhci_trb_type(const xhci_trb_t* t) {
 static void xhci_drain_events(void);
 
 static void xhci_post_cmd(uint32_t type, uint32_t slotid, uint64_t param) {
+    cpu_flags_t flags;
+    spinlock_acquire(&xhci_cmd_lock, &flags);
     xhci_trb_write(xhci.cr_virt, xhci.cr_enq, param, 0,
                    (slotid << XHCI_TRB_SLOTID_SHIFT) |
                    ((type & XHCI_TRB_TYPE_MASK) << XHCI_TRB_TYPE_SHIFT) |
@@ -236,6 +241,7 @@ static void xhci_post_cmd(uint32_t type, uint32_t slotid, uint64_t param) {
     xhci.cmd_done = 0;
     asm volatile("sfence" ::: "memory");
     xhci_w32(xhci.dboff, 0);
+    spinlock_release(&xhci_cmd_lock, flags);
 }
 
 static void xhci_ring_ep1_doorbell(void) {
@@ -377,41 +383,9 @@ static void xhci_handle_event(const xhci_trb_t* t) {
         xhci.cmd_ok = (ccode == XHCI_CC_SUCCESS);
         xhci.cmd_slot = t->control >> XHCI_TRB_SLOTID_SHIFT;
         if (!xhci.cmd_ok) {
-            volatile xhci_trb_t* er = (volatile xhci_trb_t*)xhci.er_virt;
             kprintf("[XHCI] command completion error: ccode=%u slot=%u "
                     "param=%x (er_deq=%u)\n", ccode, xhci.cmd_slot,
                     (uint32_t)t->parameter, xhci.er_deq);
-             er0 st=%x p=%x ctl=%x | er1 st=%x p=%x "
-                    "ctl=%x | er2 st=%x p=%x ctl=%x\n",
-                    er[0].status, (uint32_t)er[0].parameter, er[0].control,
-                    er[1].status, (uint32_t)er[1].parameter, er[1].control,
-                    er[2].status, (uint32_t)er[2].parameter, er[2].control);
-             cr1 ctl=%x (type=%u) cr2 ctl=%x (type=%u)\n",
-                    *(volatile uint32_t*)((uint8_t*)xhci.cr_virt + 28),
-                    (*(volatile uint32_t*)((uint8_t*)xhci.cr_virt + 28)
-                        >> 10) & 0x3F,
-                    *(volatile uint32_t*)((uint8_t*)xhci.cr_virt + 44),
-                    (*(volatile uint32_t*)((uint8_t*)xhci.cr_virt + 44)
-                        >> 10) & 0x3F);
-            uint64_t ictx_phys =
-                *(volatile uint64_t*)((uint8_t*)xhci.cr_virt + 16);
-            volatile uint32_t* iw = (volatile uint32_t*)xhci.ictx_virt;
-             cr1 param=%x (%%64=%u) ictx=%x (%%64=%u) "
-                    "ictl=%x,%x\n",
-                    (uint32_t)ictx_phys, (uint32_t)(ictx_phys % 64),
-                    (uint32_t)xhci.ictx_phys,
-                    (uint32_t)(xhci.ictx_phys % 64),
-                    iw[0], iw[1]);
-             slotctx=%x,%x,%x,%x ep0=%x,%x,%x,%x,%x\n",
-                    iw[8], iw[9], iw[10], iw[11],
-                    iw[16], iw[17], iw[18], iw[19], iw[20]);
-            volatile uint64_t* dcbaa =
-                (volatile uint64_t*)xhci.dcbaa_virt;
-            volatile uint32_t* ow =
-                (volatile uint32_t*)xhci.octx_virt;
-             dcbaa[1]=%x octx=%x octx_ctx=%x,%x,%x,%x\n",
-                    (uint32_t)dcbaa[1], (uint32_t)xhci.octx_phys,
-                    ow[0], ow[1], ow[2], ow[3]);
         }
         break;
     case ER_TRANSFER:
@@ -596,11 +570,6 @@ static void xhci_dev_service(void) {
                                     (xhci_op_r32(XHCI_OP_PORTSC(
                                         xhci.dev_port)) >> 10) & 0xF);
                 xhci_setup_ep0_ctx(xhci.ictx_virt);
-                if (smp_cpu_id() != 0) {
-                    /* Non-BSP CPU: skip ADDRESS_DEVICE, let BSP handle it */
-                    xhci.dev_state = XHCI_DEV_NONE;
-                    break;
-                }
                 xhci_post_cmd(CR_ADDRESS_DEVICE, xhci.dev_slot, xhci.ictx_phys);
                 xhci.dev_state = XHCI_DEV_ADDRESS;
                 kprintf("[XHCI] slot %u enabled, addressing device\n",
@@ -610,26 +579,6 @@ static void xhci_dev_service(void) {
             }
         } else if (!xhci.cmd_dbg && ++xhci.enable_ticks > 200) {
             xhci.cmd_dbg = 1;
-            volatile xhci_trb_t* er = (volatile xhci_trb_t*)xhci.er_virt;
-            : cr_trb0 ctl=%x er_trb0 ctl=%x er_trb1 ctl=%x "
-                    "er_deq=%u ccs=%u\n",
-                    *(volatile uint32_t*)((uint8_t*)xhci.cr_virt + 12),
-                    er[0].control, er[1].control, xhci.er_deq, xhci.er_ccs);
-            : er0 st=%x p=%x er1 st=%x p=%x er2 st=%x "
-                    "p=%x ctl=%x\n",
-                    er[0].status, (uint32_t)er[0].parameter,
-                    er[1].status, (uint32_t)er[1].parameter,
-                    er[2].status, (uint32_t)er[2].parameter, er[2].control);
-            : crcr=%x%x erstba=%x%x erstsz=%x "
-                    "erdp=%x%x iman=%x usbsts=%x\n",
-                    xhci_op_r32(XHCI_OP_CRCR + 4), xhci_op_r32(XHCI_OP_CRCR),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_ERSTBA + 4),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_ERSTBA),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_ERSTSZ),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_ERDP + 4),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_ERDP),
-                    xhci_r32(xhci.rtsoff + XHCI_RT_INTR0 + XHCI_RT_IMAN),
-                    xhci_op_r32(XHCI_OP_USBSTS));
         }
         break;
     case XHCI_DEV_ADDRESS:
@@ -649,14 +598,6 @@ static void xhci_dev_service(void) {
             }
         } else if (!xhci.cmd_dbg && ++xhci.enable_ticks > 200) {
             xhci.cmd_dbg = 1;
-            volatile xhci_trb_t* er = (volatile xhci_trb_t*)xhci.er_virt;
-             addr: er_deq=%u ccs=%u er0 st=%x ctl=%x "
-                    "er1 st=%x ctl=%x er2 st=%x ctl=%x er3 st=%x ctl=%x\n",
-                    xhci.er_deq, xhci.er_ccs,
-                    er[0].status, er[0].control,
-                    er[1].status, er[1].control,
-                    er[2].status, er[2].control,
-                    er[3].status, er[3].control);
         }
         break;
     case XHCI_DEV_CONFIG:
@@ -911,6 +852,7 @@ void xhci_init(void) {
         thread_t* t = thread_create(xhci_poll_thread, NULL, THREAD_DEF_PRIO,
                                     "xhci-poll");
         if (t) {
+            t->cpu_affinity = 1;
             sched_add_thread(t);
         }
     }
