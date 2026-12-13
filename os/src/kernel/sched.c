@@ -137,17 +137,19 @@ void sched_reap_zombies(void) {
          * rsp from the reallocated memory → UAF crash. */
         if (rt->rq_next || rt->rq_prev)
             sched_remove_thread(rt);
-        if (rt->kernel_stack) {
-            uint64_t __guard_phys = rt->block_phys + PAGE_SIZE;
-            uint64_t __gv = (uint64_t)PHYS_TO_VIRT(__guard_phys);
-            page_entry_t* __gpte = vmm_peek_pte(vmm_get_kernel_pml4(), __gv);
-            if (__gpte) {
-                *__gpte = __guard_phys | PAGE_PRESENT | PAGE_WRITE;
-                vmm_flush_tlb_page(__gv);
-            }
-            uint32_t __np = (rt->kernel_stack_size + PAGE_SIZE - 1) / PAGE_SIZE + 2;
-            pmm_free_pages(rt->block_phys, __np);
+        /* The bootstrap context does not own a PMM stack allocation. */
+        if (!rt->block_phys) continue;
+        uint64_t base = rt->block_phys;
+        uint64_t guard_virt = PHYS_TO_VIRT(base + PAGE_SIZE);
+        page_entry_t* guard = vmm_peek_pte(vmm_get_kernel_pml4(), guard_virt);
+        if (!guard) {
+            kpanic("Missing direct-map PTE for thread stack guard");
+            continue;
         }
+        *guard = rt->stack_guard_entry;
+        vmm_flush_tlb_page(guard_virt);
+        uint32_t pages = (rt->kernel_stack_size + PAGE_SIZE - 1) / PAGE_SIZE + 2;
+        pmm_free_pages(base, pages);
     }
 #undef MAX_REAP_BATCH
 }
@@ -708,38 +710,36 @@ void thread_yield(void) {
     hal_restore_irq(flags);
 }
 
-thread_t* thread_create(void (*func)(void*), void* arg,
-                        int priority, const char* name) {
+thread_t* thread_alloc(void) {
     uint32_t stack_pages = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-    /* Layout: [TCB @ 0] [GUARD (unmapped) @ 1 page] [stack @ pages 2..1+stack_pages]
-     * Total = 1 (TCB) + 1 (guard) + stack_pages */
-    uint32_t total_pages = stack_pages + 2;
+    /* Every reclaimable thread has the same contiguous layout:
+     * [TCB] [guard] [kernel stack]. PMM must return a contiguous run. */
+    uint64_t base = pmm_alloc_pages(stack_pages + 2);
+    if (!base) return NULL;
 
-    uint64_t block_phys = pmm_alloc_node_pages(total_pages, pmm_current_node());
-    if (!block_phys) return NULL;
-
-    /* TCB in the LOW page */
-    thread_t* tcb = (thread_t*)PHYS_TO_VIRT(block_phys);
-    kmemset(tcb, 0, sizeof(thread_t));
-
-    /* Guard page between TCB and stack — unmapped from kernel identity map.
-     * Stack overflow into this page triggers a page fault (→ double fault → kpanic)
-     * instead of silently corrupting adjacent data. */
-    uint64_t guard_phys = block_phys + PAGE_SIZE;
-    uint64_t guard_virt = (uint64_t)PHYS_TO_VIRT(guard_phys);
-    page_entry_t* gpte = vmm_walk_pagetable(vmm_get_kernel_pml4(), guard_virt);
-    if (gpte) {
-        uint64_t saved = *gpte;
-        *gpte = 0;
-        vmm_flush_tlb_page(guard_virt);
-        (void)saved;
+    uint64_t guard_virt = PHYS_TO_VIRT(base + PAGE_SIZE);
+    page_entry_t* guard = vmm_peek_pte(vmm_get_kernel_pml4(), guard_virt);
+    if (!guard || !(*guard & PAGE_PRESENT)) {
+        pmm_free_pages(base, stack_pages + 2);
+        return NULL;
     }
 
-    void* kstack = (void*)((uint8_t*)PHYS_TO_VIRT(block_phys) + 2 * PAGE_SIZE);
-    kmemset(kstack, 0, THREAD_STACK_SIZE);
-    uint64_t kstack_top = (uint64_t)kstack + THREAD_STACK_SIZE;
+    thread_t* tcb = (thread_t*)PHYS_TO_VIRT(base);
+    tcb->block_phys = base;
+    tcb->kernel_stack = (void*)PHYS_TO_VIRT(base + 2 * PAGE_SIZE);
+    tcb->kernel_stack_size = THREAD_STACK_SIZE;
+    tcb->stack_guard_entry = *guard;
+    *guard = 0;
+    vmm_flush_tlb_page(guard_virt);
+    wait_queue_init(&tcb->join_queue);
+    return tcb;
+}
 
-    uint64_t* sp = (uint64_t*)kstack_top;
+thread_t* thread_create(void (*func)(void*), void* arg,
+                        int priority, const char* name) {
+    thread_t* tcb = thread_alloc();
+    if (!tcb) return NULL;
+    uint64_t* sp = (uint64_t*)((uint8_t*)tcb->kernel_stack + tcb->kernel_stack_size);
 
     *(--sp) = (uint64_t)thread_trampoline;
     *(--sp) = (uint64_t)func;       /* r15 = func */
@@ -757,10 +757,6 @@ thread_t* thread_create(void (*func)(void*), void* arg,
     tcb->time_slice_remaining = 0;
     tcb->age_ticks = 0;
     tcb->cpu_affinity = 0xFF;  /* allow all CPUs by default (up to 8) */
-    tcb->kernel_stack = kstack;
-    tcb->kernel_stack_size = THREAD_STACK_SIZE;
-    tcb->block_phys = block_phys;
-    wait_queue_init(&tcb->join_queue);
     kstrncpy(tcb->name, name ? name : "thread", THREAD_NAME_MAX - 1);
 
     all_threads_add(tcb);

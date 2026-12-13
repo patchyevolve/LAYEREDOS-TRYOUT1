@@ -458,15 +458,9 @@ static uint64_t sys_fork(int_frame_t* frame) {
     cp->user_code_size = pp->user_code_size;
     cp->mmap_brk = pp->mmap_brk;
     vma_duplicate(cp);
-    uint32_t __sp2 = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t __blk2 = pmm_alloc_pages(__sp2 + 1);
-    if (!__blk2) return (uint64_t)(int64_t)ERR_NOMEM;
-    thread_t* ct = (thread_t*)PHYS_TO_VIRT(__blk2);
-    kmemset(ct, 0, sizeof(thread_t));
-    void* ks = (void*)((uint8_t*)PHYS_TO_VIRT(__blk2) + PAGE_SIZE);
-    kmemset(ks, 0, THREAD_STACK_SIZE);
-    uint64_t kt = (uint64_t)ks + THREAD_STACK_SIZE;
-    uint64_t* sp = (uint64_t*)kt;
+    thread_t* ct = thread_alloc();
+    if (!ct) return (uint64_t)(int64_t)ERR_NOMEM;
+    uint64_t* sp = (uint64_t*)((uint8_t*)ct->kernel_stack + ct->kernel_stack_size);
 
     /* Build stack top-down: last pushes at lowest address = what switch_context pops first.
      * After switch_context pops 6 callee-saved regs + rets to fork_child_entry,
@@ -525,8 +519,6 @@ static uint64_t sys_fork(int_frame_t* frame) {
     ct->priority = parent->priority;
     ct->base_priority = parent->base_priority;
     ct->time_slice_remaining = 0;
-    ct->kernel_stack = ks;
-    ct->kernel_stack_size = THREAD_STACK_SIZE;
     ct->proc = cp;
     kstrncpy(ct->name, pp->name, THREAD_NAME_MAX - 1);
     all_threads_add(ct);
@@ -637,15 +629,9 @@ static uint64_t sys_clone(int_frame_t* frame) {
     uint64_t child_stack_user = frame->rsi;
     (void)flags;
 
-    uint32_t __sp2 = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t __blk2 = pmm_alloc_pages(__sp2 + 1);
-    if (!__blk2) return (uint64_t)(int64_t)ERR_NOMEM;
-    thread_t* ct = (thread_t*)PHYS_TO_VIRT(__blk2);
-    kmemset(ct, 0, sizeof(thread_t));
-    void* ks = (void*)((uint8_t*)PHYS_TO_VIRT(__blk2) + PAGE_SIZE);
-    kmemset(ks, 0, THREAD_STACK_SIZE);
-    uint64_t kt = (uint64_t)ks + THREAD_STACK_SIZE;
-    uint64_t* sp = (uint64_t*)kt;
+    thread_t* ct = thread_alloc();
+    if (!ct) return (uint64_t)(int64_t)ERR_NOMEM;
+    uint64_t* sp = (uint64_t*)((uint8_t*)ct->kernel_stack + ct->kernel_stack_size);
 
     /* 1. iretq frame (highest addresses) */
     *(--sp) = frame->ss;
@@ -691,8 +677,6 @@ static uint64_t sys_clone(int_frame_t* frame) {
     ct->priority = parent->priority;
     ct->base_priority = parent->base_priority;
     ct->time_slice_remaining = 0;
-    ct->kernel_stack = ks;
-    ct->kernel_stack_size = THREAD_STACK_SIZE;
     ct->proc = proc;
     kstrncpy(ct->name, proc->name, THREAD_NAME_MAX - 1);
     all_threads_add(ct);

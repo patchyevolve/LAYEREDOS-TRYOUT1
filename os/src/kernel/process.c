@@ -314,16 +314,9 @@ err_t process_exec(process_t* proc, const void* elf_data, size_t elf_len) {
         *(uint64_t*)(tramp + 0x0F8) = prog_vaddr;
     }
 
-    uint32_t __stack_pages = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t __block_phys = pmm_alloc_pages(__stack_pages + 1);
-    if (!__block_phys) return ERR_NOMEM;
-    thread_t* tcb = (thread_t*)PHYS_TO_VIRT(__block_phys);
-    kmemset(tcb, 0, sizeof(thread_t));
-    void* kstack = (void*)((uint8_t*)PHYS_TO_VIRT(__block_phys) + PAGE_SIZE);
-    kmemset(kstack, 0, THREAD_STACK_SIZE);
-    uint64_t kstack_top = (uint64_t)kstack + THREAD_STACK_SIZE;
-
-    uint64_t* sp = (uint64_t*)kstack_top;
+    thread_t* tcb = thread_alloc();
+    if (!tcb) return ERR_NOMEM;
+    uint64_t* sp = (uint64_t*)((uint8_t*)tcb->kernel_stack + tcb->kernel_stack_size);
 
     *(--sp) = USER_DS;
     *(--sp) = user_stack_top;
@@ -351,11 +344,8 @@ err_t process_exec(process_t* proc, const void* elf_data, size_t elf_len) {
     tcb->priority = THREAD_DEF_PRIO;
     tcb->base_priority = THREAD_DEF_PRIO;
     tcb->time_slice_remaining = 0;
-    tcb->kernel_stack = kstack;
-    tcb->kernel_stack_size = THREAD_STACK_SIZE;
     tcb->user_code_page = 0;
     tcb->user_stack_page = stack_page;
-    wait_queue_init(&tcb->join_queue);
     tcb->proc = proc;
     kstrncpy(tcb->name, proc->name, THREAD_NAME_MAX - 1);
 

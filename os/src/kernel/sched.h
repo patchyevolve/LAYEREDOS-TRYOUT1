@@ -62,7 +62,8 @@ typedef struct thread {
     struct process_t*   proc;         /* owning process */
     uint8_t             cpu_queue;    /* which CPU's run queue this thread is on */
     uint64_t            cpu_affinity; /* bitmask of allowed CPUs (bit 0 = CPU 0) */
-    uint64_t            block_phys;   /* physical base of TCB+guard+stack block */
+    uint64_t            block_phys;   /* physical base of the owned stack allocation */
+    uint64_t            stack_guard_entry; /* direct-map PTE to restore on reap */
 #ifdef CONFIG_LOCKDEP
     void*               held_locks[8];       /* lock addresses held by this thread */
     const char*         held_names[8];       /* lock names */
@@ -112,6 +113,8 @@ uint32_t sched_thread_count(void);
 void sched_reap_zombies(void);
 
 err_t  sched_init(void);
+/* Allocate a TCB and its guarded stack without publishing the thread. */
+thread_t* thread_alloc(void);
 thread_t* thread_create(void (*func)(void*), void* arg,
                         int priority, const char* name);
 void  thread_yield(void);
