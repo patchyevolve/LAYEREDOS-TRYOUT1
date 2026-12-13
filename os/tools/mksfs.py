@@ -1,186 +1,187 @@
 #!/usr/bin/env python3
-"""Build a minimal SFS image containing embedded ELF binaries."""
+"""Build a bootable SFS root image using the kernel's on-disk layout."""
 
-import struct
-import sys
 import os
+from pathlib import Path
+import struct
+import tempfile
 
-SFS_MAGIC      = 0x53465301
+# Keep these in sync with src/kernel/sfs.h and journal.h.
+SFS_MAGIC = 0x53465301
 SFS_BLOCK_SIZE = 512
 SFS_MAX_INODES = 1024
-SFS_DIRECT     = 12
-SFS_TYPE_FILE  = 1
-SFS_TYPE_DIR   = 2
+SFS_NAME_MAX = 64
+SFS_DIRECT = 12
+SFS_INDIRECT_PTRS = SFS_BLOCK_SIZE // 4
+SFS_TYPE_FILE = 1
+SFS_TYPE_DIR = 2
+SFS_INODE = struct.Struct("<HHI12I8I")
+SFS_INODES_PER_BLOCK = SFS_BLOCK_SIZE // SFS_INODE.size
+SFS_DIRENT = struct.Struct("<I64s")
+POINTER_BLOCK = struct.Struct("<128I")
+BITS_PER_BLOCK = SFS_BLOCK_SIZE * 8
+JOURNAL_BLOCKS = 256
+JOURNAL_MAGIC = 0x4A524E4C
+JOURNAL_CHECKSUM_SEED = 0xDEADBEEF
 
-def u32_le(v): return struct.pack('<I', v)
-def u16_le(v): return struct.pack('<H', v)
+BOOT_ELFS = {
+    "hello.elf": "user_program.elf",
+    "cat.elf": "cat_program.elf",
+    "hello-c.elf": "hello-c.elf",
+    "tcp_echo.elf": "tcp_echo-c.elf",
+    "udp_echo.elf": "udp_echo-c.elf",
+    "thread_test.elf": "thread_test-c.elf",
+    "ld.so": "ld.so",
+    "libdyn.so": "libdyn.so",
+    "hello-dyn.elf": "hello-dyn.elf",
+}
+BOOT_TEXT = {
+    "version.txt": b"OPERtur/TRY1 OS v0.2.0\nLayered x86-64 Kernel\n",
+    "welcome.txt": b"echo Welcome to OPERtur/TRY1 OS!\nversion\nls\n",
+}
 
-def blocks_for_bmap(bits):
-    return (bits + SFS_BLOCK_SIZE * 8 - 1) // (SFS_BLOCK_SIZE * 8)
+
+def ceil_div(n, d):
+    return (n + d - 1) // d
+
+
+def bitmap(valid_bits, storage_blocks):
+    """Reserve padding bits: the kernel allocator searches complete sectors."""
+    result = bytearray(b"\xff" * (storage_blocks * SFS_BLOCK_SIZE))
+    full, remainder = divmod(valid_bits, 8)
+    result[:full] = bytes(full)
+    if remainder:
+        result[full] = (0xff << remainder) & 0xff
+    return result
+
+
+def set_bit(buf, bit):
+    buf[bit // 8] |= 1 << (bit % 8)
+
 
 def build_sfs(files, out_path, total_blocks):
-    journal_blocks = 256  # match kernel JOURNAL_BLOCKS (journal.h)
-    usable = total_blocks - journal_blocks
-    if usable < 16:
-        print("too few blocks", file=sys.stderr); sys.exit(1)
+    usable = total_blocks - JOURNAL_BLOCKS
+    if not 16 <= usable <= 0xffffffff:
+        raise ValueError("invalid SFS image size")
+    if len(files) >= SFS_MAX_INODES:
+        raise ValueError("too many SFS files")
 
-    ibs = blocks_for_bmap(SFS_MAX_INODES)
-    bbs = blocks_for_bmap(usable)
-    its = (SFS_MAX_INODES * 88 + SFS_BLOCK_SIZE - 1) // SFS_BLOCK_SIZE
-    ds = 1 + ibs + bbs + its  # data_start
+    # Inodes never cross sector boundaries; the kernel leaves sector-end padding.
+    inode_bmap_start = 1
+    block_bmap_start = inode_bmap_start + ceil_div(SFS_MAX_INODES, BITS_PER_BLOCK)
+    inode_table_start = block_bmap_start + ceil_div(usable, BITS_PER_BLOCK)
+    data_start = inode_table_start + ceil_div(SFS_MAX_INODES, SFS_INODES_PER_BLOCK)
+    if data_start >= usable:
+        raise ValueError("SFS image has no room for data blocks")
 
-    import io
-    image = io.BytesIO()
-    image.write(b'\x00' * total_blocks * SFS_BLOCK_SIZE)
+    image = bytearray(total_blocks * SFS_BLOCK_SIZE)
+    inode_bmap = bitmap(SFS_MAX_INODES, block_bmap_start - inode_bmap_start)
+    # Bit zero is data_start, not disk sector zero.
+    block_bmap = bitmap(usable - data_start, inode_table_start - block_bmap_start)
+    next_sector = data_start
 
-    # superblock
-    sb = bytearray(512)
-    struct.pack_into('<I', sb, 0, SFS_MAGIC)
-    struct.pack_into('<I', sb, 4, SFS_MAX_INODES)
-    struct.pack_into('<I', sb, 8, usable)
-    struct.pack_into('<I', sb, 12, 1)            # inode_bmap_start
-    struct.pack_into('<I', sb, 16, ibs + 1)       # block_bmap_start
-    struct.pack_into('<I', sb, 20, ibs + bbs + 1) # inode_table_start
-    struct.pack_into('<I', sb, 24, ds)            # data_start
-    struct.pack_into('<I', sb, 28, 0)             # root_inode
-    struct.pack_into('<I', sb, 32, 0)             # checksum placeholder
+    def write_block(sector, data):
+        start = sector * SFS_BLOCK_SIZE
+        image[start:start + SFS_BLOCK_SIZE] = data.ljust(SFS_BLOCK_SIZE, b"\x00")
 
-    ck = 0
-    for i in range(0, 512, 4):
-        if i == 32: continue
-        ck ^= struct.unpack_from('<I', sb, i)[0]
-    struct.pack_into('<I', sb, 32, ck)  # XOR checksum
+    def allocate_block(data):
+        nonlocal next_sector
+        if next_sector >= usable:
+            raise ValueError("SFS image has insufficient data space")
+        sector = next_sector
+        next_sector += 1
+        set_bit(block_bmap, sector - data_start)
+        write_block(sector, data)
+        return sector
 
-    image.seek(0); image.write(sb)
+    def allocate_pointer_block(pointers):
+        return allocate_block(POINTER_BLOCK.pack(
+            *pointers, *([0] * (SFS_INDIRECT_PTRS - len(pointers)))
+        ))
 
-    def set_bit(buf, bit):
-        buf[bit >> 3] |= 1 << (bit & 7)
+    def write_inode(inum, kind, data):
+        block_count = ceil_div(len(data), SFS_BLOCK_SIZE)
+        if block_count > SFS_DIRECT + SFS_INDIRECT_PTRS + SFS_INDIRECT_PTRS ** 2:
+            raise ValueError("SFS file exceeds the kernel's block addressing limit")
+        blocks = [
+            allocate_block(data[i:i + SFS_BLOCK_SIZE])
+            for i in range(0, len(data), SFS_BLOCK_SIZE)
+        ]
+        direct = (blocks[:SFS_DIRECT] + [0] * SFS_DIRECT)[:SFS_DIRECT]
+        single_end = SFS_DIRECT + SFS_INDIRECT_PTRS
+        single = blocks[SFS_DIRECT:single_end]
+        double = blocks[single_end:]
+        indirect = allocate_pointer_block(single) if single else 0
+        double_indirect = 0
+        if double:
+            children = [
+                allocate_pointer_block(double[i:i + SFS_INDIRECT_PTRS])
+                for i in range(0, len(double), SFS_INDIRECT_PTRS)
+            ]
+            double_indirect = allocate_pointer_block(children)
 
-    # inode bitmap: mark inode 0 (root) as used, then allocated for each file
-    inode_bmap = bytearray(ibs * SFS_BLOCK_SIZE)
-    set_bit(inode_bmap, 0)
-    inode_num = 1
-    all_files = list(files.items())
-    finos = {}
-    for name, data in all_files:
-        finos[name] = inode_num
-        set_bit(inode_bmap, inode_num)
-        inode_num += 1
-    image.seek(1 * SFS_BLOCK_SIZE); image.write(inode_bmap)
+        sector, slot = divmod(inum, SFS_INODES_PER_BLOCK)
+        offset = (inode_table_start + sector) * SFS_BLOCK_SIZE + slot * SFS_INODE.size
+        mode = 0o644 if kind == SFS_TYPE_FILE else 0o755
+        SFS_INODE.pack_into(image, offset, kind, mode, len(data), *direct,
+                            indirect, double_indirect, 0, 0, 0, 0, 1, 0)
+        set_bit(inode_bmap, inum)
 
-    # block bitmap: mark meta blocks as used, then data blocks as files are written
-    block_bmap = bytearray(bbs * SFS_BLOCK_SIZE)
-    for b in range(ds):
-        set_bit(block_bmap, b)
+    # Dirents, unlike inodes, are a continuous byte stream across data blocks.
+    names = []
+    for name in files:
+        encoded = name.encode("utf-8")
+        if (not encoded or len(encoded) >= SFS_NAME_MAX or "/" in name
+                or "\x00" in name or name in (".", "..")):
+            raise ValueError(f"invalid SFS filename: {name!r}")
+        names.append(encoded)
+    # Inode 0 is reserved as the root and denotes an unused directory entry.
+    dirents = b"".join(
+        SFS_DIRENT.pack(inum, name) for inum, name in enumerate(names, 1)
+    )
+    write_inode(0, SFS_TYPE_DIR, dirents)
+    for inum, data in enumerate(files.values(), 1):
+        write_inode(inum, SFS_TYPE_FILE, data)
 
-    # inode table
-    itbl = bytearray(its * SFS_BLOCK_SIZE)
-    def write_inode(inum, typ, size, direct, nlink=1):
-        off = inum * 88
-        struct.pack_into('<H', itbl, off, typ)
-        struct.pack_into('<H', itbl, off+2, 0o644 if typ == SFS_TYPE_FILE else 0o755)
-        struct.pack_into('<I', itbl, off+4, size)
-        for i in range(SFS_DIRECT):
-            blk = direct[i] if i < len(direct) else 0
-            struct.pack_into('<I', itbl, off+8+i*4, blk)
-        # remaining indirect/dindirect/tindirect/atim/mtim/ctim/nlink/flags are 0
+    image[inode_bmap_start * SFS_BLOCK_SIZE:block_bmap_start * SFS_BLOCK_SIZE] = inode_bmap
+    image[block_bmap_start * SFS_BLOCK_SIZE:inode_table_start * SFS_BLOCK_SIZE] = block_bmap
 
-    # root directory inode
-    root_blocks = []
-    root_data = bytearray()
+    words = (SFS_MAGIC, SFS_MAX_INODES, usable, inode_bmap_start,
+             block_bmap_start, inode_table_start, data_start, 0)
+    checksum = 0
+    for word in words:
+        checksum ^= word
+    struct.pack_into("<9I", image, 0, *words, checksum)
 
-    # Build dirents for root: ".." (to self) + each file
-    # dirent: inode(4) + name[64]
-    dir_entries = b''
-    for name, data in all_files:
-        entry = u32_le(finos[name]) + name.encode() + b'\x00' * (64 - len(name))
-        dir_entries += entry
+    # Match journal_init(): sequence starts at one and the ring is empty.
+    journal_offset = usable * SFS_BLOCK_SIZE
+    struct.pack_into("<5I", image, journal_offset, JOURNAL_MAGIC, 1, 0, 0, 0)
+    struct.pack_into("<I", image, journal_offset + SFS_BLOCK_SIZE - 4,
+                     JOURNAL_CHECKSUM_SEED ^ JOURNAL_MAGIC ^ 1)
 
-    # Dirents must be packed CONTIGUOUSLY (the kernel computes entry byte
-    # offsets as index*68 and handles dirents that span block boundaries).
-    # Padding is only allowed at the END of the stream, never between chunks.
-    root_size = len(dir_entries)
-    rblk_needed = (root_size + SFS_BLOCK_SIZE - 1) // SFS_BLOCK_SIZE
-    root_data = dir_entries.ljust(rblk_needed * SFS_BLOCK_SIZE, b'\x00')
-    for fi in range(rblk_needed):
-        blk = ds + fi
-        set_bit(block_bmap, blk)
-        root_blocks.append(blk)
-        image.seek(blk * SFS_BLOCK_SIZE)
-        image.write(root_data[fi*SFS_BLOCK_SIZE:(fi+1)*SFS_BLOCK_SIZE])
+    # A failed build must not replace an existing image with a partial one.
+    out_path = Path(out_path)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=out_path.parent, delete=False) as output:
+            staged = Path(output.name)
+            output.write(image)
+        os.replace(staged, out_path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    print(f"  SFS image: {out_path} ({total_blocks} blocks, {len(files)} files, {usable} usable)")
 
-    write_inode(0, SFS_TYPE_DIR, root_size, root_blocks)
-
-    next_data_block = ds + rblk_needed
-
-    # Write each file's inode and data
-    for name, data in all_files:
-        ino = finos[name]
-        fsz = len(data)
-        fblks = []
-        for fi in range(0, fsz, SFS_BLOCK_SIZE):
-            blk = next_data_block
-            next_data_block += 1
-            set_bit(block_bmap, blk)
-            fblks.append(blk)
-            chunk = data[fi:fi+SFS_BLOCK_SIZE]
-            chunk = chunk.ljust(SFS_BLOCK_SIZE, b'\x00')
-            image.seek(blk * SFS_BLOCK_SIZE)
-            image.write(chunk)
-        write_inode(ino, SFS_TYPE_FILE, fsz, fblks)
-
-    # Write block bitmap
-    image.seek((ibs + 1) * SFS_BLOCK_SIZE)
-    image.write(block_bmap)
-
-    # Write inode table
-    image.seek((ibs + bbs + 1) * SFS_BLOCK_SIZE)
-    image.write(itbl)
-
-    # Flush to file
-    with open(out_path, 'wb') as f:
-        f.write(image.getvalue())
-
-    print(f"  SFS image: {out_path} ({total_blocks} blocks, {len(all_files)} files, {usable} usable)")
 
 def main():
-    import subprocess
-    build_dir = os.path.join(os.path.dirname(__file__) or '.', '..', 'build')
-    out_path = os.path.join(build_dir, 'root.sfs')
+    build_dir = Path(__file__).resolve().parent.parent / "build"
+    try:
+        files = {name: (build_dir / elf).read_bytes() for name, elf in BOOT_ELFS.items()}
+        files.update(BOOT_TEXT)
+        build_sfs(files, build_dir / "root.sfs", 4096)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"mksfs: {exc}") from exc
 
-    embedded = {
-        'hello.elf':       os.path.join(build_dir, 'user_program.elf'),
-        'cat.elf':         os.path.join(build_dir, 'cat_program.elf'),
-        'hello-c.elf':     os.path.join(build_dir, 'hello-c.elf'),
-        'tcp_echo.elf':    os.path.join(build_dir, 'tcp_echo-c.elf'),
-        'udp_echo.elf':    os.path.join(build_dir, 'udp_echo-c.elf'),
-        'thread_test.elf': os.path.join(build_dir, 'thread_test-c.elf'),
-        'ld.so':           os.path.join(build_dir, 'ld.so'),
-        'libdyn.so':       os.path.join(build_dir, 'libdyn.so'),
-        'hello-dyn.elf':   os.path.join(build_dir, 'hello-dyn.elf'),
-    }
 
-    # Text boot files (previously created by the kernel from ramdisk)
-    embedded['version.txt'] = b'OPERtur/TRY1 OS v0.2.0\nLayered x86-64 Kernel\n'
-    embedded['welcome.txt'] = b'echo Welcome to OPERtur/TRY1 OS!\nversion\nls\n'
-
-    files = {}
-    for name, src in embedded.items():
-        if isinstance(src, bytes):
-            files[name] = src
-            continue
-        if not os.path.exists(src):
-            print(f"  SKIP {src} (not built)")
-            continue
-        with open(src, 'rb') as f:
-            files[name] = f.read()
-
-    if not files:
-        print("ERROR: no ELF files found, build them first")
-        sys.exit(1)
-
-    # Total blocks: 2 MB = 4096 blocks, minus 256 journal = 3840 usable. Use all 4096.
-    build_sfs(files, out_path, 4096)
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
