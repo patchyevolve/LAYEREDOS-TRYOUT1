@@ -13,11 +13,15 @@ typedef struct {
 
 static err_t part_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
     part_priv_t* p = (part_priv_t*)dev->private_data;
+    if (!count || lba >= dev->block_count || count > dev->block_count - lba)
+        return ERR_INVAL;
     return p->parent->read(p->parent, lba + p->lba_offset, count, buf);
 }
 
 static err_t part_write(block_dev_t* dev, uint64_t lba, uint8_t count, const void* buf) {
     part_priv_t* p = (part_priv_t*)dev->private_data;
+    if (!count || lba >= dev->block_count || count > dev->block_count - lba)
+        return ERR_INVAL;
     return p->parent->write(p->parent, lba + p->lba_offset, count, buf);
 }
 
@@ -163,4 +167,32 @@ void gpt_scan(void) {
         kfree(entries);
         kfree(hdr);
     }
+}
+
+/* BIOS install images use xorriso's hybrid MBR and type 0x7f for the SFS
+ * partition. This is intentionally not a general DOS partition scanner. */
+void mbr_scan_opertur(void) {
+    block_dev_t* dev = block_find("ata0");
+    uint8_t mbr[BLOCK_SIZE];
+    if (!dev || !dev->block_count || dev->read(dev, 0, 1, mbr) != ERR_OK ||
+        mbr[510] != 0x55 || mbr[511] != 0xaa)
+        return;
+
+    /* Require our hybrid layout; do not discover arbitrary MBR partitions. */
+    if (mbr[446] != 0x80 || mbr[450] != 0xcd || mbr[466] != 0x7f) return;
+    uint32_t start, blocks;
+    kmemcpy(&start, mbr + 470, sizeof(start));
+    kmemcpy(&blocks, mbr + 474, sizeof(blocks));
+    if (!start || start >= dev->block_count || !blocks || blocks > dev->block_count - start)
+        return;
+    part_priv_t* priv = kmalloc(sizeof(*priv));
+    if (!priv) return;
+    priv->parent = dev;
+    priv->lba_offset = start;
+    block_dev_t part = {
+        .name = "ata0p2", .block_count = blocks, .block_size = BLOCK_SIZE,
+        .read = part_read, .write = part_write, .private_data = priv,
+    };
+    if (block_register(&part) < 0) { kfree(priv); return; }
+    kprintf("[MBR] Registered OPERtur SFS partition ata0p2 (%u blocks)\n", blocks);
 }

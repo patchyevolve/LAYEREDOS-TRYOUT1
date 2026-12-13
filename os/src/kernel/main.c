@@ -1,4 +1,6 @@
 #include "kernel.h"
+#include "boot_info.h"
+#include "install.h"
 #include "hal.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -69,7 +71,7 @@ static uint64_t mb_info_phys = 0;
 static int boot_step = 0;
 volatile int boot_complete = 0;
 
-#define XEN_HVM_START_MAGIC 0x33687578
+#define MULTIBOOT1_MAGIC 0x2BADB002UL
 
 static void boot_report(const char* desc) {
     boot_step++;
@@ -139,18 +141,23 @@ static void udp_echo_server(void* arg) {
 }
 
 void kmain(uint64_t magic, uint64_t mb_info) {
-    if (magic == XEN_HVM_START_MAGIC)
-        mb_info = 0;
-    mb_info_phys = mb_info;
+    mb_info_phys = magic == MULTIBOOT1_MAGIC ? mb_info : 0;
+    err_t boot_info_status = ERR_OK;
+    if (magic == MULTIBOOT2_MAGIC) boot_info_status = boot_info_parse(mb_info);
 
-    uint64_t mem_size = hal_get_mem_size(mb_info_phys);
     hal_init(mb_info_phys);
+    if (boot_info_status != ERR_OK) kpanic("Invalid GRUB Multiboot2 information");
+    uint64_t mem_size = hal_get_mem_size(mb_info_phys);
+    if (mem_size < 32ULL * 1024 * 1024) kpanic("Insufficient mapped boot memory");
+    kprintf("[BOOT] Loader: %s\n", magic == MULTIBOOT2_MAGIC ? "GRUB Multiboot2" :
+            magic == MULTIBOOT1_MAGIC ? "Multiboot1" : "direct/PVH");
 
     boot_report("Layer 1 (HAL) - GDT, IDT, UART, Timer, PIC");
     kprintf("[BOOT] Detected memory: %llu MB\n", mem_size / (1024 * 1024));
 
     boot_report("Layer 4 (PMM) - Physical Memory Manager");
-    pmm_init(mem_size, mb_info_phys);
+    if (pmm_init(mem_size, mb_info_phys) != ERR_OK)
+        kpanic("Could not initialize boot memory");
 
     boot_report("Layer 4 (VMM) - Virtual Memory Manager");
     vmm_init();
@@ -296,7 +303,11 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     ata_blk_init();
     ahci_init();
     nvme_init();
-    gpt_scan();
+    if (boot_info_mode() == BOOT_INSTALL) install_run();
+    if (boot_info_mode() == BOOT_NORMAL) {
+        gpt_scan();
+        mbr_scan_opertur();
+    }
     nic_init();
     net_ns_init();
     eth_init();
@@ -350,14 +361,15 @@ void kmain(uint64_t magic, uint64_t mb_info) {
         int count = block_count();
         for (int i = 0; i < count; i++) {
             block_dev_t* d = block_get(i);
+            if (boot_info_mode() != BOOT_NORMAL) break;
             if (kstrcmp(d->name, "ramdisk") == 0) continue;
             if (sfs_probe(d)) { root_dev = d; break; }
         }
         if (root_dev) {
             kprintf("[BOOT] Found SFS on '%s', mounting...\n", root_dev->name);
-            sfs_mount(root_dev);
-            booted_from_disk = 1;
-        } else {
+            booted_from_disk = sfs_mount(root_dev) == ERR_OK;
+        }
+        if (!booted_from_disk) {
             kprintf("[BOOT] No SFS found on any block device, formatting ramdisk...\n");
             sfs_format(block_find("ramdisk"));
             sfs_mount(block_find("ramdisk"));

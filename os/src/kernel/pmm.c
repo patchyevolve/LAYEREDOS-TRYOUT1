@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "boot_info.h"
 #include "pmm.h"
 #include "hal.h"
 #include "eventbus.h"
@@ -896,18 +897,45 @@ err_t pmm_init(uint64_t mem_size_phys, uint64_t mb_info_phys) {
     kmemset((void*)PHYS_TO_VIRT(bitmap_base), 0xFF, bitmap_pages * PAGE_SIZE);
     used_bitmap = (uint8_t*)(PHYS_TO_VIRT(bitmap_base));
 
-    /* Allocate page ownership array right after the kernel image */
+    /* Boot modules remain resident through the installer. Do not place
+     * page ownership metadata over RAM holding a GRUB-supplied payload. */
     extern uint64_t _kernel_end_phys;
     uint64_t owner_base = ((uint64_t)&_kernel_end_phys + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     uint64_t owner_bytes = total_page_count * sizeof(uint64_t);
     uint64_t owner_pages = (owner_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t mod_start = boot_info_module_start(), mod_end = boot_info_module_end();
+    if (mod_start && owner_base < mod_end && owner_base + owner_pages * PAGE_SIZE > mod_start)
+        owner_base = (mod_end + PAGE_SIZE - 1) & PAGE_MASK;
+    uint64_t owner_end = owner_base + owner_pages * PAGE_SIZE;
+    if (owner_end > total_memory ||
+        (boot_info_has_mmap() && !boot_info_range_is_ram(owner_base, owner_end)))
+        return ERR_NOMEM;
     kmemset((void*)PHYS_TO_VIRT(owner_base), 0, owner_pages * PAGE_SIZE);
     page_owner = (uint64_t*)(PHYS_TO_VIRT(owner_base));
 
-    for (uint64_t i = 0; i < total_page_count; i++) {
-        bitmap_clear(i);
+    if (boot_info_has_mmap()) {
+        /* With a real firmware map, only complete usable pages become
+         * free. In particular, do not hand low BIOS memory to the PMM. */
+        hal_mmap_entry_t regions[MAX_MMAP_ENTRIES];
+        int n = hal_get_mmap_entries(regions, MAX_MMAP_ENTRIES);
+        for (int i = 0; i < n; i++) {
+            if (regions[i].type != 1) continue;
+            uint64_t first = (regions[i].start + PAGE_SIZE - 1) & PAGE_MASK;
+            if (first < 0x100000) first = 0x100000;
+            for (uint64_t phys = first; phys < (regions[i].end & PAGE_MASK); phys += PAGE_SIZE) {
+                uint64_t idx = phys / PAGE_SIZE;
+                if (idx < total_page_count && bitmap_test(idx)) {
+                    bitmap_clear(idx);
+                    list_free_count++;
+                }
+            }
+        }
+        for (int i = 0; i < n; i++)
+            if (regions[i].type != 1) pmm_mark_region_used(regions[i].start, regions[i].end);
+    } else {
+        for (uint64_t i = 0; i < total_page_count; i++) bitmap_clear(i);
+        list_free_count = total_page_count;
     }
-    list_free_count = total_page_count;
 
     pmm_mark_region_used(0, 0x1000);
     pmm_mark_region_used(0x4000, 0x7000);   /* SMP trampoline + data */
@@ -919,7 +947,8 @@ err_t pmm_init(uint64_t mem_size_phys, uint64_t mb_info_phys) {
     pmm_mark_region_used(0x100000, (uint64_t)&_kernel_end_phys);
     /* Mark page_owner array used — must come AFTER the bitmap_clear loop
      * above, which resets every bit. */
-    pmm_mark_region_used(owner_base, owner_base + owner_pages * PAGE_SIZE);
+    pmm_mark_region_used(owner_base, owner_end);
+    if (mod_start) pmm_mark_region_used(mod_start, mod_end);
 
     parse_mb_mmap(mb_info_phys);
 

@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "boot_info.h"
 #include "hal.h"
 #include "sched.h"
 #include "syscall.h"
@@ -437,6 +438,15 @@ int hal_get_mmap_entries(hal_mmap_entry_t* out, int max) {
 
 uint64_t hal_get_mem_size(uint64_t mb_info) {
     mmap_entry_count = 0;
+
+    if (boot_info_has_mmap()) {
+        mmap_entry_count = boot_info_mmap(mmap_entries, MAX_MMAP_ENTRIES);
+        uint64_t top = 0;
+        for (int i = 0; i < mmap_entry_count; i++)
+            if (mmap_entries[i].type == 1 && mmap_entries[i].end > top)
+                top = mmap_entries[i].end;
+        return top & PAGE_MASK;
+    }
 
     if (mb_info == 0) {
         return 512 * 1024 * 1024;

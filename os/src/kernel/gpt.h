@@ -49,5 +49,6 @@ typedef struct __attribute__((packed)) {
 } gpt_entry_t;
 
 void gpt_scan(void);
+void mbr_scan_opertur(void);
 
 #endif

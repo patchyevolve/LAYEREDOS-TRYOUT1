@@ -44,7 +44,13 @@ stack_top:
 .type start, @function
 .code32
 start:
-    /* Initialize UART first! */
+    /* GRUB enters without a valid stack. Save its registers before UART
+     * setup changes AL, and use the kernel's own stack before any call. */
+    cli
+    movl %eax, magic_saved
+    movl %ebx, mb_info_saved
+    leal (stack_top - KERNEL_VMA_BASE), %esp
+    /* Initialize UART on both the GRUB and QEMU PVH paths. */
     movw $0x3F8 + 1, %dx       /* IER: disable interrupts */
     xorb %al, %al
     outb %al, %dx
@@ -90,12 +96,6 @@ start:
     call uart_putb
     movb $'\n', %al
     call uart_putb
-
-    movl %eax, magic_saved - KERNEL_VMA_BASE
-    movl %ebx, mb_info_saved - KERNEL_VMA_BASE
-    cli
-
-    leal (stack_top - KERNEL_VMA_BASE), %esp
 
     pushfl
     popl %eax
