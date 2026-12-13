@@ -79,6 +79,12 @@ BUILD_DIR = build
 # ---- Kernel sources (exclude user programs and user library) ----
 KERNEL_C_SRCS = $(filter-out $(SRC_DIR)/kernel/net_test.c $(SRC_DIR)/kernel/storage_test.c $(SRC_DIR)/kernel/kernel_test.c $(SRC_DIR)/kernel/sfs_test.c $(SRC_DIR)/kernel/process_test.c $(SRC_DIR)/kernel/security_test.c, $(wildcard $(SRC_DIR)/kernel/*.c)) \
                 $(wildcard $(SRC_DIR)/lib/*.c)
+# The tracked xHCI driver is dormant without the local USB bring-up tree.
+# Keep it enabled in that tree, but do not require its untracked helpers
+# to build a normal Git checkout.
+ifeq ($(wildcard $(SRC_DIR)/kernel/usb_hid.c),)
+KERNEL_C_SRCS := $(filter-out $(SRC_DIR)/kernel/xhci.c,$(KERNEL_C_SRCS))
+endif
 ifeq ($(ENABLE_NET_TEST),1)
 KERNEL_C_SRCS += $(SRC_DIR)/kernel/net_test.c
 endif
@@ -110,7 +116,11 @@ KERNEL_S_OBJS = $(patsubst $(SRC_DIR)/%.S, $(BUILD_DIR)/%.o, $(KERNEL_S_SRCS))
 KERNEL_OBJS   = $(KERNEL_C_OBJS) $(KERNEL_S_OBJS)
 
 # ---- User ELF binaries (embedded as .rodata in kernel) ----
-USER_PROGRAMS   = user_program cat_program hello-c hello-dyn tcp_echo-c udp_echo-c exit_only thread_test-c https_get-c netns_mini-c minimal_test
+USER_PROGRAMS   = user_program cat_program hello-c hello-dyn tcp_echo-c udp_echo-c exit_only thread_test-c https_get-c netns_mini-c
+# A local assembly scratch fixture is ignored by Git; clean clones need not have it.
+ifneq ($(wildcard $(SRC_DIR)/boot/minimal_test.S),)
+USER_PROGRAMS  += minimal_test
+endif
 USER_ELF_BINS   = $(addprefix $(BUILD_DIR)/, $(addsuffix .elf, $(USER_PROGRAMS)))
 USER_EMBEDDED   = $(addsuffix _embedded.o, $(basename $(USER_ELF_BINS)))
 DYNSO_BINS      = $(BUILD_DIR)/ld.so $(BUILD_DIR)/lib/ldso/libdyn.so
