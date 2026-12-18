@@ -1,4 +1,5 @@
 #include "acpi.h"
+#include "boot_info.h"
 #include "kernel.h"
 #include "vmm.h"
 #include "pmm.h"
@@ -25,6 +26,9 @@ uint8_t numa_distance[MAX_NUMA_NODES][MAX_NUMA_NODES];
 
 /* Find RSDP by scanning BIOS memory area */
 static rsdp_t* acpi_find_rsdp(void) {
+    const void* handoff = boot_info_acpi_rsdp();
+    if (handoff) return (rsdp_t*)handoff;
+    if (boot_info_is_efi()) return NULL;
     /* Scan the full first 1 MB for "RSD PTR " — some platforms place
      * RSDP below 0xE0000 (UEFI, newer QEMU with q35, etc.) */
     uint8_t* scan_start = (uint8_t*)(uintptr_t)PHYS_TO_VIRT((uint64_t)0);
@@ -88,19 +92,32 @@ err_t acpi_init(uint64_t mb_info_phys) {
     return ERR_OK;
 }
 
-static sdt_header_t* acpi_map_table(uint64_t phys_addr) {
-    if (!phys_addr) return NULL;
-    
-    uint64_t virt = PHYS_TO_VIRT(phys_addr & PAGE_MASK);
+/* Firmware can put ACPI tables above the kernel RAM aperture. Map them in
+ * their own high virtual window rather than letting PHYS_TO_VIRT wrap. */
+#define ACPI_TABLE_VA 0xFFFFFF0000000000ULL
+#define ACPI_PHYS_LIMIT (64ULL << 30)
+#define ACPI_TABLE_LIMIT (1U << 20)
+
+static int acpi_map_span(uint64_t base, uint64_t end) {
     uint64_t pml4 = vmm_get_kernel_pml4();
-    
-    page_entry_t* pte = vmm_walk_pagetable(pml4, virt);
-    if (!pte) {
-        // Not mapped, map it!
-        vmm_map_page(pml4, virt, phys_addr & PAGE_MASK, PAGE_WRITE);
+    for (uint64_t p = base & PAGE_MASK; p < end; p += PAGE_SIZE) {
+        uint64_t v = ACPI_TABLE_VA + p;
+        if (!vmm_walk_pagetable(pml4, v) &&
+            vmm_map_page(pml4, v, p, PAGE_NX) != ERR_OK)
+            return 0;
     }
-    
-    return (sdt_header_t*)(uintptr_t)PHYS_TO_VIRT(phys_addr);
+    return 1;
+}
+
+static sdt_header_t* acpi_map_table(uint64_t phys_addr) {
+    if (!phys_addr || phys_addr >= ACPI_PHYS_LIMIT - sizeof(sdt_header_t) ||
+        !acpi_map_span(phys_addr, phys_addr + sizeof(sdt_header_t))) return NULL;
+    sdt_header_t* header = (sdt_header_t*)(uintptr_t)(ACPI_TABLE_VA + phys_addr);
+    uint32_t length = header->length;
+    if (length < sizeof(*header) || length > ACPI_TABLE_LIMIT ||
+        phys_addr + length > ACPI_PHYS_LIMIT ||
+        !acpi_map_span(phys_addr, phys_addr + length)) return NULL;
+    return header;
 }
 
 int acpi_parse_madt(void) {
@@ -631,6 +648,38 @@ void acpi_scan_cpus(void) {
         kprintf("[ACPI] No MADT, using single CPU (BSP APIC ID=%u)\n",
                 (uint32_t)cpu_info[0].apic_id);
     }
+}
+
+/* The HPET table's GAS describes the MMIO base; an absent/invalid
+ * table is not permission to probe a fixed physical address. */
+uint64_t acpi_hpet_address(void) {
+    /* HPET is queried before the general ACPI init step. Validate the
+     * RSDP here rather than depending on that step's availability flag. */
+    rsdp_t* rsdp = acpi_find_rsdp();
+    if (!rsdp || acpi_checksum(rsdp, rsdp->revision >= 2 ? sizeof(*rsdp) : 20)) return 0;
+    int xsdt = rsdp->revision >= 2 && rsdp->xsdt_addr;
+    unsigned width = xsdt ? 8 : 4;
+    sdt_header_t* root = acpi_map_table(xsdt ? rsdp->xsdt_addr : rsdp->rsdt_addr);
+    if (!root || kmemcmp(root->signature, xsdt ? "XSDT" : "RSDT", 4) ||
+        acpi_checksum(root, root->length)) return 0;
+    unsigned bytes = root->length - sizeof(*root);
+    if (bytes % width) return 0;
+    const uint8_t* entries = (const uint8_t*)(root + 1);
+    for (unsigned off = 0; off < bytes; off += width) {
+        uint64_t phys = 0;
+        kmemcpy(&phys, entries + off, width);
+        sdt_header_t* table = acpi_map_table(phys);
+        if (!table || table->length < 56 || kmemcmp(table->signature, "HPET", 4) ||
+            acpi_checksum(table, table->length)) continue;
+        const uint8_t* gas = (const uint8_t*)table + 40;
+        if (gas[0] != 0 || gas[2] != 0 || (gas[1] && gas[1] != 64))
+            continue;
+        uint64_t address;
+        kmemcpy(&address, gas + 4, sizeof(address));
+        if (address && !(address & (PAGE_SIZE - 1)) && address < (1ULL << 52) - PAGE_SIZE)
+            return address;
+    }
+    return 0;
 }
 
 /* ---- PCIe ECAM (MCFG) ---- */

@@ -46,6 +46,7 @@ void spinlock_release(spinlock_t* lock, cpu_flags_t flags) {
 }
 
 void mutex_init(mutex_t* m) {
+    spinlock_init(&m->state_lock, "mutex-state");
     m->locked = 0;
     m->owner_tid = 0;
     wait_queue_init(&m->wait_queue);
@@ -55,77 +56,93 @@ void mutex_init(mutex_t* m) {
 err_t mutex_lock(mutex_t* m, uint64_t timeout_ms) {
     if (!m) return ERR_INVAL;
 
-    uint64_t start_ns = hal_timer_get_ns();
-    uint64_t timeout_ns = (timeout_ms == (uint64_t)-1) ? (uint64_t)-1 :
-                          timeout_ms * 1000000ULL;
-
+    const uint64_t forever = (uint64_t)-1;
+    int timed = timeout_ms != 0 && timeout_ms != forever;
+    if (timed && timeout_ms > ((1ULL << 63) - 1) / 1000000ULL) return ERR_INVAL;
+    uint64_t deadline = timed ? hal_timer_get_ns() + timeout_ms * 1000000ULL : 0;
     for (;;) {
-        if (__sync_bool_compare_and_swap(&m->locked, 0, 1)) {
+        cpu_flags_t flags;
+        spinlock_acquire(&m->state_lock, &flags);
+        /* A notifier can wake us before expiry, but we may not run (or
+         * another contender may take the mutex) until after the deadline. */
+        if (timed && sched_deadline_reached(hal_timer_get_ns(), deadline)) {
+            spinlock_release(&m->state_lock, flags);
+            return ERR_TIMEOUT;
+        }
+        if (!m->locked) {
+            m->locked = 1;
             m->owner_tid = current_thread ? current_thread->id : 0;
-            if (current_thread) {
-                m->orig_priority = current_thread->base_priority;
-            }
+            m->orig_priority = current_thread ? current_thread->base_priority : 0;
+            spinlock_release(&m->state_lock, flags);
             return ERR_OK;
         }
-
-        if (timeout_ms == 0) return ERR_BUSY;
-
-        // Priority inheritance: if current thread has higher priority than owner
-        if (current_thread) {
-            thread_t* owner = sched_find_thread_by_tid(m->owner_tid);
-            if (owner && owner->priority > current_thread->priority) {
-                // Boost owner's priority
-                sched_set_priority(owner, current_thread->priority);
-            }
+        if (!timeout_ms || !current_thread) {
+            spinlock_release(&m->state_lock, flags);
+            return ERR_BUSY;
         }
 
-        if (timeout_ns != (uint64_t)-1) {
-            uint64_t elapsed = hal_timer_get_ns() - start_ns;
-            if (elapsed >= timeout_ns) {
-                return ERR_TIMEOUT;
-            }
-        }
+        sched_boost_lock_owner(m->owner_tid, current_thread->priority);
 
-        sched_block(&m->wait_queue);
+        /* Both wait paths publish while unlock still needs state_lock. */
+        if (timed) {
+            err_t result = sched_block_until_unlock(m, deadline, &m->state_lock, flags);
+            if (result != ERR_OK) return result;
+        } else {
+            sched_block_unlock(&m->wait_queue, &m->state_lock, flags);
+        }
     }
 }
 
 err_t mutex_unlock(mutex_t* m) {
     if (!m) return ERR_INVAL;
-    if (current_thread && m->owner_tid != current_thread->id)
+    cpu_flags_t flags;
+    spinlock_acquire(&m->state_lock, &flags);
+    if (!m->locked || (current_thread && m->owner_tid != current_thread->id)) {
+        spinlock_release(&m->state_lock, flags);
         return ERR_PERM;
-
-    m->owner_tid = 0;
-    __sync_synchronize();
-    m->locked = 0;
-
-    // Restore original priority of current thread
-    if (current_thread && current_thread->priority != m->orig_priority) {
-        sched_set_priority(current_thread, m->orig_priority);
     }
 
-    sched_wake(&m->wait_queue);
+    if (current_thread && current_thread->priority != m->orig_priority)
+        sched_set_priority(current_thread, m->orig_priority);
 
+    m->owner_tid = 0;
+    m->locked = 0;
+    sched_wake_timed(m);
+    sched_wake(&m->wait_queue);
+    spinlock_release(&m->state_lock, flags);
     return ERR_OK;
 }
 
 void condvar_init(condvar_t* cv) {
-    kmemset(cv, 0, sizeof(condvar_t));
+    spinlock_init(&cv->publication_lock, "condvar-publication");
     wait_queue_init(&cv->wait_queue);
 }
 
 void condvar_wait(condvar_t* cv, mutex_t* m) {
-    mutex_unlock(m);
-    sched_block(&cv->wait_queue);
+    if (!cv || !m || !current_thread) return;
+    cpu_flags_t flags;
+    spinlock_acquire(&cv->publication_lock, &flags);
+    if (mutex_unlock(m) != ERR_OK) {
+        spinlock_release(&cv->publication_lock, flags);
+        return;
+    }
+    /* Notify cannot pass publication_lock until the wait is visible. */
+    sched_block_unlock(&cv->wait_queue, &cv->publication_lock, flags);
     mutex_lock(m, (uint64_t)-1);
 }
 
 void condvar_signal(condvar_t* cv) {
+    cpu_flags_t flags;
+    spinlock_acquire(&cv->publication_lock, &flags);
     sched_wake_one(&cv->wait_queue);
+    spinlock_release(&cv->publication_lock, flags);
 }
 
 void condvar_broadcast(condvar_t* cv) {
+    cpu_flags_t flags;
+    spinlock_acquire(&cv->publication_lock, &flags);
     sched_wake(&cv->wait_queue);
+    spinlock_release(&cv->publication_lock, flags);
 }
 
 /* ============================================================

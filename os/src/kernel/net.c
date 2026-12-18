@@ -371,7 +371,7 @@ static int tcp_sock_poll(socket_t* s, int events, int* revents) {
         if (st == TCP_LISTEN) {
             if (c->accept_count > 0) *revents |= POLLIN;
         } else if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT) {
-            if (c->recv_done || c->closed) *revents |= POLLIN;
+            if (c->recv_done || c->closed || st == TCP_CLOSE_WAIT) *revents |= POLLIN;
         } else if (st == TCP_CLOSED) {
             *revents |= POLLIN | POLLHUP;
         }

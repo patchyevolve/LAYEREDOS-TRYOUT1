@@ -1,6 +1,7 @@
 # BIOS boot and installation
 
-OPERtur's BIOS ISO uses GRUB with the Multiboot2 handoff. It has two entries:
+OPERtur uses GRUB with the Multiboot2 handoff. In BIOS mode the ISO has
+two entries. For the separate UEFI path, see [UEFI boot and installation](UEFI_LIVE.md).
 
 * **Try OPERtur (RAM only, no disk writes)** is the default. It boots the
   bundled programs from RAM and does not mount an attached disk.

@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "boot_info.h"
+#include "diagnostic_console.h"
 #include "hal.h"
 #include "sched.h"
 #include "syscall.h"
@@ -86,6 +87,8 @@ int hal_smap_enabled(void) {
 }
 
 static int uart_rx_irq_active = 0;
+static int uart_rx_ioapic = 0;
+static int efi_shell_tty;
 
 static inline void io_wait(void) { outb(0x80, 0); }
 
@@ -347,6 +350,7 @@ static void pic_remap(void) {
 
 void hal_irq_eoi(uint8_t irq) {
     if (apic_present) apic_eoi();
+    if (irq == UART_IRQ && uart_rx_ioapic) return;
     if (irq >= 8) outb(PIC2_CMD, 0x20);
     outb(PIC1_CMD, 0x20);
 }
@@ -384,37 +388,64 @@ uint64_t hal_timer_get_ns(void) {
 
 uint32_t hal_timer_get_hz(void) { return timer_hz; }
 
+static void uart_rx_drain(void) {
+    /* An absent UART may return 0xff. Bound work in every IRQ. */
+    for (unsigned n = 0; n < 64; n++) {
+        uint8_t status = inb(UART_LSR);
+        if (status == 0xff || !(status & 1)) break;
+        tty_input_push(inb(UART_RBR));
+    }
+}
+
 static void uart_rx_isr(int_frame_t* frame, void* data) {
     (void)frame; (void)data;
-    while (inb(UART_LSR) & 1) {
-        char c = inb(UART_RBR);
-        tty_input_push(c);
-    }
+    uart_rx_drain();
     per_cpu_data[smp_cpu_id()]->need_reschedule = 1;
 }
 
+void hal_uart_poll_into_tty(void) {
+    if (!uart_rx_irq_active) uart_rx_drain();
+}
+
 err_t hal_uart_rx_init(void) {
+    /* The installer runs before this, with raw UART and PS/2 polling. */
+    efi_shell_tty = boot_info_is_efi();
+    if (inb(UART_LSR) == 0xff) return ERR_NOENT;
     err_t e = hal_irq_register(UART_IRQ, uart_rx_isr, NULL);
     if (e) return e;
+    cpu_flags_t flags = hal_save_irq();
+    /* Only the tested TCG serial route is switched. PIT and all other
+     * sources retain their previous configuration. */
+    if (hal_is_qemu_tcg()) {
+        uint8_t pic = inb(PIC1_DATA);
+        outb(PIC1_DATA, pic | (1U << UART_IRQ));
+        if (apic_ioapic_route_isa(UART_IRQ, 32 + UART_IRQ) == ERR_OK)
+            uart_rx_ioapic = 1;
+        else
+            outb(PIC1_DATA, pic);
+    }
     outb(UART_IER, 0x01);
     uart_rx_irq_active = 1;
+    hal_restore_irq(flags);
     return ERR_OK;
 }
 
+static int tty_has_input(void) {
+    extern tty_t tty_console;
+    return tty_console.raw_head != tty_console.raw_tail;
+}
+
 char hal_uart_getchar(void) {
-    if (!uart_rx_irq_active) {
-        while (!(inb(UART_LSR) & 1));
-        return inb(UART_RBR);
-    }
-    return tty_getchar();
+    if (uart_rx_irq_active || (efi_shell_tty && tty_has_input())) return tty_getchar();
+    while (!(inb(UART_LSR) & 1));
+    return inb(UART_RBR);
 }
 
 int hal_uart_data_available(void) {
-    if (uart_rx_irq_active) {
-        extern tty_t tty_console;
-        return (tty_console.raw_head != tty_console.raw_tail) ? 1 : 0;
-    }
-    return (inb(UART_LSR) & 1) ? 1 : 0;
+    if ((uart_rx_irq_active || efi_shell_tty) && tty_has_input()) return 1;
+    if (uart_rx_irq_active) return 0;
+    uint8_t status = inb(UART_LSR);
+    return status != 0xff && (status & 1);
 }
 
 static void uart_init(void) {
@@ -535,6 +566,10 @@ void interrupt_handler(int_frame_t* frame) {
             }
         }
         apic_eoi();
+        /* APs can be ticked by reschedule IPIs rather than a local timer. */
+        if ((frame->cs & 3) == 3 && current_thread &&
+            process_service_forced(current_thread->proc))
+            process_exit_current_thread(128 + SIGKILL);
         return;
     }
 
@@ -563,15 +598,21 @@ void interrupt_handler(int_frame_t* frame) {
         hal_irq_eoi(irq);
         /* Deliver pending signals when returning to user mode */
         if ((frame->cs & 3) == 3 && current_thread && current_thread->proc) {
+            if (process_service_forced(current_thread->proc))
+                process_exit_current_thread(128 + SIGKILL);
             signal_deliver_custom(current_thread->proc, frame);
         }
         return;
     }
 
     if (vec == 128) {
+        if (current_thread && process_service_forced(current_thread->proc))
+            process_exit_current_thread(128 + SIGKILL);
         syscall_handler(frame);
         /* Deliver pending custom signals on return to user mode */
         if ((frame->cs & 3) == 3 && current_thread && current_thread->proc) {
+            if (process_service_forced(current_thread->proc))
+                process_exit_current_thread(128 + SIGKILL);
             signal_deliver_custom(current_thread->proc, frame);
         }
         return;
@@ -618,6 +659,11 @@ void interrupt_handler(int_frame_t* frame) {
             }
             for (;;) { asm volatile("cli; hlt"); }
         } else {
+            if (opertur_diag_build) {
+                diag_console_fault(14, fault_rip, err, cr2);
+                kprintf("KERNEL PAGE FAULT: rip=%lx address=%lx error=%lx\n", fault_rip, cr2, err);
+                kpanic("Page fault (kernel mode)");
+            }
             int crash_cpu = smp_cpu_id();
             uint64_t current_rsp;
             asm volatile("mov %%rsp, %0" : "=r"(current_rsp));
@@ -681,6 +727,7 @@ void interrupt_handler(int_frame_t* frame) {
     }
 
     if (vec == 13) {
+        if (opertur_diag_build) diag_console_fault(vec, frame->rip, frame->error_code, 0);
         kprintf("GP FAULT rip=%lx error=%lu cpu=%d\n", frame->rip, frame->error_code, smp_cpu_id());
         if (current_thread) {
             kprintf("  thread=%s stack=[%lx-%lx] rsp=%lx\n",
@@ -693,10 +740,15 @@ void interrupt_handler(int_frame_t* frame) {
     }
 
     if (vec == 8) {
+        if (opertur_diag_build) {
+            diag_console_fault(vec, frame->rip, frame->error_code, 0);
+            diag_console_panic("Double fault (kernel mode)");
+        }
         kprintf("DOUBLE FAULT rip=%lx\n", frame->rip);
         for (;;) { asm volatile("cli; hlt"); }
     }
 
+    if (opertur_diag_build) diag_console_fault(vec, frame->rip, frame->error_code, 0);
     kprintf("UNHANDLED INTERRUPT vec=%lu rip=%lx cpu=%d\n", (uint64_t)vec, frame->rip, smp_cpu_id());
     if (current_thread) {
         kprintf("  thread=%s stack=[%lx-%lx] rsp=%lx\n",

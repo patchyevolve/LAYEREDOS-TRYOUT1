@@ -6,6 +6,7 @@
 #include "hpet.h"
 #include "smp.h"
 #include "barrier.h"
+#include "sync.h"
 
 int apic_present = 0;
 int apic_x2apic = 0;
@@ -101,7 +102,7 @@ err_t apic_init(void) {
 
     kprintf("[APIC] Base MSR=%llx, phys=%llx\n", apic_base_msr, apic_base_phys);
 
-#define APIC_VADDR 0xFFFFFFFFFFFFE000ULL
+#define APIC_VADDR 0xFFFFFF1000000000ULL
 
     err_t err = vmm_map_page(vmm_get_kernel_pml4(), APIC_VADDR, apic_base_phys,
                              PAGE_PRESENT | PAGE_WRITE | PAGE_NX);
@@ -150,12 +151,21 @@ void apic_disable(void) {
 static uint32_t apic_calibrate_init_count(uint32_t hz) {
     uint64_t probe_count = 0xFFFFFFFFULL;
     apic_write(APIC_REG_TIMER_INIT, (uint32_t)probe_count);
-    uint64_t start_ns = hpet_ns();
-    while (hpet_ns() - start_ns < 1000000);
+    uint64_t start_ns = hpet_ns(), elapsed_ns = 0;
+    for (unsigned polls = 0; polls < 1000000; ++polls) {
+        uint64_t now = hpet_ns();
+        if (now >= start_ns && (elapsed_ns = now - start_ns) >= 1000000) break;
+        asm volatile("pause");
+    }
     uint32_t remaining = apic_read(APIC_REG_TIMER_CUR);
-    uint64_t ticks_per_ms = (probe_count - remaining) / 1;
-    uint32_t init_count = (uint32_t)(ticks_per_ms * 1000 / hz);
-    if (init_count == 0) init_count = 1;
+    if (elapsed_ns < 1000000 || probe_count <= remaining) {
+        kputs("[APIC] HPET calibration did not converge; using default timer divisor count\n");
+        return 12500;
+    }
+    uint64_t ticks_per_ms = (probe_count - remaining) * 1000000ULL / elapsed_ns;
+    uint64_t estimate = ticks_per_ms * 1000ULL / hz;
+    uint32_t init_count = estimate > 0xffffffffULL ? 0xffffffffU : (uint32_t)estimate;
+    if (!init_count) init_count = 1;
     kprintf("[APIC] Calibrated: %llu ticks/ms, init_count=%u for %u Hz\n",
             ticks_per_ms, init_count, hz);
     return init_count;
@@ -173,7 +183,9 @@ void apic_timer_init(uint32_t hz) {
     apic_write(APIC_REG_LVT_TIMER, lvt);
 
     uint32_t init_count;
-    if (hpet_present) {
+    /* Keep the qualified TCG local-APIC timing path. HPET supplies
+     * monotonic time there, not a replacement tick or calibration. */
+    if (hpet_present && !hal_is_qemu_tcg()) {
         init_count = apic_calibrate_init_count(hz);
     } else {
         init_count = 12500;
@@ -291,14 +303,14 @@ void apic_send_sipi_ipi(uint32_t apic_id_dest, uint8_t vector) {
 /* ----- I/O APIC ----- */
 
 #define IOAPIC_IOREGSEL 0x00
-#define IOAPIC_IOWIN    0x04
+#define IOAPIC_IOWIN    0x10
 #define IOAPIC_VER      0x01
 #define IOAPIC_REDIR_TBL 0x10
-#define IOAPIC_VADDR    0xFFFFFFFFFFFFD000ULL
+#define IOAPIC_VADDR    0xFFFFFF1000001000ULL
 
 static uint32_t ioapic_read(uint64_t base_vaddr, uint8_t reg) {
     volatile uint32_t* ioregsel = (volatile uint32_t*)(uintptr_t)base_vaddr;
-    volatile uint32_t* iowin    = (volatile uint32_t*)(uintptr_t)(base_vaddr + 4);
+    volatile uint32_t* iowin    = (volatile uint32_t*)(uintptr_t)(base_vaddr + IOAPIC_IOWIN);
     *ioregsel = reg;
     asm volatile("mfence" ::: "memory");
     return *iowin;
@@ -306,68 +318,83 @@ static uint32_t ioapic_read(uint64_t base_vaddr, uint8_t reg) {
 
 static void ioapic_write(uint64_t base_vaddr, uint8_t reg, uint32_t val) {
     volatile uint32_t* ioregsel = (volatile uint32_t*)(uintptr_t)base_vaddr;
-    volatile uint32_t* iowin    = (volatile uint32_t*)(uintptr_t)(base_vaddr + 4);
+    volatile uint32_t* iowin    = (volatile uint32_t*)(uintptr_t)(base_vaddr + IOAPIC_IOWIN);
     *ioregsel = reg;
     asm volatile("mfence" ::: "memory");
     *iowin = val;
     asm volatile("mfence" ::: "memory");
 }
 
+static int ioapic_ready;
+static uint32_t ioapic_max_pin;
+static uint32_t ioapic_gsi_base;
+static spinlock_t ioapic_lock;
+
 void apic_ioapic_init(void) {
-    if (io_apic_count == 0) {
-        kprintf("[APIC] No I/O APICs found in MADT, using legacy PIC\n");
+    if (io_apic_count != 1 || !apic_present) return;
+
+    uint64_t phys = io_apics[0].address;
+    if (!phys || phys & (PAGE_SIZE - 1)) return;
+    /* PWT + PCD select UC memory with the default x86 PAT. */
+    uint64_t flags = PAGE_PRESENT | PAGE_WRITE | PAGE_NX | (1ULL << 3) | (1ULL << 4);
+    if (vmm_map_page(vmm_get_kernel_pml4(), IOAPIC_VADDR, phys, flags) != ERR_OK) {
+        kputs("[IOAPIC] register mapping failed; retaining PIC\n");
         return;
     }
 
-    /* Map the first I/O APIC MMIO */
-    uint64_t ioapic_phys = (uint64_t)io_apics[0].address;
-    uint32_t gsi_base = io_apics[0].gsi_base;
-
-    /* On KVM with in-kernel IOAPIC, MMIO reads at the ACPI-reported address
-     * return 0 (the in-kernel emulation doesn't expose registers via MMIO).
-     * Detect this by reading the version register — if it's 0, fall back
-     * to legacy PIC.  On TCG and bare metal, I/O APIC MMIO works correctly. */
-
-    err_t err = vmm_map_page(vmm_get_kernel_pml4(), IOAPIC_VADDR, ioapic_phys,
-                             PAGE_PRESENT | PAGE_WRITE | PAGE_NX);
-    if (err != ERR_OK) {
-        kprintf("[APIC] Failed to map I/O APIC MMIO at 0x%llx\n", ioapic_phys);
-        return;
-    }
-
-    /* Check if I/O APIC is accessible: KVM in-kernel IOAPIC returns 0 for
-     * all MMIO reads.  Detect by checking the version register. */
     uint32_t ver = ioapic_read(IOAPIC_VADDR, IOAPIC_VER);
-    if ((ver & 0xFF) == 0) {
-        kprintf("[APIC] I/O APIC at 0x%llx: version=0 (KVM in-kernel or inaccessible)"
-                " — using legacy PIC\n", ioapic_phys);
+    uint32_t pins = (ver >> 16) & 0xff;
+    if (ver == 0xffffffffU || !(ver & 0xff) || pins > 119) {
+        kprintf("[IOAPIC] invalid version at %llx (%x); retaining PIC\n", phys, ver);
         vmm_unmap_page(vmm_get_kernel_pml4(), IOAPIC_VADDR);
         return;
     }
-    uint32_t max_redir = (ver >> 16) & 0xFF;
-    kprintf("[APIC] I/O APIC 0: ID=%u, version=%u, max_redir=%u, GSI base=%u\n",
-            io_apics[0].id, ver & 0xFF, max_redir, gsi_base);
+    ioapic_max_pin = pins;
+    ioapic_gsi_base = io_apics[0].gsi_base;
+    spinlock_init(&ioapic_lock, "ioapic");
+    ioapic_ready = 1;
+    kprintf("[IOAPIC] read version %x, %u pins; routes unchanged\n", ver & 0xff, pins + 1);
+}
 
-    for (uint32_t irq = 0; irq <= max_redir && irq < 16; irq++) {
-        uint32_t dest = 0;
-        int polarity = 0, trigger = 0;
-        for (int s = 0; s < iso_count; s++) {
-            if (isos[s].source == irq) {
-                polarity = (isos[s].flags & 2) ? 1 : 0;
-                trigger  = (isos[s].flags & 8) ? 1 : 0;
-                kprintf("[APIC]   ISO IRQ%u → GSI%u, flags=%u (pol=%s trig=%s)\n",
-                        irq, isos[s].gsi, isos[s].flags,
-                        polarity ? "low" : "high", trigger ? "level" : "edge");
-                break;
-            }
-        }
-        uint32_t low = 32 + irq;
-        if (polarity) low |= (1 << 13);
-        if (trigger)  low |= (1 << 15);
-        low |= (1 << 16);
-        ioapic_write(IOAPIC_VADDR, IOAPIC_REDIR_TBL + 2 * irq, low);
-        ioapic_write(IOAPIC_VADDR, IOAPIC_REDIR_TBL + 2 * irq + 1, dest << 24);
+/* Called during platform setup with local IRQs disabled. The caller
+ * masks the legacy source first and restores it if this route fails. */
+err_t apic_ioapic_route_isa(uint8_t irq, uint8_t vector) {
+    if (!ioapic_ready || irq >= 16 || vector < 32 || apic_id > 255) return ERR_NOENT;
+    uint32_t gsi = irq, mode = 0;
+    int found = 0;
+    for (int i = 0; i < iso_count; ++i) {
+        if (isos[i].bus != 0 || isos[i].source != irq) continue;
+        if (found++) return ERR_INVAL;
+        unsigned polarity = isos[i].flags & 3, trigger = (isos[i].flags >> 2) & 3;
+        if (polarity == 2 || trigger == 2) return ERR_INVAL;
+        if (polarity == 3) mode |= 1U << 13;
+        if (trigger == 3) mode |= 1U << 15;
+        gsi = isos[i].gsi;
     }
-    kprintf("[APIC] I/O APIC programmed for IRQs 0-%u\n",
-            (max_redir < 15) ? max_redir : 15);
+    if (gsi < ioapic_gsi_base || gsi - ioapic_gsi_base > ioapic_max_pin) return ERR_NOENT;
+    uint8_t reg = IOAPIC_REDIR_TBL + 2 * (gsi - ioapic_gsi_base);
+    const uint32_t mask = 1U << 16, writable = 0x1afffU;
+    uint32_t new_lo = vector | mode, new_hi = apic_id << 24;
+    cpu_flags_t flags;
+    spinlock_acquire(&ioapic_lock, &flags);
+    uint32_t old_lo = ioapic_read(IOAPIC_VADDR, reg);
+    uint32_t old_hi = ioapic_read(IOAPIC_VADDR, reg + 1);
+    ioapic_write(IOAPIC_VADDR, reg, old_lo | mask);
+    ioapic_write(IOAPIC_VADDR, reg + 1, new_hi);
+    ioapic_write(IOAPIC_VADDR, reg, new_lo | mask);
+    int verified = ((ioapic_read(IOAPIC_VADDR, reg) ^ (new_lo | mask)) & writable) == 0
+                && ((ioapic_read(IOAPIC_VADDR, reg + 1) ^ new_hi) & 0xff000000U) == 0;
+    if (verified) {
+        ioapic_write(IOAPIC_VADDR, reg, new_lo);
+        verified = ((ioapic_read(IOAPIC_VADDR, reg) ^ new_lo) & writable) == 0;
+    }
+    if (!verified) {
+        ioapic_write(IOAPIC_VADDR, reg, old_lo | mask);
+        ioapic_write(IOAPIC_VADDR, reg + 1, old_hi);
+        ioapic_write(IOAPIC_VADDR, reg, old_lo);
+    }
+    spinlock_release(&ioapic_lock, flags);
+    if (!verified) return ERR_IO;
+    kprintf("[IOAPIC] ISA IRQ%u routed via GSI%u to vector %u\n", irq, gsi, vector);
+    return ERR_OK;
 }

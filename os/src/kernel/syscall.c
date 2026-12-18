@@ -1,11 +1,22 @@
+#include "opertur_version.h"
 #include "kernel.h"
 #include "syscall.h"
 #include "syscall_defs.h"
+#include "eventbus.h"
+#include "eventfd.h"
+#include "timerfd.h"
+#include "mqueue.h"
+#include "dns.h"
+#include "signalfd.h"
 #include "sched.h"
 #include "hal.h"
 #include "pmm.h"
 #include "vmm.h"
 #include "process.h"
+#include "service_group.h"
+#include "init_power.h"
+#include "power_request.h"
+#include "hpet.h"
 #include "vfs.h"
 #include "elf.h"
 #include "kmalloc.h"
@@ -14,6 +25,7 @@
 #include "pty.h"
 #include "net.h"
 #include "ntp.h"
+#include "platform_rtc.h"
 #include "errno.h"
 #include "security.h"
 #include "random.h"
@@ -36,6 +48,7 @@
 #include "route.h"
 #include "epoll.h"
 #include "shm.h"
+#include <sys/shm.h>
 
 #define USER_VIRT_START 0x40000000UL
 #define USER_VIRT_END   0x80000000UL
@@ -51,6 +64,7 @@ static int kernel_err_to_posix(int kerr) {
     case ERR_BADADDR:   return EFAULT;
     case ERR_BUSY:      return EBUSY;
     case ERR_TIMEOUT:   return ETIMEDOUT;
+    case ERR_INTR:      return EINTR;
     case ERR_AGAIN:     return EAGAIN;
     case ERR_FAULT:     return EFAULT;
     case ERR_NOSYS:     return ENOSYS;
@@ -152,17 +166,7 @@ int strncpy_from_user(void* dst, const void* src, size_t max) {
 static uint64_t sys_exit(int_frame_t* frame) {
     int exit_code = (int)frame->rdi;
     kputchar('X');
-    if (current_thread && current_thread->proc) {
-        process_t* proc = current_thread->proc;
-        unsigned long old = __sync_fetch_and_sub(&proc->thread_count, 1);
-        if (old == 1) {
-            /* Last thread — clean up the process */
-            proc->exit_code = exit_code;
-            proc->exited = true;
-            process_exit(proc, exit_code);
-        }
-    }
-    thread_exit(exit_code);
+    process_exit_current_thread(exit_code);
     return 0;
 }
 
@@ -187,26 +191,37 @@ static uint64_t sys_write(int_frame_t* frame) {
         return (uint64_t)written;
     }
 
-    char kbuf[512];
+    char stack_buf[512];
+    /* Let the filesystem batch metadata for regular bulk I/O. Keep small
+     * writes, terminal fallbacks and low-memory systems on the stack path. */
+    size_t capacity = count < 16384 ? count : 16384;
+    char* heap_buf = fd > 2 && capacity > sizeof(stack_buf) ? kmalloc(capacity) : NULL;
+    char* kbuf = heap_buf ? heap_buf : stack_buf;
+    if (!heap_buf) capacity = sizeof(stack_buf);
     size_t written = 0;
-    while (count > 0) {
-        size_t chunk = count;
-        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
-        if (copy_from_user(kbuf, buf + written, chunk) != 0)
-            return (uint64_t)(int64_t)ERR_FAULT;
+    int64_t error = ERR_OK;
+    while (written < count) {
+        size_t chunk = count - written;
+        if (chunk > capacity) chunk = capacity;
+        if (copy_from_user(kbuf, buf + written, chunk) != 0) {
+            error = ERR_FAULT;
+            break;
+        }
         int64_t ret = vfs_write(fd, kbuf, chunk);
-        if (ret < 0) {
-            if (fd >= 0 && fd <= 2) {
-                for (size_t i = 0; i < (written ? written : chunk); i++)
-                    kputchar(kbuf[i]);
-                return (uint64_t)(written ? written : chunk);
+        if (ret <= 0) {
+            if (ret < 0 && fd >= 0 && fd <= 2) {
+                for (size_t i = 0; i < chunk; i++) kputchar(kbuf[i]);
+                written += chunk;
+            } else {
+                error = ret;
             }
-            return (uint64_t)(int64_t)ERR_IO;
+            break;
         }
         written += (size_t)ret;
-        count -= (size_t)ret;
+        if ((uint64_t)ret < chunk) break;
     }
-    return (uint64_t)written;
+    if (heap_buf) kfree(heap_buf);
+    return written ? (uint64_t)written : (uint64_t)error;
 }
 
 static uint64_t sys_read(int_frame_t* frame) {
@@ -232,7 +247,7 @@ static uint64_t sys_read(int_frame_t* frame) {
         size_t chunk = count;
         if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
         int64_t ret = vfs_read(fd, kbuf, chunk);
-        if (ret < 0) return total ? (uint64_t)total : (uint64_t)(int64_t)ERR_IO;
+        if (ret < 0) return total ? (uint64_t)total : (uint64_t)ret;
         if (copy_to_user(buf + total, kbuf, (size_t)ret) != 0)
             return total ? (uint64_t)total : (uint64_t)(int64_t)ERR_FAULT;
         total += (size_t)ret;
@@ -293,6 +308,7 @@ static uint64_t sys_open(int_frame_t* frame) {
     if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     int fd = vfs_open(kernel_path, flags);
+    if (fd == ERR_EXIST) return (uint64_t)(int64_t)ERR_EXIST;
     if (fd < 0) return (uint64_t)(int64_t)ERR_NOENT;
     return (uint64_t)(uint32_t)fd;
 }
@@ -342,20 +358,53 @@ static uint64_t sys_writefile(int_frame_t* frame) {
         if (copy_from_user(kbuf, buf + written, chunk) != 0)
             return (uint64_t)(int64_t)ERR_FAULT;
         int64_t ret = vfs_write(fd, kbuf, chunk);
-        if (ret < 0) return (uint64_t)(int64_t)ERR_IO;
+        if (ret <= 0) return written ? (uint64_t)written : (uint64_t)ret;
         written += (size_t)ret;
         count -= (size_t)ret;
+        if ((uint64_t)ret < chunk) break;
     }
     return (uint64_t)written;
 }
 
-static uint64_t sys_execve(int_frame_t* frame) {
+static int copy_exec_vector(uint64_t list, char** out, int maximum,
+                            char* strings, size_t capacity, size_t* used) {
+    if (!list) return 0;
+    for (int i = 0; i <= maximum; ++i) {
+        uint64_t ptr;
+        if (copy_from_user(&ptr, (void*)(list + (size_t)i * sizeof ptr), sizeof ptr))
+            return ERR_FAULT;
+        if (!ptr) return i;
+        if (i == maximum || *used >= capacity) return ERR_INVAL;
+        out[i] = strings + *used;
+        for (;;) {
+            char c;
+            if (*used >= capacity) return ERR_INVAL;
+            if (copy_from_user(&c, (void*)ptr++, 1)) return ERR_FAULT;
+            strings[(*used)++] = c;
+            if (!c) break;
+        }
+    }
+    return ERR_INVAL;
+}
+
+static uint64_t exec_common(int_frame_t* frame, int with_args) {
     const char* path = (const char*)frame->rdi;
-    char kernel_path[256];
+    char kernel_path[256], strings[2048];
     if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     process_t* proc = current_thread ? current_thread->proc : NULL;
-    if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
+    if (!proc || !proc->cr3) return (uint64_t)(int64_t)ERR_INVAL;
+    if (proc->thread_count != 1) return (uint64_t)(int64_t)ERR_BUSY;
+    char* argv[32], *envp[16];
+    size_t bytes = 0;
+    int argc = 0, envc = 0;
+    if (with_args) {
+        argc = copy_exec_vector(frame->rsi, argv, 32, strings, sizeof strings, &bytes);
+        if (argc < 0) return (uint64_t)(int64_t)argc;
+        envc = copy_exec_vector(frame->rdx, envp, 16, strings, sizeof strings, &bytes);
+        if (envc < 0) return (uint64_t)(int64_t)envc;
+    }
+    if (!argc) { argv[0] = kernel_path; argc = 1; }
     int fd = vfs_open(kernel_path, 0);
     if (fd < 0) return (uint64_t)(int64_t)ERR_NOENT;
     uint64_t sz = (uint64_t)vfs_lseek(fd, 0, VFS_SEEK_END);
@@ -371,24 +420,54 @@ static uint64_t sys_execve(int_frame_t* frame) {
     }
     vfs_close(fd);
     if ((uint64_t)total < sz) { kfree(buf); return (uint64_t)(int64_t)ERR_IO; }
-    if (proc->cr3) {
-        ((uint64_t*)PHYS_TO_VIRT(proc->cr3))[255] = 0;
-        vmm_free_user_pages(proc->cr3);
-        uint64_t new_cr3 = pmm_alloc_page();
-        if (!new_cr3) { kfree(buf); return (uint64_t)(int64_t)ERR_NOMEM; }
-        kmemset((void*)PHYS_TO_VIRT(new_cr3), 0, PAGE_SIZE);
-        uint64_t* old_pml4 = (uint64_t*)PHYS_TO_VIRT(proc->cr3);
-        uint64_t* new_pml4 = (uint64_t*)PHYS_TO_VIRT(new_cr3);
-        for (int i = 256; i < 512; i++) new_pml4[i] = old_pml4[i];
-        pmm_free_page(proc->cr3);
-        proc->cr3 = new_cr3;
+    process_t* image = kmalloc(sizeof(*image));
+    uint64_t new_cr3 = pmm_alloc_page();
+    if (!image || !new_cr3) {
+        if (image) kfree(image);
+        if (new_cr3) pmm_free_page(new_cr3);
+        kfree(buf);
+        return (uint64_t)(int64_t)ERR_NOMEM;
     }
-    vma_cleanup(proc);
-    current_thread->cr3 = proc->cr3;
-    asm volatile("mov %0, %%cr3" : : "r" (proc->cr3) : "memory");
-    err_t e = elf_load(proc, buf, sz);
+    uint64_t old_cr3 = proc->cr3;
+    uint64_t* old_pml4 = (uint64_t*)PHYS_TO_VIRT(old_cr3);
+    uint64_t* new_pml4 = (uint64_t*)PHYS_TO_VIRT(new_cr3);
+    kmemset(image, 0, sizeof(*image));
+    kmemset(new_pml4, 0, PAGE_SIZE);
+    for (int i = 256; i < 512; ++i) new_pml4[i] = old_pml4[i];
+    image->cr3 = new_cr3;
+    image->pid = proc->pid;
+    process_image_start_t start;
+    err_t e = process_prepare_image(image, buf, sz, argc, argv, envc, envp, &start);
     kfree(buf);
-    if (e) return (uint64_t)(int64_t)e;
+    if (e != ERR_OK) {
+        vmm_free_user_pages(new_cr3);
+        pmm_free_page(new_cr3);
+        kfree(image);
+        return (uint64_t)(int64_t)e;
+    }
+    /* Commit only after the complete replacement image is ready. */
+    new_pml4[255] = (uint64_t)proc->pid;
+    cpu_flags_t irq = hal_save_irq();
+    proc->cr3 = new_cr3;
+    proc->entry_point = image->entry_point;
+    proc->user_stack_top = image->user_stack_top;
+    proc->mmap_brk = image->mmap_brk;
+    current_thread->cr3 = new_cr3;
+    current_thread->user_stack_page = start.stack_page;
+    asm volatile("mov %0, %%cr3" : : "r" (new_cr3) : "memory");
+    hal_restore_irq(irq);
+    kfree(image);
+    old_pml4[255] = 0;
+    vmm_free_user_pages(old_cr3);
+    pmm_free_page(old_cr3);
+    vma_cleanup(proc);
+    cpu_flags_t sig_flags;
+    spinlock_acquire(&proc->signal_lock, &sig_flags);
+    for (int sig = 1; sig < NSIG; ++sig) {
+        if (proc->signal_actions[sig].sa_handler != SIG_IGN)
+            proc->signal_actions[sig] = (sigaction_t){0};
+    }
+    spinlock_release(&proc->signal_lock, sig_flags);
 
     /* Check for setuid bit on the executable (unless no_new_privs) */
     if (!proc->no_new_privs) {
@@ -400,66 +479,75 @@ static uint64_t sys_execve(int_frame_t* frame) {
         }
     }
 
-    uint64_t stack_page = pmm_alloc_page();
-    if (!stack_page) return (uint64_t)(int64_t)ERR_NOMEM;
-    kmemset((void*)PHYS_TO_VIRT(stack_page), 0, PAGE_SIZE);
-    uint64_t user_stack = 0x70000000 + (aslr_rand() & 0xFF) * PAGE_SIZE;
-    vmm_map_page(proc->cr3, user_stack, stack_page, PAGE_USER | PAGE_WRITE);
-
-    uint8_t* stk = (uint8_t*)PHYS_TO_VIRT(stack_page);
-    uint64_t off = PAGE_SIZE;
-    size_t nlen = kstrlen(proc->name) + 1;
-    off -= nlen; kmemcpy(stk + off, proc->name, nlen);
-    off &= ~7ULL;
-    uint64_t prog_vaddr = user_stack + off;
-    off -= 8; *(uint64_t*)(stk + off) = 0;
-    off -= 8; *(uint64_t*)(stk + off) = 0;
-    off -= 8; *(uint64_t*)(stk + off) = 0;
-    off -= 8; *(uint64_t*)(stk + off) = prog_vaddr;
-    off -= 8; *(uint64_t*)(stk + off) = 1;
-
     frame->rip = proc->entry_point;
-    frame->rsp = user_stack + off;
-    frame->rdi = 1;
-    frame->rsi = user_stack + off + 8;
+    frame->rsp = start.rsp;
+    frame->rdi = (uint64_t)argc;
+    frame->rsi = start.argv;
+    frame->rdx = start.envp;
     return 0;
 }
 
-static uint64_t sys_fork(int_frame_t* frame) {
+static void discard_fork(process_t* child) {
+    if (child->cr3) {
+        ((uint64_t*)PHYS_TO_VIRT(child->cr3))[255] = 0;
+        vmm_free_user_pages(child->cr3);
+        pmm_free_page(child->cr3);
+        child->cr3 = 0;
+    }
+    vma_cleanup(child);
+    for (int i = 0; i < MAX_FDS; ++i)
+        if (child->fds[i].used) vfs_put_node(child->fds[i].node);
+    net_ns_release(child->net_ns);
+    process_reap(child);
+}
+static uint64_t sys_execve(int_frame_t* frame) { return exec_common(frame, 0); }
+static uint64_t sys_execve_args(int_frame_t* frame) { return exec_common(frame, 1); }
+
+static uint64_t fork_common(int_frame_t* frame, int new_group) {
     thread_t* parent = current_thread;
     process_t* pp = parent ? parent->proc : NULL;
     if (!pp) return (uint64_t)(int64_t)ERR_INVAL;
+    if (new_group && pp->service_group) return (uint64_t)(int64_t)ERR_PERM;
     /* Fork limit check */
     if (pp->fork_limit >= 0 && pp->fork_count >= pp->fork_limit) {
         audit_log(AUDIT_FORK_DENIED, "fork limit exceeded");
         return (uint64_t)(int64_t)ERR_PERM;
     }
-    process_t* cp = process_create(pp->name, pp->pid);
-    if (!cp) return (uint64_t)(int64_t)ERR_NOMEM;
+    process_t* (*create)(const char*, pid_t) =
+        new_group ? process_create_service : process_create;
+    process_t* cp = create(pp->name, pp->pid);
+    if (!cp) {
+        /* Idle usually reclaims retired threads. A continuously busy
+         * parent can reach allocation pressure before idle runs. */
+        sched_reap_zombies();
+        cp = create(pp->name, pp->pid);
+        if (!cp) return (uint64_t)(int64_t)ERR_NOMEM;
+    }
     /* Inherit parent's network namespace */
     if (pp->net_ns && pp->net_ns != &init_net_ns) {
         net_ns_release(cp->net_ns); /* release default from process_create */
         cp->net_ns = pp->net_ns;
         net_ns_retain(cp->net_ns);
     }
-    if (pp->cr3 && cp->cr3) {
-        err_t e = vmm_duplicate_user_pages(cp->cr3, pp->cr3);
-        if (e) {
-            ((uint64_t*)PHYS_TO_VIRT(cp->cr3))[255] = 0;
-            vmm_free_user_pages(cp->cr3);
-            pmm_free_page(cp->cr3);
-            cp->cr3 = 0;
-            return (uint64_t)(int64_t)e;
-        }
+    /* Keep VMA backing references before copying any shared leaf PTEs. */
+    err_t copied = vma_duplicate(cp);
+    if (copied == ERR_OK && pp->cr3 && cp->cr3)
+        copied = vmm_duplicate_user_pages(cp->cr3, pp->cr3);
+    if (copied != ERR_OK) {
+        discard_fork(cp);
+        return (uint64_t)(int64_t)copied;
     }
     cp->entry_point = pp->entry_point;
     cp->user_stack_top = pp->user_stack_top;
     cp->user_code_start = pp->user_code_start;
     cp->user_code_size = pp->user_code_size;
     cp->mmap_brk = pp->mmap_brk;
-    vma_duplicate(cp);
     thread_t* ct = thread_alloc();
-    if (!ct) return (uint64_t)(int64_t)ERR_NOMEM;
+    if (!ct) { sched_reap_zombies(); ct = thread_alloc(); }
+    if (!ct) {
+        discard_fork(cp);
+        return (uint64_t)(int64_t)ERR_NOMEM;
+    }
     uint64_t* sp = (uint64_t*)((uint8_t*)ct->kernel_stack + ct->kernel_stack_size);
 
     /* Build stack top-down: last pushes at lowest address = what switch_context pops first.
@@ -522,8 +610,8 @@ static uint64_t sys_fork(int_frame_t* frame) {
     ct->proc = cp;
     kstrncpy(ct->name, pp->name, THREAD_NAME_MAX - 1);
     all_threads_add(ct);
-    list_add_tail(&cp->threads, &ct->threads_node);
-    cp->thread_count++;
+    process_link_thread(cp, ct);
+    eventbus_publish(EV_PROCESS_CREATED, cp->pid, pp->pid, 0, 0);
     sched_add_thread(ct);
     pp->fork_count++;
     return cp->pid;
@@ -538,6 +626,11 @@ static uint64_t sys_sigreturn(int_frame_t* frame) {
     sigframe_t sf;
     if (copy_from_user(&sf, (void*)frame->rdi, sizeof(sf)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
+
+    /* Only allow a return to ordinary userspace with safe privilege flags. */
+    if (sf.cs != USER_CS || sf.ss != USER_DS ||
+        !is_user_range_valid(sf.rip, 1) || !is_user_range_valid(sf.rsp, 1))
+        return (uint64_t)(int64_t)ERR_INVAL;
 
     /* Restore all registers from the saved signal frame */
     frame->rax  = sf.rax;
@@ -557,7 +650,7 @@ static uint64_t sys_sigreturn(int_frame_t* frame) {
     frame->r15  = sf.r15;
     frame->rip  = sf.rip;
     frame->cs   = sf.cs;
-    frame->rflags = sf.rflags;
+    frame->rflags = (sf.rflags & 0x240CD5ULL) | 0x202ULL;
     frame->rsp  = sf.rsp;
     frame->ss   = sf.ss;
 
@@ -680,33 +773,47 @@ static uint64_t sys_clone(int_frame_t* frame) {
     ct->proc = proc;
     kstrncpy(ct->name, proc->name, THREAD_NAME_MAX - 1);
     all_threads_add(ct);
-    list_add_tail(&proc->threads, &ct->threads_node);
-    proc->thread_count++;
+    process_link_thread(proc, ct);
     sched_add_thread(ct);
 
     return proc->pid; /* Parent returns child PID */
 }
 
+static uint64_t sys_fork(int_frame_t* frame) { return fork_common(frame, 0); }
+static uint64_t sys_service_fork(int_frame_t* frame) { return fork_common(frame, 1); }
+
+static uint64_t sys_service_group(int_frame_t* frame) {
+    if (frame->rsi > OP_SERVICE_FORCE) return (uint64_t)(int64_t)ERR_INVAL;
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    return (uint64_t)(int64_t)process_service_group(self, (pid_t)frame->rdi, (unsigned)frame->rsi);
+}
+
 static uint64_t sys_kill(int_frame_t* frame) {
     pid_t pid = (pid_t)frame->rdi;
-    int sig = (int)frame->rsi;
+    int sig = signal_from_user((int)frame->rsi);
     if (sig < 0 || sig >= NSIG) return (uint64_t)(int64_t)ERR_INVAL;
     process_t* self = current_thread ? current_thread->proc : NULL;
-    /* Allow signaling self without capability check */
-    if (pid != (self ? self->pid : 0) && !cap_check(CAP_KILL))
-        return (uint64_t)(int64_t)ERR_PERM;
     process_t* p = process_find(pid);
-    if (!p) return (uint64_t)(int64_t)ERR_NOENT;
-    signal_send(pid, sig);
-    signal_process(p);
+    if (!p || p->exited) return (uint64_t)(int64_t)ERR_NOENT;
+    /* A supervisor can request handled shutdown of its own same-user child.
+     * Default/forced actions and unrelated targets still require CAP_KILL. */
+    sighandler_t handler = p->signal_actions[sig].sa_handler;
+    int child_term = self && sig == SIGTERM && p->ppid == self->pid &&
+        p->euid == self->euid && handler && handler != SIG_DFL && handler != SIG_IGN;
+    if (pid != (self ? self->pid : 0) && !child_term && !cap_check(CAP_KILL))
+        return (uint64_t)(int64_t)ERR_PERM;
+    if (sig) {
+        signal_send(pid, sig);
+        signal_process(p);
+    }
     return 0;
 }
 
 static uint64_t sys_sigaction(int_frame_t* frame) {
-    int sig = (int)frame->rdi;
+    int sig = signal_from_user((int)frame->rdi);
     sigaction_t* new_act = (sigaction_t*)frame->rsi;
     sigaction_t* old_act = (sigaction_t*)frame->rdx;
-    if (sig < 0 || sig >= NSIG) return (uint64_t)(int64_t)ERR_INVAL;
+    if (sig <= 0 || sig >= NSIG) return (uint64_t)(int64_t)ERR_INVAL;
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
 
@@ -724,35 +831,200 @@ static uint64_t sys_sigaction(int_frame_t* frame) {
     return 0;
 }
 
+static uint64_t sys_service_sigmask(int_frame_t* frame) {
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    if (!self || frame->rdi > 2) return (uint64_t)(int64_t)ERR_INVAL;
+    uint64_t user = 0;
+    if (frame->rsi && copy_from_user(&user, (void*)frame->rsi, sizeof user))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    uint64_t requested = service_signal_mask(user);
+    if (user != service_signal_user_mask(requested)) return (uint64_t)(int64_t)ERR_INVAL;
+    if (frame->rdx && (!is_user_range_valid(frame->rdx, sizeof user) ||
+                       !is_user_memory_mapped(frame->rdx, sizeof user, 1)))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    cpu_flags_t irq;
+    spinlock_acquire(&self->signal_lock, &irq);
+    uint64_t previous = service_signal_user_mask(self->blocked_signals);
+    if (frame->rsi) {
+        if (frame->rdi == 0) self->blocked_signals |= requested;
+        else if (frame->rdi == 1) self->blocked_signals &= ~requested;
+        else self->blocked_signals =
+            (self->blocked_signals & ~service_signal_mask(~0ULL)) | requested;
+    }
+    spinlock_release(&self->signal_lock, irq);
+    if (frame->rdx && copy_to_user((void*)frame->rdx, &previous, sizeof previous))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    /* Deliver custom unblocked signals at the normal syscall return. */
+    return 0;
+}
+
+static uint64_t sys_signalfd(int_frame_t* frame) {
+    if ((int)frame->rdi != -1) return (uint64_t)(int64_t)ERR_INVAL;
+    uint64_t mask;
+    if (copy_from_user(&mask, (void*)frame->rsi, sizeof mask))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)kernel_signalfd(mask, (int)frame->rdx);
+}
+
+static uint64_t sys_mq_open(int_frame_t* frame) {
+    char name[33];
+    mq_params_t attr;
+    if (copy_path_from_user((void*)frame->rdi, name, sizeof name) != 0 ||
+        (frame->r10 && copy_from_user(&attr, (void*)frame->r10, sizeof attr)))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)kernel_mq_open(name, (int)frame->rsi, (uint32_t)frame->rdx,
+                                            frame->r10 ? &attr : NULL);
+}
+
+static uint64_t sys_mq_unlink(int_frame_t* frame) {
+    char name[33];
+    if (copy_path_from_user((void*)frame->rdi, name, sizeof name) != 0)
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)kernel_mq_unlink(name);
+}
+
+static uint64_t mq_send_common(int_frame_t* frame, uint64_t timeout) {
+    uint8_t data[OP_MQ_MSG_MAX];
+    if (frame->rdx > sizeof data || frame->r10 > 31) return (uint64_t)(int64_t)ERR_INVAL;
+    if (frame->rdx && copy_from_user(data, (void*)frame->rsi, frame->rdx))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)kernel_mq_send((int)frame->rdi, data, (unsigned)frame->rdx,
+                                            (unsigned)frame->r10, timeout);
+}
+
+static uint64_t sys_mq_send(int_frame_t* frame) { return mq_send_common(frame, (uint64_t)-1); }
+static uint64_t sys_mq_send_wait(int_frame_t* frame) {
+    if (frame->r8 > OP_MQ_MAX_WAIT_MS) return (uint64_t)(int64_t)ERR_INVAL;
+    return mq_send_common(frame, frame->r8);
+}
+
+static uint64_t mq_receive_common(int_frame_t* frame, uint64_t timeout) {
+    uint8_t data[OP_MQ_MSG_MAX];
+    unsigned size = frame->rdx > sizeof data ? sizeof data : (unsigned)frame->rdx;
+    unsigned priority;
+    if (!is_user_range_valid(frame->rsi, size) || !is_user_memory_mapped(frame->rsi, size, 1) ||
+        (frame->r10 && (!is_user_range_valid(frame->r10, sizeof priority) ||
+                        !is_user_memory_mapped(frame->r10, sizeof priority, 1))))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    int ret = kernel_mq_receive((int)frame->rdi, data, size, &priority, timeout);
+    if (ret >= 0 && ((ret && copy_to_user((void*)frame->rsi, data, (size_t)ret)) ||
+                     (frame->r10 && copy_to_user((void*)frame->r10, &priority, sizeof priority))))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_mq_receive(int_frame_t* frame) { return mq_receive_common(frame, (uint64_t)-1); }
+static uint64_t sys_mq_receive_wait(int_frame_t* frame) {
+    if (frame->r8 > OP_MQ_MAX_WAIT_MS) return (uint64_t)(int64_t)ERR_INVAL;
+    return mq_receive_common(frame, frame->r8);
+}
+static uint64_t sys_mq_attr(int_frame_t* frame) {
+    mq_params_t change, old;
+    if ((!frame->rsi && !frame->rdx) ||
+        (frame->rsi && copy_from_user(&change, (void*)frame->rsi, sizeof change)) ||
+        (frame->rdx && (!is_user_range_valid(frame->rdx, sizeof old) ||
+                        !is_user_memory_mapped(frame->rdx, sizeof old, 1))))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    int ret = kernel_mq_attr((int)frame->rdi, frame->rsi ? &change : NULL, &old);
+    if (!ret && frame->rdx && copy_to_user((void*)frame->rdx, &old, sizeof old))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_mq_notify(int_frame_t* frame) {
+    if (frame->rsi > 31) return (uint64_t)(int64_t)ERR_INVAL;
+    return (uint64_t)(int64_t)kernel_mq_notify((int)frame->rdi, (int)frame->rsi);
+}
+
+static uint64_t sys_timerfd_create(int_frame_t* frame) {
+    return (uint64_t)(int64_t)kernel_timerfd_create((int)frame->rdi, (int)frame->rsi);
+}
+
+static uint64_t sys_timerfd_settime(int_frame_t* frame) {
+    if (frame->rsi) return (uint64_t)(int64_t)ERR_INVAL;
+    timerfd_spec_t value, old;
+    if (copy_from_user(&value, (void*)frame->rdx, sizeof value))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    if (frame->r10 && (!is_user_range_valid(frame->r10, sizeof old) ||
+                       !is_user_memory_mapped(frame->r10, sizeof old, 1)))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    int ret = kernel_timerfd_control((int)frame->rdi, &value, frame->r10 ? &old : NULL);
+    if (!ret && frame->r10 && copy_to_user((void*)frame->r10, &old, sizeof old))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_timerfd_gettime(int_frame_t* frame) {
+    timerfd_spec_t value;
+    int ret = kernel_timerfd_control((int)frame->rdi, NULL, &value);
+    if (!ret && copy_to_user((void*)frame->rsi, &value, sizeof value))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_eventfd(int_frame_t* frame) {
+    return (uint64_t)(int64_t)kernel_eventfd((unsigned)frame->rdi, (int)frame->rsi);
+}
+
+static uint64_t sys_child_event_next(int_frame_t* frame) {
+    pid_t self = process_get_current_pid();
+    if (self <= 0) return (uint64_t)(int64_t)ERR_PERM;
+    struct child_event event;
+    int ret = eventbus_child_next(self, frame->rdi, &event);
+    if (ret > 0 && copy_to_user((void*)frame->rsi, &event, sizeof event))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_system_exit_next(int_frame_t* frame) {
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    if (!self || self->pid != 1 || self->euid != 0)
+        return (uint64_t)(int64_t)ERR_PERM;
+    struct child_event event;
+    int ret = eventbus_child_next(0, frame->rdi, &event);
+    if (ret > 0 && copy_to_user((void*)frame->rsi, &event, sizeof event))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_service_event_open(int_frame_t* frame) {
+    return (uint64_t)(int64_t)kernel_service_event_open((unsigned)frame->rdi, (unsigned)frame->rsi);
+}
+
 static uint64_t sys_waitpid(int_frame_t* frame) {
-    pid_t pid = (pid_t)frame->rdi;
+    int64_t want = (int64_t)frame->rdi;
     int* status = (int*)frame->rsi;
     int options = (int)frame->rdx;
-    (void)options;
-    if (pid == 0) return (uint64_t)(int64_t)ERR_INVAL;
-    process_t* p = process_find(pid);
-    if (!p) return (uint64_t)(int64_t)ERR_NOENT;
-
-    while (!p->exited) {
-        /* If WUNTRACED, return for stopped processes */
-        if ((options & WUNTRACED) && (p->flags & PROC_FLAG_STOPPED)) {
-            if (status) {
-                int code = W_STOPCODE(SIGTSTP);
-                if (copy_to_user(status, &code, sizeof(code)) != 0)
-                    return (uint64_t)(int64_t)ERR_FAULT;
-            }
-            return pid;
+    pid_t self = process_get_current_pid();
+    if ((want != -1 && want <= 0) || (options & ~(WNOHANG | WUNTRACED)))
+        return (uint64_t)(int64_t)ERR_INVAL;
+    if (!self) return (uint64_t)(int64_t)ERR_NOENT;
+    for (;;) {
+        int code, exited;
+        int64_t child = process_wait_peek(self, (pid_t)want, options, &code, &exited);
+        if (child < 0) return (uint64_t)child;
+        if (child == 0) {
+            if (options & WNOHANG) return 0;
+            /* Recheck after a short scheduler sleep rather than risking a
+             * lost wake between the table lookup and wait-queue enqueue. */
+            thread_sleep(5);
+            continue;
         }
-        sched_block(&p->exit_waiters);
-    }
-
-    if (status) {
-        int code = p->exit_code;
-        if (copy_to_user(status, &code, sizeof(code)) != 0)
+        if (status && copy_to_user(status, &code, sizeof(code)))
             return (uint64_t)(int64_t)ERR_FAULT;
+        if (!exited || process_reap_child(self, (pid_t)child) == ERR_OK)
+            return (uint64_t)child;
+        /* A concurrent waiter consumed this one. Rescan our own children. */
     }
-    process_reap(p);
-    return pid;
+}
+
+static uint64_t sys_dir_name_at(int_frame_t* frame) {
+    char name[OP_DIR_NAME_CAP];
+    if (frame->rsi != (uint32_t)frame->rsi) return (uint64_t)(int64_t)ERR_INVAL;
+    int ret = vfs_dir_name_at((int)frame->rdi, (uint32_t)frame->rsi, name);
+    if (ret == 1 && copy_to_user((void*)frame->rdx, name, kstrlen(name) + 1))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
 }
 
 static uint64_t sys_getppid(int_frame_t* frame) {
@@ -785,16 +1057,19 @@ static uint64_t sys_reboot(int_frame_t* frame) {
     (void)frame;
     if (!cap_check(CAP_SYS_BOOT)) return (uint64_t)(int64_t)ERR_PERM;
     audit_log(AUDIT_SENSITIVE_CALL, "reboot");
-    hal_reboot();
-    return 0;
+    return (int64_t)init_power_request(OP_POWER_REBOOT);
+}
+
+static uint64_t sys_init_power(int_frame_t* frame) {
+    if (frame->rdi > OP_POWER_CONSOLE_REBOOT) return (int64_t)ERR_INVAL;
+    return (int64_t)init_power_control((unsigned)frame->rdi);
 }
 
 static uint64_t sys_pwrdown(int_frame_t* frame) {
     (void)frame;
     if (!cap_check(CAP_SYS_BOOT)) return (uint64_t)(int64_t)ERR_PERM;
     audit_log(AUDIT_SENSITIVE_CALL, "poweroff");
-    hal_poweroff();
-    return 0;
+    return (int64_t)init_power_request(OP_POWER_OFF);
 }
 
 static uint64_t sys_create(int_frame_t* frame) {
@@ -818,13 +1093,14 @@ static uint64_t sys_mkdir(int_frame_t* frame) {
 }
 
 static uint64_t sys_unlink(int_frame_t* frame) {
-    const char* path = (const char*)frame->rdi;
-    char kernel_path[256];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
+    char path[256];
+    if (copy_path_from_user((const char*)frame->rdi, path, sizeof path) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
-    int r = vfs_unlink(kernel_path);
-    if (r < 0) return (uint64_t)(int64_t)ERR_IO;
-    return 0;
+    if (path[0] != '/' || !path[1]) return (uint64_t)(int64_t)ERR_INVAL;
+    vfs_node_t* node = vfs_find_nofollow(path);
+    if (!node) return (uint64_t)(int64_t)ERR_NOENT;
+    if (node->flags & 1) return (uint64_t)(int64_t)ERR_INVAL;
+    return vfs_unlink(path) == 0 ? 0 : (uint64_t)(int64_t)ERR_IO;
 }
 
 static uint64_t sys_pipe(int_frame_t* frame) {
@@ -919,7 +1195,7 @@ static uint64_t sys_mmap(int_frame_t* frame) {
             page_entry_t* pte = vmm_walk_pagetable(proc->cr3, p);
             if (pte && (*pte & PAGE_PRESENT)) {
                 uint64_t phys = *pte & ~0xFFFULL;
-                pmm_free_page(phys);
+                if (!(*pte & PAGE_FILE_OWNED)) pmm_free_page(phys);
                 vmm_unmap_page(proc->cr3, p);
             }
         }
@@ -1043,6 +1319,8 @@ static uint64_t sys_setpgid(int_frame_t* frame) {
         return (uint64_t)(int64_t)ERR_PERM;
     if (pgid == 0)
         pgid = proc->pid;
+    if (proc->service_group && pgid != proc->service_group)
+        return (uint64_t)(int64_t)ERR_PERM;
     proc->pgid = pgid;
     return 0;
 }
@@ -1455,15 +1733,19 @@ static uint64_t sys_clock_gettime(int_frame_t* frame) {
         int64_t tv_sec;
         int64_t tv_nsec;
     } ts;
-    (void)clk_id;
-
-    if (clk_id == 0) {
+    if (clk_id == 2) {
+        uint64_t now;
+        int rc = platform_rtc_epoch(&now);
+        if (rc) return (uint64_t)(int64_t)rc;
+        ts.tv_sec = (int64_t)now;
+        ts.tv_nsec = 0;
+    } else if (clk_id == 0) {
         uint64_t now = ntp_get_time();
         if (now == 0) return (uint64_t)(int64_t)ERR_NOSYS;
         ts.tv_sec = (int64_t)now;
         ts.tv_nsec = (int64_t)(hal_timer_get_ns() % 1000000000ULL);
     } else {
-        uint64_t ns = hal_timer_get_ns();
+        uint64_t ns = hpet_present ? hpet_ns() : hal_timer_get_ns();
         ts.tv_sec = (int64_t)(ns / 1000000000ULL);
         ts.tv_nsec = (int64_t)(ns % 1000000000ULL);
     }
@@ -1923,7 +2205,7 @@ static uint64_t sys_uname(int_frame_t* frame) {
     kmemset(&uts, 0, sizeof(uts));
     kstrncpy(uts.sysname, "OPERtur", sizeof(uts.sysname) - 1);
     kstrncpy(uts.nodename, "oper", sizeof(uts.nodename) - 1);
-    kstrncpy(uts.release, "0.1.0", sizeof(uts.release) - 1);
+    kstrncpy(uts.release, OPERTUR_VERSION, sizeof(uts.release) - 1);
     kstrncpy(uts.version, "TRY1", sizeof(uts.version) - 1);
     kstrncpy(uts.machine, "x86_64", sizeof(uts.machine) - 1);
     if (copy_to_user(user_buf, &uts, sizeof(uts)) != 0)
@@ -1940,8 +2222,19 @@ static uint64_t sys_nanosleep(int_frame_t* frame) {
     struct ktimespec { int64_t sec; int64_t nsec; } kreq;
     if (copy_from_user(&kreq, user_req, sizeof(kreq)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
+    if (kreq.sec < 0 || kreq.nsec < 0 || kreq.nsec >= 1000000000 ||
+        (uint64_t)kreq.sec > (~0ULL - 999) / 1000)
+        return (uint64_t)(int64_t)ERR_INVAL;
     uint64_t ms = (uint64_t)kreq.sec * 1000ULL + (uint64_t)kreq.nsec / 1000000ULL;
-    thread_sleep(ms);
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    /* Long sleeps in managed services must return to a safe exit boundary. */
+    if (self && self->service_group) {
+        while (ms > 100 && !process_service_forced(self)) {
+            thread_sleep(100);
+            ms -= 100;
+        }
+        if (!process_service_forced(self)) thread_sleep(ms);
+    } else thread_sleep(ms);
     if (user_rem) {
         struct ktimespec remaining;
         kmemset(&remaining, 0, sizeof(remaining));
@@ -1958,9 +2251,10 @@ static uint64_t sys_sync(int_frame_t* frame) {
 }
 
 static uint64_t sys_fsync(int_frame_t* frame) {
-    (void)frame;
-    block_sync();
-    return ERR_OK;
+    int fd = (int)frame->rdi;
+    if (fd < 0 || fd >= VFS_MAX_FDS || !vfs_get_fd_table()[fd].used)
+        return (uint64_t)(int64_t)ERR_BADFD;
+    return (uint64_t)(int64_t)block_sync();
 }
 
 static uint64_t sys_fchmod(int_frame_t* frame) {
@@ -2061,6 +2355,66 @@ extern uint64_t sys_futex(int_frame_t* frame);
 extern uint64_t sys_epoll_create1(int_frame_t* frame);
 extern uint64_t sys_epoll_ctl(int_frame_t* frame);
 extern uint64_t sys_epoll_wait(int_frame_t* frame);
+
+static uint64_t sys_dns_lookup4_at(int_frame_t* frame) {
+    char name[254];
+    uint8_t server[4], result[4];
+    if (copy_path_from_user((void*)frame->rdi, name, sizeof name) ||
+        (frame->rsi && copy_from_user(server, (void*)frame->rsi, sizeof server)) ||
+        !is_user_range_valid(frame->rdx, sizeof result) ||
+        !is_user_memory_mapped(frame->rdx, sizeof result, 1))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    if (!frame->r10 || frame->r10 > 5000) return (uint64_t)(int64_t)ERR_INVAL;
+    int ret = frame->rsi ? dns_lookup4_at(name, server, result, (unsigned)frame->r10)
+                         : dns_lookup4(name, result, (unsigned)frame->r10);
+    if (!ret && copy_to_user((void*)frame->rdx, result, sizeof result))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+static uint64_t sys_dns_lookup6_at(int_frame_t* frame) {
+    char name[254];
+    uint8_t server[4], result[16];
+    if (copy_path_from_user((void*)frame->rdi, name, sizeof name) ||
+        (frame->rsi && copy_from_user(server, (void*)frame->rsi, sizeof server)) ||
+        !is_user_range_valid(frame->rdx, sizeof result) ||
+        !is_user_memory_mapped(frame->rdx, sizeof result, 1))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    if (!frame->r10 || frame->r10 > 5000) return (uint64_t)(int64_t)ERR_INVAL;
+    int ret = frame->rsi ? dns_lookup6_at(name, server, result, (unsigned)frame->r10)
+                         : dns_lookup6(name, result, (unsigned)frame->r10);
+    if (!ret && copy_to_user((void*)frame->rdx, result, sizeof result))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
+
+extern int shell_console_claim(process_t* self);
+static uint64_t sys_console_claim(int_frame_t* frame) {
+    (void)frame;
+    return (uint64_t)(int64_t)shell_console_claim(current_thread ? current_thread->proc : NULL);
+}
+extern int shell_console_foreground(process_t* self, uint64_t pid);
+static uint64_t sys_console_foreground(int_frame_t* frame) {
+    return (uint64_t)(int64_t)shell_console_foreground(current_thread ? current_thread->proc : NULL, frame->rdi);
+}
+
+static uint64_t sys_shmget(int_frame_t* f) {
+    return (uint64_t)(int64_t)kernel_shmget((int)f->rdi, f->rsi, (int)f->rdx);
+}
+static uint64_t sys_shmat(int_frame_t* f) {
+    return kernel_shmat((int)f->rdi, f->rsi, (int)f->rdx);
+}
+static uint64_t sys_shmdt(int_frame_t* f) {
+    return (uint64_t)(int64_t)kernel_shmdt(f->rdi);
+}
+static uint64_t sys_shmctl(int_frame_t* f) {
+    struct shmid_ds info;
+    int cmd = (int)f->rsi;
+    int ret = kernel_shmctl((int)f->rdi, cmd, &info);
+    if (!ret && cmd == IPC_STAT && copy_to_user((void*)f->rdx, &info, sizeof info))
+        ret = ERR_FAULT;
+    return (uint64_t)(int64_t)ret;
+}
 
 static uint64_t sys_shm_open_wrapper(int_frame_t* frame) {
     const char* uname = (const char*)frame->rdi;
@@ -2178,9 +2532,40 @@ static syscall_fn syscall_table[] = {
     sys_epoll_wait,        /* 93 */
     sys_shm_open_wrapper,          /* 94 */
     sys_shm_unlink_wrapper,        /* 95 */
+    sys_child_event_next,          /* 96 */
+    sys_eventfd,                   /* 97 */
+    sys_timerfd_create,            /* 98 */
+    sys_timerfd_settime,           /* 99 */
+    sys_timerfd_gettime,           /* 100 */
+    sys_mq_open,                   /* 101 */
+    sys_mq_unlink,                 /* 102 */
+    sys_mq_send,                   /* 103 */
+    sys_mq_receive,                /* 104 */
+    sys_service_sigmask,           /* 105 */
+    sys_signalfd,                  /* 106 */
+    sys_execve_args,               /* 107 */
+    sys_shmget,                    /* 108 */
+    sys_shmat,                     /* 109 */
+    sys_shmdt,                     /* 110 */
+    sys_shmctl,                    /* 111 */
+    sys_dns_lookup4_at,            /* 112 */
+    sys_dir_name_at,               /* 113 */
+    sys_system_exit_next,          /* 114 */
+    sys_mq_send_wait,              /* 115 */
+    sys_mq_receive_wait,           /* 116 */
+    sys_mq_attr,                   /* 117 */
+    sys_mq_notify,                 /* 118 */
+    sys_service_event_open,        /* 119 */
+    sys_dns_lookup6_at,            /* 120 */
+    sys_console_claim,             /* 121 */
+    sys_console_foreground,        /* 122 */
+    sys_service_fork,              /* 123 */
+    sys_service_group,             /* 124 */
+    sys_init_power,                /* 125 */
 };
 
 void syscall_init(void) {
+    kernel_mq_init();
     kprintf("[SYSCALL] int 0x80 handler registered, %lu syscalls\n", SYSCALL_COUNT);
 }
 
@@ -2201,10 +2586,11 @@ void syscall_handler(int_frame_t* frame) {
         }
     }
     int64_t ret = (int64_t)syscall_table[num](frame);
+    if (num == SYS_SIGRETURN && ret == 0) return; /* preserve restored rax */
     /* Translate kernel ERR_* to POSIX errno for userspace.
      * Positive return values (fds, byte counts) pass through unchanged. */
     if (ret < 0) {
-        int perr = kernel_err_to_posix((int)(-ret));
+        int perr = kernel_err_to_posix((int)ret);
         ret = -(int64_t)perr;
     }
     frame->rax = (uint64_t)ret;

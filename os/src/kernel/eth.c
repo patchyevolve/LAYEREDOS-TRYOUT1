@@ -75,6 +75,8 @@ err_t eth_send(const uint8_t* dst_mac, uint16_t type,
     kmemcpy(hdr->src, nic.mac, ETH_ALEN);
     hdr->type = __builtin_bswap16(type);
     kmemcpy(hdr->payload, data, len);
+    if (frame_len > ETH_HDR_LEN + len)
+        kmemset(hdr->payload + len, 0, frame_len - ETH_HDR_LEN - len);
 
     return nic.send(&nic, buf, frame_len);
 }

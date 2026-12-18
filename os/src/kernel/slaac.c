@@ -78,7 +78,7 @@ err_t slaac_configure(void) {
             break;
         }
         if (hpet_present && hpet_ns() >= hpet_deadline) break;
-        thread_yield();
+        thread_sleep((uint64_t)step);
     }
 
     if (!slaac_ra.received) {
@@ -134,15 +134,15 @@ err_t slaac_configure(void) {
                                        nic.mac, global_addr);
                 ipv6_set_addr(global_addr);
 
-                /* Add route: prefix/64 via RA source (the router) */
-                route_add_v6(prefix_opt + 16, prefix_len, slaac_ra.src);
-                kprintf("[SLAAC] Added route for /%d prefix via router\n", prefix_len);
-
-                /* Add default route ::/0 via RA source */
-                uint8_t all_zero[16];
-                kmemset(all_zero, 0, 16);
-                route_add_v6(all_zero, 0, slaac_ra.src);
-                kprintf("[SLAAC] Added default route via RA source\n");
+                const uint8_t all_zero[16] = {0};
+                if (on_link) {
+                    route_add_v6(prefix_opt + 16, prefix_len, all_zero);
+                    kprintf("[SLAAC] Added on-link route for /%d prefix\n", prefix_len);
+                }
+                if (ra[6] || ra[7]) {
+                    route_add_v6(all_zero, 0, slaac_ra.src);
+                    kprintf("[SLAAC] Added default route via RA source\n");
+                }
 
                 found_prefix = 1;
             }

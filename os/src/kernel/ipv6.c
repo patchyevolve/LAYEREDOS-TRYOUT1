@@ -64,6 +64,15 @@ static void ipv6_eth_handler(const uint8_t* src_mac, uint16_t type,
     }
 }
 
+static int ipv6_link_local(const uint8_t* addr) {
+    return addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80;
+}
+
+void ipv6_pick_source(const uint8_t* dst, uint8_t* out) {
+    int local = ipv6_link_local(dst) || (dst[0] == 0xff && (dst[1] & 0x0f) <= 2);
+    kmemcpy(out, !local && ipv6_has_global_addr() ? GLOBAL_IPV6 : LINK_LOCAL, 16);
+}
+
 int ipv6_send(const uint8_t* dst, uint8_t next_header,
               const uint8_t* data, uint32_t len) {
     if (!ipv6_initialized) return ERR_NOSYS;
@@ -74,13 +83,11 @@ int ipv6_send(const uint8_t* dst, uint8_t next_header,
     hdr->ver_tc_flow = __builtin_bswap32(0x60000000);
     hdr->payload_len = __builtin_bswap16(len);
     hdr->next_header = next_header;
-    hdr->hop_limit = IPV6_HOP_LIMIT;
+    /* Router/Neighbor Discovery is link-local (RFC 4861). */
+    hdr->hop_limit = next_header == IPV6_NEXT_ICMPV6 && len >= 1 &&
+        data[0] >= 133 && data[0] <= 137 ? 255 : IPV6_HOP_LIMIT;
 
-    if (ipv6_has_global_addr() && (dst[0] != 0xFE || dst[1] != 0x80)) {
-        kmemcpy(hdr->src, GLOBAL_IPV6, 16);
-    } else {
-        kmemcpy(hdr->src, LINK_LOCAL, 16);
-    }
+    ipv6_pick_source(dst, hdr->src);
     kmemcpy(hdr->dst, dst, 16);
     kmemcpy(buf + IPV6_HDR_LEN, data, len);
 
@@ -92,7 +99,10 @@ int ipv6_send(const uint8_t* dst, uint8_t next_header,
         next_mac[4] = dst[14]; next_mac[5] = dst[15];
         e = ERR_OK;
     } else {
-        e = ndp_resolve(dst, next_mac, 30000);
+        uint8_t next_hop[16];
+        if (ipv6_link_local(dst)) kmemcpy(next_hop, dst, 16);
+        else if (route_lookup_v6(dst, next_hop) != ERR_OK) return ERR_NOENT;
+        e = ndp_resolve(next_hop, next_mac, 3000);
     }
     if (e != ERR_OK) {
         kprintf("[IPv6] NDP resolve failed\n");

@@ -6,6 +6,7 @@
 #include "kmalloc.h"
 #include "process.h"
 #include "hal.h"
+#include "hpet.h"
 
 #define USER_VIRT_START 0x40000000UL
 #define USER_VIRT_END   0x80000000UL
@@ -46,17 +47,19 @@ typedef struct {
 
 static epoll_instance_t epoll_instances[MAX_EPOLL_INSTANCES];
 static int epoll_used[MAX_EPOLL_INSTANCES];
+static spinlock_t epoll_slots_lock;
+
+static void epoll_release(void* private_data) {
+    epoll_instance_t* ep = private_data;
+    cpu_flags_t flags;
+    spinlock_acquire(&epoll_slots_lock, &flags);
+    epoll_used[ep - epoll_instances] = 0;
+    spinlock_release(&epoll_slots_lock, flags);
+}
 
 /* VFS file ops for epoll fds */
 static int epoll_vfs_open(vfs_node_t* node) {
     (void)node;
-    return 0;
-}
-
-static int epoll_vfs_close(vfs_node_t* node) {
-    epoll_instance_t* ep = (epoll_instance_t*)node->private_data;
-    if (ep)
-        ep->used = 0;
     return 0;
 }
 
@@ -72,7 +75,6 @@ static int64_t epoll_vfs_write(vfs_node_t* node, const void* buf, uint64_t count
 
 static vfs_file_ops_t epoll_vfs_ops = {
     .open  = epoll_vfs_open,
-    .close = epoll_vfs_close,
     .read  = epoll_vfs_read,
     .write = epoll_vfs_write,
 };
@@ -83,6 +85,7 @@ static vfs_fs_t epoll_fs = {
 };
 
 void epoll_init(void) {
+    spinlock_init(&epoll_slots_lock, "epoll_slots");
     kmemset(epoll_instances, 0, sizeof(epoll_instances));
     kmemset(epoll_used, 0, sizeof(epoll_used));
     kprintf("[EPOLL] epoll subsystem initialized\n");
@@ -107,15 +110,13 @@ int do_epoll_create1(int flags) {
     (void)flags;
 
     int idx = -1;
+    cpu_flags_t flags_irq;
+    spinlock_acquire(&epoll_slots_lock, &flags_irq);
     for (int i = 0; i < MAX_EPOLL_INSTANCES; i++) {
-        if (!epoll_used[i]) {
-            idx = i;
-            break;
-        }
+        if (!epoll_used[i]) { idx = i; epoll_used[i] = 1; break; }
     }
+    spinlock_release(&epoll_slots_lock, flags_irq);
     if (idx < 0) return ERR_NOMEM;
-
-    epoll_used[idx] = 1;
     epoll_instance_t* ep = &epoll_instances[idx];
     kmemset(ep, 0, sizeof(epoll_instance_t));
     spinlock_init(&ep->lock, "epoll_lock");
@@ -123,7 +124,7 @@ int do_epoll_create1(int flags) {
 
     vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
     if (!node) {
-        epoll_used[idx] = 0;
+        epoll_release(ep);
         return ERR_NOMEM;
     }
     kmemset(node, 0, sizeof(vfs_node_t));
@@ -131,6 +132,7 @@ int do_epoll_create1(int flags) {
     node->fs = &epoll_fs;
     node->private_data = ep;
     node->dynamic = 1;
+    node->destructor = epoll_release;
 
     vfs_fd_t* ft = vfs_get_fd_table();
     int fd = -1;
@@ -151,7 +153,7 @@ int do_epoll_create1(int flags) {
 
     if (fd < 0) {
         kfree(node);
-        epoll_used[idx] = 0;
+        epoll_release(ep);
         return ERR_NOMEM;
     }
 
@@ -224,9 +226,14 @@ int do_epoll_wait(int epfd, epoll_event_t* user_events, int maxevents, int timeo
     if (maxevents <= 0) return ERR_INVAL;
     if (maxevents > MAX_EPOLL_ITEMS) maxevents = MAX_EPOLL_ITEMS;
 
-    uint64_t deadline = 0;
-    if (timeout > 0)
-        deadline = rdtsc() + (uint64_t)timeout * tsc_khz;
+    /* timerfd measures expirations on the monotonic clock. Use the same
+     * HPET source for wait deadlines when available; only keep the
+     * existing calibrated TSC timeout on the PIT-only profile. */
+    int use_hpet = hpet_present;
+    uint64_t units_per_ms = use_hpet ? 1000000ULL : (tsc_khz ? tsc_khz : 1000000ULL);
+    uint64_t deadline = timeout > 0
+        ? (use_hpet ? hpet_ns() : rdtsc()) + (uint64_t)timeout * units_per_ms
+        : 0;
 
     while (1) {
         epoll_event_t evbuf[MAX_EPOLL_ITEMS];
@@ -263,17 +270,15 @@ int do_epoll_wait(int epfd, epoll_event_t* user_events, int maxevents, int timeo
         }
 
         if (timeout == 0) return 0;
-        if (timeout > 0 && rdtsc() >= deadline) return 0;
-
-        {
-            int sleep_ms = 10;
-            if (timeout > 0) {
-                int64_t remaining = (int64_t)((deadline - rdtsc()) / tsc_khz);
-                if (remaining <= 0) return 0;
-                if (remaining < sleep_ms) sleep_ms = (int)remaining;
-            }
-            thread_sleep((uint64_t)sleep_ms);
+        uint64_t sleep_ms = 10;
+        if (timeout > 0) {
+            uint64_t now = use_hpet ? hpet_ns() : rdtsc();
+            if (now >= deadline) return 0;
+            uint64_t remaining = deadline - now;
+            uint64_t ms = (remaining + units_per_ms - 1) / units_per_ms;
+            if (ms < sleep_ms) sleep_ms = ms;
         }
+        thread_sleep(sleep_ms);
     }
 }
 

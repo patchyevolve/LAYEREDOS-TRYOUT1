@@ -11,11 +11,12 @@
 typedef struct __attribute__((packed)) {
     uint8_t  boot_code[440];
     uint32_t disk_id;
-    uint32_t reserved;
+    uint16_t reserved;
     struct {
         uint8_t  status;
-        uint8_t  type[3];
         uint8_t  start_chs[3];
+        uint8_t  type;
+        uint8_t  end_chs[3];
         uint32_t start_lba;
         uint32_t sector_count;
     } mbr_part[4];
@@ -48,6 +49,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  name[GPT_PART_NAME];  /* UTF-16LE */
 } gpt_entry_t;
 
+uint32_t gpt_crc32(const void* data, size_t size);
 void gpt_scan(void);
 void mbr_scan_opertur(void);
 

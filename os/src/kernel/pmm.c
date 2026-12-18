@@ -950,6 +950,9 @@ err_t pmm_init(uint64_t mem_size_phys, uint64_t mb_info_phys) {
     pmm_mark_region_used(owner_base, owner_end);
     if (mod_start) pmm_mark_region_used(mod_start, mod_end);
 
+    /* The marking phase counts free bits; the construction phase counts
+     * pages actually linked on the node lists. Do not add the two. */
+    list_free_count = 0;
     parse_mb_mmap(mb_info_phys);
 
     kprintf("[PMM] Free: %lu pages (%lu MB) on node 0\n",

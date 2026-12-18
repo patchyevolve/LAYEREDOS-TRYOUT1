@@ -66,6 +66,7 @@ acquire, they remain disabled.  This makes spinlocks safe to nest with
 
 ```c
 typedef struct mutex {
+    spinlock_t   state_lock;    // owner, availability and waiter publication
     volatile int locked;       // 0 = free, 1 = held
     uint64_t     owner_tid;    // thread ID of lock holder
     wait_queue_t wait_queue;   // threads waiting to acquire
@@ -77,24 +78,26 @@ Unlike a spinlock, a mutex puts the calling thread to sleep when contended.
 
 ### `mutex_lock(m, timeout_ms)`
 
-Tries `__sync_bool_compare_and_swap(&m->locked, 0, 1)`.  On success,
-records `owner_tid` and saves `orig_priority`.
+Acquires `state_lock` to check the deadline and availability, then records
+ownership if the lock can be taken. A zero timeout tries once; if it is
+held, that returns `ERR_BUSY`. UINT64_MAX selects an indefinite wait.
+Either kind of contending waiter may boost the owner's priority. Wait
+registration happens before the scheduler releases `state_lock`.
 
-On failure:
-1. If `timeout_ms == 0`, returns `ERR_BUSY` immediately.
-2. **Priority inheritance:** if the current thread has higher priority
-   than the owner, boosts the owner's priority to avoid priority inversion.
-3. Checks timeout, returns `ERR_TIMEOUT` if exceeded.
-4. Calls `sched_block(&m->wait_queue)` to sleep until woken.
+A finite wait registers one absolute monotonic deadline. Unlock and the
+scheduler timer remove and complete the same entry under the run-queue
+lock, so it becomes runnable once. Expiry does not depend on an unlock.
+An early wake is not a handoff: the waiter checks the same deadline
+before acquiring or registering again. Finite values above the signed
+half-range of the nanosecond counter are rejected so deadlines compare
+across wrap. Scheduling can delay when the runnable waiter returns.
 
 ### `mutex_unlock(m)`
 
-Ownership check: if `current_thread->id != m->owner_tid`, returns
-`ERR_PERM` (audit fix C21).
-
-Clears `locked`, restores the owner's original priority (undo inheritance),
-then calls `sched_wake(&m->wait_queue)` to wake all waiters.  Waiters
-race to re-acquire using CAS; all but one will go back to sleep.
+Rejects unlock of an unheld mutex or unlock by a different thread. Under
+`state_lock`, restores the owner's priority, clears ownership, and wakes
+the queued finite and indefinite waiters. They compete for ownership
+under the state lock.
 
 ---
 
@@ -104,32 +107,26 @@ race to re-acquire using CAS; all but one will go back to sleep.
 
 ```c
 typedef struct condvar {
+    spinlock_t   publication_lock;
     wait_queue_t wait_queue;
 } condvar_t;
 ```
 
 ### `condvar_wait(cv, m)`
 
-```c
-mutex_unlock(m);
-sched_block(&cv->wait_queue);
-mutex_lock(m, (uint64_t)-1);
-```
+Wait with the predicate mutex held, and recheck the predicate in a loop.
+The publication lock serializes signal/broadcast with releasing the mutex
+and publishing the waiter. The scheduler drops that lock only after
+registration. The waiter reacquires the mutex before returning.
 
-Atomically releases the mutex and sleeps.  The unlock-then-block sequence
-has a window: another thread could signal the condvar between `mutex_unlock`
-and `sched_block`.  The signal would be lost.  This is a **known limitation**
-(not POSIX-correct) — fixing it requires a more complex "prepare to wait"
-mechanism that this kernel does not yet implement.
+Signal wakes at most one registered waiter; broadcast wakes all registered
+waiters. Notifications are not saved when nobody is waiting.
 
-### `condvar_signal(cv)`
-
-Calls `sched_wake_one(&cv->wait_queue)` — wakes exactly one waiter
-(FIFO from the head of the wait queue).
-
-### `condvar_broadcast(cv)`
-
-Calls `sched_wake(&cv->wait_queue)` — wakes all waiters.
+In a `KERNEL_SELF_TEST` build, run `condtest` from the kernel shell. It
+runs 64 predicate-barrier rounds using signal, broadcast and mutex
+reacquisition with up to three CPUs. Run `mutextimetest` for expiry
+without an unlock, a zero-time try, an early unlock, and reuse of the
+same mutex with finite and unbounded waiters.
 
 ---
 
@@ -139,4 +136,4 @@ Calls `sched_wake(&cv->wait_queue)` — wakes all waiters.
 |-------|--------|
 | C13 — spinlock doesn't disable interrupts | Fixed: `hal_save_irq` in acquire |
 | C21 — mutex_unlock has no ownership check | Fixed |
-| condvar_wait signal-loss window | Known, not yet fixed |
+| condvar_wait signal-loss window | Fixed: serialize waiter publication with notification |

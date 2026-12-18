@@ -565,13 +565,16 @@ static int test_error_codes(void) {
     e = block_read(NULL, 0, 1, NULL);
     ASSERT_EQ(e, ERR_INVAL, "block_read(NULL) should return ERR_INVAL");
 
-    /* process_find(0) returns NULL (PID 0 = idle) — safe call */
-    process_t* p = process_find((pid_t)0);
-    ASSERT_NOT_NULL(p, "process_find(0) should find idle process");
+    /* Idle runs as scheduler threads, not a process-table entry. */
+    ASSERT_NULL(process_find((pid_t)0), "process_find(0) must not find a process");
 
-    /* process_find with huge PID returns NULL */
-    p = process_find((pid_t)0x7FFFFFFF);
-    ASSERT_NULL(p, "process_find(invalid) should return NULL");
+    /* Positive control: the process table is initialized and finds PID 1. */
+    process_t* init = process_find((pid_t)1);
+    ASSERT_NOT_NULL(init, "process_find(1) should find init");
+    ASSERT_EQ(init->pid, 1, "process_find(1) must return PID 1");
+
+    /* Distinguish the reserved zero from a nonzero, unallocated PID. */
+    ASSERT_NULL(process_find((pid_t)0x7FFFFFFF), "process_find(invalid) should return NULL");
 
     kprintf("[TEST] error_codes: PASS\n");
     return TEST_PASS;

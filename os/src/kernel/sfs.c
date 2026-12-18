@@ -25,7 +25,7 @@ static uint32_t sfs_sb_checksum(const sfs_superblock_t* sb) {
 }
 
 static int sfs_sb_verify(const sfs_superblock_t* sb) {
-    if (sb->magic != SFS_MAGIC) return 0;
+    if (!SFS_VALID_MAGIC(sb->magic)) return 0;
     uint32_t stored = sb->checksum;
     ((sfs_superblock_t*)sb)->checksum = 0;
     int ok = (sfs_sb_checksum(sb) == stored);
@@ -48,11 +48,13 @@ static err_t sfs_write_meta(sfs_fs_t* fs, uint32_t block, const void* buf) {
         err_t e = journal_log(fs->bdev, fs->journal_start,
                               (uint32_t)fs->journal_seq, block, buf);
         if (e == ERR_NOSPACE) {
-            journal_commit(fs->bdev, fs->journal_start,
-                           (uint32_t)fs->journal_seq);
-            journal_checkpoint(fs->bdev, fs->journal_start);
+            e = journal_commit(fs->bdev, fs->journal_start, (uint32_t)fs->journal_seq);
+            if (e) return e;
+            e = journal_checkpoint(fs->bdev, fs->journal_start);
+            if (e) return e;
             uint32_t new_seq;
-            journal_start_txn(fs->bdev, fs->journal_start, &new_seq);
+            e = journal_start_txn(fs->bdev, fs->journal_start, &new_seq);
+            if (e) return e;
             fs->journal_seq = (int)new_seq;
             e = journal_log(fs->bdev, fs->journal_start,
                             (uint32_t)fs->journal_seq, block, buf);
@@ -89,26 +91,46 @@ static err_t sfs_end_op(sfs_fs_t* fs) {
     return journal_checkpoint(fs->bdev, fs->journal_start);
 }
 
-static int sfs_bmap_alloc(sfs_fs_t* fs, uint32_t bmap_start, uint32_t total) {
+/* Keep the hint under the same lock as bitmap mutation. Sequential writes
+ * must not reread the entire occupied prefix for every newly allocated sector. */
+static int sfs_bmap_alloc(sfs_fs_t* fs, uint32_t bmap_start, uint32_t total,
+                          uint32_t* hint) {
+    const uint32_t per_sector = SFS_BLOCK_SIZE * 8;
     mutex_lock(&fs->bmap_lock, (uint64_t)-1);
     uint8_t buf[SFS_BLOCK_SIZE];
-    uint32_t bmap_blocks = sfs_blocks_for_bmap(total);
-    for (uint32_t b = 0; b < bmap_blocks; b++) {
-        if (sfs_read_block(fs, bmap_start + b, buf) != ERR_OK) {
-            mutex_unlock(&fs->bmap_lock);
-            return -1;
-        }
-        for (uint32_t i = 0; i < SFS_BLOCK_SIZE * 8; i++) {
-            if (!(buf[i / 8] & (1 << (i % 8)))) {
-                buf[i / 8] |= (1 << (i % 8));
-                sfs_write_meta(fs, bmap_start + b, buf);
-                mutex_unlock(&fs->bmap_lock);
-                return (int)(b * SFS_BLOCK_SIZE * 8 + i);
+    uint32_t first = hint ? *hint : 0;
+    int result = ERR_NOSPACE;
+    for (uint32_t b = first / per_sector; b < (uint32_t)sfs_blocks_for_bmap(total); b++) {
+        err_t e = sfs_read_block(fs, bmap_start + b, buf);
+        if (e) { result = e; break; }
+        const uint32_t base = b * per_sector;
+        const uint32_t valid = total - base < per_sector ? total - base : per_sector;
+        const uint32_t skip = first > base ? first - base : 0;
+        for (uint32_t byte = skip / 8; byte < (valid + 7) / 8; byte++) {
+            unsigned mask = (unsigned)(uint8_t)~buf[byte];
+            if (byte == skip / 8) mask &= 0xffU << (skip % 8);
+            if (!mask) continue;
+            uint32_t bit = byte * 8 + (uint32_t)__builtin_ctz(mask);
+            if (bit >= valid) break;
+            buf[byte] |= (uint8_t)(1U << (bit % 8));
+            e = sfs_write_meta(fs, bmap_start + b, buf);
+            result = e ? e : (int)(base + bit);
+            if (!e && hint) {
+                uint32_t idx = base + bit;
+                *hint = idx + 1;
+                if (fs->block_owner && idx < fs->block_owner_count) {
+                    if (fs->block_owner[idx / 8] & (1U << (idx % 8)))
+                        kprintf("[SFS] WARN: block idx %u already marked allocated\n", idx);
+                    fs->block_owner[idx / 8] |= 1U << (idx % 8);
+                }
             }
+            goto done;
         }
     }
+    if (hint && result == ERR_NOSPACE) *hint = total;
+done:
     mutex_unlock(&fs->bmap_lock);
-    return -1;
+    return result;
 }
 
 static void sfs_bmap_free(sfs_fs_t* fs, uint32_t bmap_start, uint32_t idx) {
@@ -118,12 +140,20 @@ static void sfs_bmap_free(sfs_fs_t* fs, uint32_t bmap_start, uint32_t idx) {
     uint8_t buf[SFS_BLOCK_SIZE];
     if (sfs_read_block(fs, bmap_start + block, buf) != ERR_OK) { mutex_unlock(&fs->bmap_lock); return; }
     buf[bit / 8] &= ~(1 << (bit % 8));
-    sfs_write_meta(fs, bmap_start + block, buf);
+    if (sfs_write_meta(fs, bmap_start + block, buf) == ERR_OK &&
+        bmap_start == fs->sb.block_bmap_start) {
+        if (idx < fs->data_alloc_hint) fs->data_alloc_hint = idx;
+        if (fs->block_owner && idx < fs->block_owner_count) {
+            if (!(fs->block_owner[idx / 8] & (1U << (idx % 8))))
+                kprintf("[SFS] WARN: freeing already free block idx %u\n", idx);
+            fs->block_owner[idx / 8] &= ~(1U << (idx % 8));
+        }
+    }
     mutex_unlock(&fs->bmap_lock);
 }
 
 static int sfs_alloc_inode(sfs_fs_t* fs) {
-    int idx = sfs_bmap_alloc(fs, fs->sb.inode_bmap_start, fs->sb.total_inodes);
+    int idx = sfs_bmap_alloc(fs, fs->sb.inode_bmap_start, fs->sb.total_inodes, NULL);
     if (idx < 0) return -1;
     sfs_inode_t inode;
     kmemset(&inode, 0, sizeof(inode));
@@ -143,44 +173,38 @@ static void sfs_free_inode(sfs_fs_t* fs, int idx) {
 
 static int sfs_alloc_block(sfs_fs_t* fs) {
     uint32_t total_data = fs->sb.total_blocks - fs->sb.data_start;
-    int idx = sfs_bmap_alloc(fs, fs->sb.block_bmap_start, total_data);
-    if (idx < 0) return -1;
-    if (fs->block_owner && idx < (int)fs->block_owner_count && fs->block_owner[idx]) {
-        kprintf("[SFS] FATAL: block idx %d already claimed (double allocation detected!)\n", idx);
-    }
-    if (fs->block_owner) fs->block_owner[idx] = 1;
+    int idx = sfs_bmap_alloc(fs, fs->sb.block_bmap_start, total_data, &fs->data_alloc_hint);
+    if (idx < 0) return idx;
     return (int)(fs->sb.data_start + idx);
 }
 
 static void sfs_free_block(sfs_fs_t* fs, uint32_t block) {
-    if (block < fs->sb.data_start) return;
+    if (block < fs->sb.data_start || block >= fs->sb.total_blocks) return;
     uint32_t idx = block - fs->sb.data_start;
-    if (fs->block_owner && idx < fs->block_owner_count) {
-        if (!fs->block_owner[idx])
-            kprintf("[SFS] WARN: free unclaimed block %u (idx %u)\n", block, idx);
-        fs->block_owner[idx] = 0;
-    }
     sfs_bmap_free(fs, fs->sb.block_bmap_start, idx);
 }
 
 static void sfs_init_block_owner(sfs_fs_t* fs) {
     uint32_t tdb = fs->sb.total_blocks - fs->sb.data_start;
     if (fs->block_owner) kfree(fs->block_owner);
+    fs->data_alloc_hint = 0;
+    uint32_t blocks = (uint32_t)sfs_blocks_for_bmap(tdb);
     fs->block_owner_count = tdb;
-    fs->block_owner = (uint8_t*)kmalloc(tdb);
+    fs->block_owner = kmalloc(blocks * SFS_BLOCK_SIZE);
     if (!fs->block_owner) { fs->block_owner_count = 0; return; }
-    kmemset(fs->block_owner, 0, tdb);
 
-    uint32_t bmap_blocks = (tdb + SFS_BLOCK_SIZE * 8 - 1) / (SFS_BLOCK_SIZE * 8);
-    for (uint32_t b = 0; b < bmap_blocks; b++) {
-        uint8_t buf[SFS_BLOCK_SIZE];
-        if (block_read(fs->bdev, fs->sb.block_bmap_start + b, 1, buf) != ERR_OK) break;
-        for (uint32_t i = 0; i < SFS_BLOCK_SIZE * 8; i++) {
-            uint32_t entry = b * SFS_BLOCK_SIZE * 8 + i;
-            if (entry >= tdb) break;
-            if (buf[i / 8] & (1 << (i % 8)))
-                fs->block_owner[entry] = 1;
+    /* Journal recovery is complete and this mount has no active writers.
+     * Read the diagnostic tracker in batches; keep just one bit per sector. */
+    for (uint32_t b = 0; b < blocks; ) {
+        uint8_t n = blocks - b > 32 ? 32 : (uint8_t)(blocks - b);
+        if (fs->bdev->read(fs->bdev, fs->sb.block_bmap_start + b, n,
+                           fs->block_owner + b * SFS_BLOCK_SIZE) != ERR_OK) {
+            kfree(fs->block_owner);
+            fs->block_owner = NULL;
+            fs->block_owner_count = 0;
+            return;
         }
+        b += n;
     }
 }
 
@@ -208,101 +232,92 @@ err_t sfs_read_data(sfs_fs_t* fs, uint32_t block, void* buf) {
     return sfs_read_block(fs, block, buf);
 }
 
-/* SFS_INDIRECT_PTRS etc. defined in sfs.h */
+static int sfs_valid_data_block(const sfs_fs_t* fs, uint32_t ptr) {
+    return ptr >= fs->sb.data_start && ptr < fs->sb.total_blocks;
+}
+
+/* Each level consumes seven bits of the logical block number. A new
+ * subtree is initialized bottom-up, and is not linked on ENOSPC. */
+static int sfs_tree_get(sfs_fs_t* fs, uint32_t* root, unsigned depth,
+                        uint32_t logical, int create) {
+    if (!depth) {
+        if (*root) return sfs_valid_data_block(fs, *root) ? (int)*root : ERR_IO;
+        if (!create) return ERR_NOENT;
+        int block = sfs_alloc_block(fs);
+        if (block < 0) return block;
+        uint8_t zero[SFS_BLOCK_SIZE];
+        kmemset(zero, 0, sizeof(zero));
+        err_t err = sfs_write_meta(fs, (uint32_t)block, zero);
+        if (err) { sfs_free_block(fs, (uint32_t)block); return err; }
+        *root = (uint32_t)block;
+        return block;
+    }
+
+    uint32_t ptrs[SFS_INDIRECT_PTRS];
+    uint32_t branch = *root;
+    if (branch) {
+        if (!sfs_valid_data_block(fs, branch)) return ERR_IO;
+        err_t err = sfs_read_data(fs, branch, ptrs);
+        if (err) return err;
+    } else {
+        if (!create) return ERR_NOENT;
+        int block = sfs_alloc_block(fs);
+        if (block < 0) return block;
+        branch = (uint32_t)block;
+        kmemset(ptrs, 0, sizeof(ptrs));
+    }
+
+    unsigned shift = 7 * (depth - 1);
+    unsigned index = logical >> shift;
+    uint32_t old = ptrs[index];
+    int data = sfs_tree_get(fs, &ptrs[index], depth - 1,
+                            logical & ((1U << shift) - 1), create);
+    if (data < 0) {
+        if (!*root) sfs_free_block(fs, branch);
+        return data;
+    }
+    if (old != ptrs[index]) {
+        err_t err = sfs_write_meta(fs, branch, ptrs);
+        if (err) {
+            /* Do not recycle an uncertain write: recovery may replay it. */
+            return err;
+        }
+    }
+    *root = branch;
+    return data;
+}
 
 int sfs_inode_get_block(sfs_fs_t* fs, sfs_inode_t* inode, uint32_t file_block, int create) {
+    if (file_block >= SFS_MAX_BLOCKS(fs->sb.magic)) return ERR_NOSPACE;
+    uint32_t root, start;
+    unsigned depth;
     if (file_block < SFS_DIRECT_BLOCKS) {
-        if (inode->direct[file_block] == 0) {
-            if (!create) return -1;
-            int b = sfs_alloc_block(fs);
-            if (b < 0) return -1;
-            inode->direct[file_block] = (uint32_t)b;
+        root = inode->direct[file_block];
+        start = file_block;
+        depth = 0;
+    } else if (file_block < SFS_DINDIRECT_START) {
+        root = inode->indirect;
+        start = SFS_INDIRECT_START;
+        depth = 1;
+    } else if (file_block < SFS_TINDIRECT_START) {
+        root = inode->double_indirect;
+        start = SFS_DINDIRECT_START;
+        depth = 2;
+    } else {
+        root = inode->triple_indirect;
+        start = SFS_TINDIRECT_START;
+        depth = 3;
+    }
+    int result = sfs_tree_get(fs, &root, depth, file_block - start, create);
+    if (result >= 0 && create) {
+        switch (depth) {
+        case 0: inode->direct[file_block] = root; break;
+        case 1: inode->indirect = root; break;
+        case 2: inode->double_indirect = root; break;
+        case 3: inode->triple_indirect = root; break;
         }
-        return (int)inode->direct[file_block];
     }
-
-    /* Singly-indirect blocks (file_block 12-139) */
-    if (file_block < SFS_DINDIRECT_START) {
-        uint32_t indirect_idx = file_block - SFS_DIRECT_BLOCKS;
-        if (indirect_idx >= SFS_INDIRECT_PTRS) return -1;
-
-        if (inode->indirect == 0) {
-            if (!create) return -1;
-            int ib = sfs_alloc_block(fs);
-            if (ib < 0) return -1;
-            inode->indirect = (uint32_t)ib;
-            uint8_t z[SFS_BLOCK_SIZE];
-            kmemset(z, 0, SFS_BLOCK_SIZE);
-            sfs_write_meta(fs, inode->indirect, z);
-        }
-
-        uint8_t ibuf[SFS_BLOCK_SIZE];
-        {
-            err_t e = sfs_read_data(fs, inode->indirect, ibuf);
-            if (e && !create) return -1;
-        }
-
-        uint32_t* ptrs = (uint32_t*)ibuf;
-        if (ptrs[indirect_idx] == 0) {
-            if (!create) return -1;
-            int b = sfs_alloc_block(fs);
-            if (b < 0) return -1;
-            ptrs[indirect_idx] = (uint32_t)b;
-            sfs_write_meta(fs, inode->indirect, ibuf);
-        }
-        return (int)ptrs[indirect_idx];
-    }
-
-    /* Doubly-indirect blocks (file_block 140-16523) */
-    uint32_t dindirect_idx = file_block - SFS_DINDIRECT_START;
-    if (dindirect_idx >= SFS_DINDIRECT_PTRS) return -1;
-
-    if (inode->double_indirect == 0) {
-        if (!create) return -1;
-        int diblk = sfs_alloc_block(fs);
-        if (diblk < 0) return -1;
-        inode->double_indirect = (uint32_t)diblk;
-        uint8_t z[SFS_BLOCK_SIZE];
-        kmemset(z, 0, SFS_BLOCK_SIZE);
-        sfs_write_meta(fs, inode->double_indirect, z);
-    }
-
-    uint8_t dibuf[SFS_BLOCK_SIZE];
-    {
-        err_t e = sfs_read_data(fs, inode->double_indirect, dibuf);
-        if (e && !create) return -1;
-    }
-
-    uint32_t* dptrs = (uint32_t*)dibuf;
-    uint32_t di_major = dindirect_idx / SFS_INDIRECT_PTRS;
-    uint32_t di_minor = dindirect_idx % SFS_INDIRECT_PTRS;
-
-    if (dptrs[di_major] == 0) {
-        if (!create) return -1;
-        int ib = sfs_alloc_block(fs);
-        if (ib < 0) return -1;
-        dptrs[di_major] = (uint32_t)ib;
-        sfs_write_meta(fs, inode->double_indirect, dibuf);
-        uint8_t z[SFS_BLOCK_SIZE];
-        kmemset(z, 0, SFS_BLOCK_SIZE);
-        sfs_write_meta(fs, dptrs[di_major], z);
-    }
-
-    uint8_t ibuf2[SFS_BLOCK_SIZE];
-    {
-        err_t e = sfs_read_data(fs, dptrs[di_major], ibuf2);
-        if (e && !create) return -1;
-    }
-
-    uint32_t* iptrs = (uint32_t*)ibuf2;
-    if (iptrs[di_minor] == 0) {
-        if (!create) return -1;
-        int b = sfs_alloc_block(fs);
-        if (b < 0) return -1;
-        iptrs[di_minor] = (uint32_t)b;
-        sfs_write_meta(fs, dptrs[di_major], ibuf2);
-    }
-    return (int)iptrs[di_minor];
+    return result;
 }
 
 static err_t sfs_read_block_data(sfs_fs_t* fs, sfs_inode_t* inode, uint32_t target_block, uint32_t file_off, void* buf, uint32_t count) {
@@ -375,6 +390,7 @@ static int64_t sfs_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
     if (count > remain) count = remain;
     if (count == 0) return 0;
 
+    err_t error = ERR_OK;
     uint64_t done = 0;
     while (done < count) {
         uint32_t file_block = (uint32_t)((offset + done) / SFS_BLOCK_SIZE);
@@ -383,11 +399,13 @@ static int64_t sfs_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
         if (chunk > count - done) chunk = (uint32_t)(count - done);
 
         int phys = sfs_inode_get_block(f->fs, &f->inode, file_block, 0);
-        if (phys < 0) {
+        if (phys == ERR_NOENT) {
             kmemset((uint8_t*)buf + done, 0, chunk);
         } else {
-            if (sfs_read_block_data(f->fs, &f->inode, (uint32_t)phys, block_off, (uint8_t*)buf + done, chunk))
-                break;
+            error = phys < 0 ? phys :
+                sfs_read_block_data(f->fs, &f->inode, (uint32_t)phys, block_off,
+                                    (uint8_t*)buf + done, chunk);
+            if (error) break;
         }
         done += chunk;
     }
@@ -395,52 +413,68 @@ static int64_t sfs_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
         f->inode.atime = (uint32_t)hal_timer_get_ticks();
         sfs_write_inode(f->fs, f->inum, &f->inode);
     }
-    return (int64_t)done;
+    return done ? (int64_t)done : error;
 }
 
 static int64_t sfs_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_t offset) {
     sfs_file_t* f = (sfs_file_t*)node->private_data;
-    if (!f) return -1;
+    if (!f) return ERR_INVAL;
+    if (!count) return 0;
+    const uint64_t max_size = (uint64_t)SFS_MAX_BLOCKS(f->fs->sb.magic) * SFS_BLOCK_SIZE;
+    if (offset >= max_size) return ERR_NOSPACE;
 
-    sfs_begin_op(f->fs);
+    err_t error = sfs_begin_op(f->fs);
+    if (error) return error;
     uint64_t done = 0;
-    while (done < count) {
+    while (done < count && offset + done < max_size) {
         uint32_t file_block = (uint32_t)((offset + done) / SFS_BLOCK_SIZE);
         uint32_t block_off = (uint32_t)((offset + done) % SFS_BLOCK_SIZE);
         uint32_t chunk = SFS_BLOCK_SIZE - block_off;
         if (chunk > count - done) chunk = (uint32_t)(count - done);
 
         int phys = sfs_inode_get_block(f->fs, &f->inode, file_block, 1);
-        if (phys < 0) {
-            uint64_t partial_new_size = offset + done;
-            if (partial_new_size > f->inode.size) {
-                f->inode.size = (uint32_t)partial_new_size;
-            }
-            f->inode.mtime = (uint32_t)hal_timer_get_ticks();
-            sfs_write_inode(f->fs, f->inum, &f->inode);
-            node->size = f->inode.size;
-            sfs_end_op(f->fs);
-            return (int64_t)done;
-        }
+        if (phys < 0) { error = (err_t)phys; break; }
 
-        if (sfs_write_block_data(f->fs, &f->inode, (uint32_t)phys, block_off, (const uint8_t*)buf + done, chunk)) {
-            f->inode.mtime = (uint32_t)hal_timer_get_ticks();
-            sfs_write_inode(f->fs, f->inum, &f->inode);
-            sfs_end_op(f->fs);
-            return (int64_t)done;
-        }
+        error = sfs_write_block_data(f->fs, &f->inode, (uint32_t)phys,
+                                      block_off, (const uint8_t*)buf + done, chunk);
+        if (error) break;
         done += chunk;
     }
 
-    uint64_t new_size = offset + done;
-    if (new_size > f->inode.size) {
-        f->inode.size = (uint32_t)new_size;
-    }
+    /* Do not advance EOF for an unsuccessful write after a seek. Persist
+     * any pointer metadata already allocated and report short progress. */
+    if (done && offset + done > f->inode.size)
+        f->inode.size = (uint32_t)(offset + done);
     f->inode.mtime = (uint32_t)hal_timer_get_ticks();
-    sfs_write_inode(f->fs, f->inum, &f->inode);
+    err_t save = sfs_write_inode(f->fs, f->inum, &f->inode);
     node->size = f->inode.size;
-    sfs_end_op(f->fs);
-    return (int64_t)done;
+    err_t commit = sfs_end_op(f->fs);
+    if (save) return save;
+    if (commit) return commit;
+    return done ? (int64_t)done : error ? error : ERR_NOSPACE;
+}
+
+/* Independent opens cache separate inode copies. Choose EOF and write
+ * under a single mount-scoped lock so appenders cannot overwrite each other. */
+static int64_t sfs_vfs_append(vfs_node_t* node, const void* buf,
+                              uint64_t count, uint64_t* offset) {
+    sfs_file_t* f = (sfs_file_t*)node->private_data;
+    if (!f) return ERR_INVAL;
+    if (!count) return 0;
+    err_t err = mutex_lock(&f->fs->append_lock, (uint64_t)-1);
+    if (err) return err;
+    err = sfs_read_inode(f->fs, f->inum, &f->inode);
+    int64_t ret = err;
+    if (!err) {
+        if (f->inode.type != SFS_TYPE_FILE) {
+            ret = ERR_INVAL;
+        } else {
+            *offset = f->inode.size;
+            ret = sfs_vfs_write(node, buf, count, *offset);
+        }
+    }
+    mutex_unlock(&f->fs->append_lock);
+    return ret;
 }
 
 static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
@@ -451,11 +485,11 @@ static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    if (f->inode.type != SFS_TYPE_DIR) return -1;
-
-    sfs_read_inode(f->fs, f->inum, &f->inode);
-    uint32_t max_entries = f->inode.size / sizeof(sfs_dirent_t);
-    if (index >= max_entries) return -1;
+    sfs_inode_t inode;
+    if (sfs_read_inode(f->fs, f->inum, &inode) != ERR_OK) return ERR_IO;
+    if (inode.type != SFS_TYPE_DIR) return ERR_INVAL;
+    uint32_t max_entries = inode.size / sizeof(sfs_dirent_t);
+    if (index >= max_entries) return ERR_NOENT;
 
     uint32_t byte_off = index * sizeof(sfs_dirent_t);
     uint32_t entry_block = byte_off / SFS_BLOCK_SIZE;
@@ -464,48 +498,50 @@ static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
 
     uint8_t* tmp = kmalloc(2 * SFS_BLOCK_SIZE);
     if (!tmp) return -1;
-    int phys = sfs_inode_get_block(f->fs, &f->inode, file_block_num, 0);
+    int phys = sfs_inode_get_block(f->fs, &inode, file_block_num, 0);
     if (phys < 0) { kfree(tmp); return -1; }
     err_t e = sfs_read_data(f->fs, (uint32_t)phys, tmp);
     if (e) { kfree(tmp); return -1; }
 
-    sfs_dirent_t* de;
     if (entry_off + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE) {
-        /* Cross-block dirent — read next block too */
-        int next_phys = sfs_inode_get_block(f->fs, &f->inode, file_block_num + 1, 0);
-        if (next_phys < 0) { kfree(tmp); return -1; }
-        e = sfs_read_data(f->fs, (uint32_t)next_phys, tmp + SFS_BLOCK_SIZE);
-        if (e) { kfree(tmp); return -1; }
-        de = (sfs_dirent_t*)(tmp + entry_off);
-    } else {
-        de = (sfs_dirent_t*)(tmp + entry_off);
+        int next_phys = sfs_inode_get_block(f->fs, &inode, file_block_num + 1, 0);
+        if (next_phys < 0 ||
+            sfs_read_data(f->fs, (uint32_t)next_phys, tmp + SFS_BLOCK_SIZE) != ERR_OK) {
+            kfree(tmp);
+            return -1;
+        }
     }
 
-    if (de->inode == 0) { kfree(tmp); return -1; }
-
+    sfs_dirent_t de;
+    kmemcpy(&de, tmp + entry_off, sizeof(de));
     kfree(tmp);
-
-    vfs_node_t* child = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
-    if (!child) return -1;
-    kmemset(child, 0, sizeof(vfs_node_t));
-    kstrncpy(child->name, de->name, VFS_MAX_NAME - 1);
+    if (!de.inode || de.inode >= f->fs->sb.total_inodes) return -1;
 
     sfs_inode_t cinode;
-    sfs_read_inode(f->fs, (int)de->inode, &cinode);
+    if (sfs_read_inode(f->fs, (int)de.inode, &cinode) != ERR_OK ||
+        cinode.type == SFS_TYPE_FREE)
+        return -1;
+
+    vfs_node_t* child = kmalloc(sizeof(*child));
+    if (!child) return -1;
+    sfs_file_t* cf = kmalloc(sizeof(*cf));
+    if (!cf) { kfree(child); return -1; }
+
+    kmemset(child, 0, sizeof(*child));
+    const uint32_t name_bytes = sizeof(de.name) < sizeof(child->name) - 1
+                                  ? sizeof(de.name) : sizeof(child->name) - 1;
+    kmemcpy(child->name, de.name, name_bytes);
     child->size = cinode.size;
     child->flags = (cinode.type == SFS_TYPE_DIR) ? 1 : 0;
     if (cinode.type == SFS_TYPE_SYMLINK) child->flags |= VFS_FLAG_SYMLINK;
     child->fs = &f->fs->vfs_fs;
 
-    sfs_file_t* cf = kmalloc(sizeof(sfs_file_t));
-    if (cf) {
-        cf->fs = f->fs;
-        cf->inum = (int)de->inode;
-        cf->offset = 0;
-        sfs_read_inode(f->fs, cf->inum, &cf->inode);
-        child->private_data = cf;
-        child->destructor = sfs_file_destructor;
-    }
+    cf->fs = f->fs;
+    cf->inum = (int)de.inode;
+    cf->offset = 0;
+    cf->inode = cinode;
+    child->private_data = cf;
+    child->destructor = sfs_file_destructor;
 
     *out = child;
     return 0;
@@ -519,28 +555,78 @@ static int sfs_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    st->size  = f->inode.size;
+    /* A cached directory entry is a name lookup, not permission state.
+     * Stat must see the inode currently stored by metadata operations. */
+    sfs_inode_t inode;
+    err_t err = sfs_read_inode(f->fs, f->inum, &inode);
+    if (err) return err;
+    if (inode.type == SFS_TYPE_FREE) return ERR_NOENT;
+    st->size  = inode.size;
     st->inode = f->inum;
-    st->mode  = f->inode.mode | (f->inode.type << 16);
+    st->mode  = inode.mode | (inode.type << 16);
     st->flags = node->flags;
-    st->atime = f->inode.atime;
-    st->mtime = f->inode.mtime;
-    st->ctime = f->inode.ctime;
-    st->fs_flags = f->inode.flags;
+    st->atime = inode.atime;
+    st->mtime = inode.mtime;
+    st->ctime = inode.ctime;
+    st->fs_flags = inode.flags;
     st->uid  = 0;  /* SFS does not store uid; default to root */
     st->gid  = 0;
     return 0;
 }
 
-static void sfs_free_indirect_chain(sfs_fs_t* fs, uint32_t indirect_block) {
-    if (!indirect_block) return;
-    uint8_t ibuf[SFS_BLOCK_SIZE];
-    if (sfs_read_data(fs, indirect_block, ibuf) != ERR_OK) return;
-    uint32_t* ptrs = (uint32_t*)ibuf;
-    for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-        if (ptrs[i]) sfs_free_block(fs, ptrs[i]);
+/* Prune a bounded-depth indirect tree. Keep exactly the prefix of logical
+ * child blocks requested by truncate; an empty tree releases its metadata. */
+static err_t sfs_tree_trim(sfs_fs_t* fs, uint32_t* root, unsigned depth, uint32_t keep) {
+    uint32_t span = 1U << (7 * depth);
+    if (!*root || keep >= span) return ERR_OK;
+    if (!sfs_valid_data_block(fs, *root)) return ERR_IO;
+    if (!depth) {
+        sfs_free_block(fs, *root);
+        *root = 0;
+        return ERR_OK;
     }
-    sfs_free_block(fs, indirect_block);
+
+    uint32_t ptrs[SFS_INDIRECT_PTRS];
+    err_t err = sfs_read_data(fs, *root, ptrs);
+    if (err) return err;
+    uint32_t step = span / SFS_INDIRECT_PTRS;
+    int changed = 0, nonempty = 0;
+    for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; ++i) {
+        uint32_t before = ptrs[i], start = i * step;
+        err = sfs_tree_trim(fs, &ptrs[i], depth - 1, keep > start ? keep - start : 0);
+        if (err) return err;
+        changed |= before != ptrs[i];
+        nonempty |= ptrs[i] != 0;
+    }
+    if (!nonempty) {
+        sfs_free_block(fs, *root);
+        *root = 0;
+    } else if (changed) {
+        return sfs_write_meta(fs, *root, ptrs);
+    }
+    return ERR_OK;
+}
+
+static err_t sfs_trim_inode(sfs_fs_t* fs, sfs_inode_t* inode, uint32_t keep) {
+    for (uint32_t i = keep; i < SFS_DIRECT_BLOCKS; ++i) {
+        uint32_t ptr = inode->direct[i];
+        err_t err = sfs_tree_trim(fs, &ptr, 0, 0);
+        if (err) return err;
+        inode->direct[i] = ptr;
+    }
+    uint32_t roots[] = {inode->indirect, inode->double_indirect, inode->triple_indirect};
+    const uint32_t starts[] = {SFS_INDIRECT_START, SFS_DINDIRECT_START, SFS_TINDIRECT_START};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == 2 && fs->sb.magic == SFS_MAGIC_V1) break;
+        err_t err = sfs_tree_trim(fs, &roots[i], i + 1, keep > starts[i] ? keep - starts[i] : 0);
+        if (err) return err;
+        switch (i) {
+        case 0: inode->indirect = roots[i]; break;
+        case 1: inode->double_indirect = roots[i]; break;
+        case 2: inode->triple_indirect = roots[i]; break;
+        }
+    }
+    return ERR_OK;
 }
 
 static int sfs_vfs_truncate(vfs_node_t* node, uint64_t size) {
@@ -560,129 +646,33 @@ static int sfs_vfs_truncate(vfs_node_t* node, uint64_t size) {
         return 0;
     }
 
-    sfs_begin_op(f->fs);
-    uint32_t new_blocks = (uint32_t)((size + SFS_BLOCK_SIZE - 1) / SFS_BLOCK_SIZE);
-    uint32_t old_blocks = (uint32_t)((f->inode.size + SFS_BLOCK_SIZE - 1) / SFS_BLOCK_SIZE);
-
-    /* Free direct blocks */
-    for (uint32_t b = new_blocks; b < old_blocks && b < SFS_DIRECT_BLOCKS; b++) {
-        if (f->inode.direct[b]) {
-            sfs_free_block(f->fs, f->inode.direct[b]);
-            f->inode.direct[b] = 0;
+    err_t err = sfs_begin_op(f->fs);
+    if (!err) {
+        uint32_t keep = (uint32_t)((size + SFS_BLOCK_SIZE - 1) / SFS_BLOCK_SIZE);
+        uint32_t tail = (uint32_t)(size % SFS_BLOCK_SIZE);
+        if (tail) {
+            int phys = sfs_inode_get_block(f->fs, &f->inode, keep - 1, 0);
+            if (phys >= 0) {
+                uint8_t zeros[SFS_BLOCK_SIZE];
+                kmemset(zeros, 0, sizeof(zeros));
+                err = sfs_write_block_data(f->fs, &f->inode, (uint32_t)phys,
+                                          tail, zeros, SFS_BLOCK_SIZE - tail);
+            } else if (phys != ERR_NOENT) {
+                err = phys;
+            }
         }
+        if (!err) err = sfs_trim_inode(f->fs, &f->inode, keep);
+        if (!err) {
+            f->inode.size = (uint32_t)size;
+            f->inode.mtime = (uint32_t)hal_timer_get_ticks();
+            err = sfs_write_inode(f->fs, f->inum, &f->inode);
+            if (!err) node->size = f->inode.size;
+        }
+        err_t end = sfs_end_op(f->fs);
+        if (!err) err = end;
     }
-
-    /* Free singly-indirect blocks (file_block 12-139) */
-    if (f->inode.indirect && new_blocks <= SFS_INDIRECT_START) {
-        sfs_free_indirect_chain(f->fs, f->inode.indirect);
-        f->inode.indirect = 0;
-    } else if (f->inode.indirect) {
-        uint32_t kept = 0;
-        uint32_t freed = 0;
-        uint8_t ibuf[SFS_BLOCK_SIZE];
-        sfs_read_data(f->fs, f->inode.indirect, ibuf);
-        uint32_t* ptrs = (uint32_t*)ibuf;
-        for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-            uint32_t blk = SFS_INDIRECT_START + i;
-            if (ptrs[i]) {
-                if (blk < new_blocks) {
-                    kept++;
-                } else {
-                    sfs_free_block(f->fs, ptrs[i]);
-                    ptrs[i] = 0;
-                    freed++;
-                }
-            }
-        }
-        if (freed > 0) {
-            if (kept == 0) {
-                sfs_free_block(f->fs, f->inode.indirect);
-                f->inode.indirect = 0;
-            } else {
-                sfs_write_meta(f->fs, f->inode.indirect, ibuf);
-            }
-        }
-    }
-
-    /* Free doubly-indirect blocks (file_block 140-16523) */
-    if (f->inode.double_indirect && new_blocks <= SFS_DINDIRECT_START) {
-        uint8_t dibuf[SFS_BLOCK_SIZE];
-        if (sfs_read_data(f->fs, f->inode.double_indirect, dibuf) == ERR_OK) {
-            uint32_t* dptrs = (uint32_t*)dibuf;
-            for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-                if (dptrs[i]) {
-                    sfs_free_indirect_chain(f->fs, dptrs[i]);
-                }
-            }
-        }
-        sfs_free_block(f->fs, f->inode.double_indirect);
-        f->inode.double_indirect = 0;
-    } else if (f->inode.double_indirect) {
-        uint8_t dibuf[SFS_BLOCK_SIZE];
-        if (sfs_read_data(f->fs, f->inode.double_indirect, dibuf) != ERR_OK) goto done;
-        uint32_t* dptrs = (uint32_t*)dibuf;
-        uint32_t dind_changed = 0;
-        for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-            if (!dptrs[i]) continue;
-            uint32_t di_block_start = SFS_DINDIRECT_START + i * SFS_INDIRECT_PTRS;
-            uint32_t di_block_end = di_block_start + SFS_INDIRECT_PTRS;
-            if (new_blocks >= di_block_end) {
-                continue;
-            }
-            if (new_blocks <= di_block_start) {
-                sfs_free_indirect_chain(f->fs, dptrs[i]);
-                dptrs[i] = 0;
-                dind_changed = 1;
-            } else {
-                uint32_t local_start = new_blocks - di_block_start;
-                uint32_t kept_local = 0;
-                uint8_t ibuf[SFS_BLOCK_SIZE];
-                if (sfs_read_data(f->fs, dptrs[i], ibuf) != ERR_OK) continue;
-                uint32_t* iptrs = (uint32_t*)ibuf;
-                uint32_t local_freed = 0;
-                for (uint32_t j = local_start; j < SFS_INDIRECT_PTRS; j++) {
-                    if (iptrs[j]) {
-                        sfs_free_block(f->fs, iptrs[j]);
-                        iptrs[j] = 0;
-                        local_freed++;
-                    }
-                }
-                if (local_freed > 0) {
-                    for (uint32_t j = 0; j < local_start; j++) {
-                        if (iptrs[j]) kept_local++;
-                    }
-                    if (kept_local == 0) {
-                        sfs_free_block(f->fs, dptrs[i]);
-                        dptrs[i] = 0;
-                    } else {
-                        sfs_write_meta(f->fs, dptrs[i], ibuf);
-                    }
-                    dind_changed = 1;
-                }
-            }
-        }
-        if (dind_changed) {
-            int all_zero = 1;
-            for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-                if (dptrs[i]) { all_zero = 0; break; }
-            }
-            if (all_zero) {
-                sfs_free_block(f->fs, f->inode.double_indirect);
-                f->inode.double_indirect = 0;
-            } else {
-                sfs_write_meta(f->fs, f->inode.double_indirect, dibuf);
-            }
-        }
-    }
-
-done:
-    f->inode.size = (uint32_t)size;
-    f->inode.mtime = (uint32_t)hal_timer_get_ticks();
-    sfs_write_inode(f->fs, f->inum, &f->inode);
-    node->size = f->inode.size;
-    sfs_end_op(f->fs);
     if (heap_alloced) { kfree(f); node->private_data = NULL; node->destructor = NULL; }
-    return 0;
+    return err;
 }
 
 static int sfs_vfs_chmod(vfs_node_t* node, uint32_t mode) {
@@ -693,9 +683,21 @@ static int sfs_vfs_chmod(vfs_node_t* node, uint32_t mode) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    f->inode.mode = mode & 0xFFFF;
-    sfs_write_inode(f->fs, f->inum, &f->inode);
-    return 0;
+    /* mkdir/lookup can retain an empty inode snapshot after children are
+     * added; changing permissions must not replay that old directory. */
+    sfs_inode_t current;
+    err_t err = sfs_read_inode(f->fs, f->inum, &current);
+    if (err) return err;
+    if (current.type == SFS_TYPE_FREE) return ERR_NOENT;
+    current.mode = mode & 0xFFFF;
+    err = sfs_begin_op(f->fs);
+    if (err) return err;
+    err = sfs_write_inode(f->fs, f->inum, &current);
+    err_t end = sfs_end_op(f->fs);
+    if (err) return err;
+    if (end) return end;
+    f->inode = current;
+    return ERR_OK;
 }
 
 static int sfs_vfs_lock(vfs_node_t* node) {
@@ -735,6 +737,7 @@ static vfs_file_ops_t sfs_ops = {
     .close   = sfs_vfs_close,
     .read    = sfs_vfs_read,
     .write   = sfs_vfs_write,
+    .append  = sfs_vfs_append,
     .readdir = sfs_vfs_readdir,
     .create  = sfs_vfs_create,
     .unlink  = sfs_vfs_unlink,
@@ -808,8 +811,15 @@ static err_t sfs_add_dirent(sfs_fs_t* fs, int dir_inum, const char* name, int ch
     parent_node.private_data = &parent_file;
 
     int64_t ret = sfs_vfs_write(&parent_node, &de, sizeof(de), size);
-    if (ret < 0) return ERR_NOSPACE;
-    return ERR_OK;
+    if (ret == sizeof(de)) return ERR_OK;
+    if (ret > 0) {
+        /* If a dirent crossed a sector boundary on a full volume, discard
+         * the partial append so the next entry still starts at a dirent boundary. */
+        parent_file.inode.size = size;
+        err_t e = sfs_write_inode(fs, dir_inum, &parent_file.inode);
+        if (e) return e;
+    }
+    return ret < 0 ? (err_t)ret : ERR_NOSPACE;
 }
 
 static err_t sfs_remove_dirent(sfs_fs_t* fs, int dir_inum, const char* name) {
@@ -865,34 +875,19 @@ static err_t sfs_remove_dirent(sfs_fs_t* fs, int dir_inum, const char* name) {
             uint32_t dst_off = dst_byte % SFS_BLOCK_SIZE;
 
             uint32_t chunk = SFS_BLOCK_SIZE - src_off;
+            if (chunk > SFS_BLOCK_SIZE - dst_off) chunk = SFS_BLOCK_SIZE - dst_off;
             if (chunk > remaining) chunk = remaining;
 
-            uint8_t sbuf[SFS_BLOCK_SIZE];
+            uint8_t sbuf[SFS_BLOCK_SIZE], dbuf[SFS_BLOCK_SIZE];
             int sphys = sfs_inode_get_block(fs, &dir_inode, src_block, 0);
-            if (sphys < 0) break;
-            if (sfs_read_data(fs, (uint32_t)sphys, sbuf)) break;
-
-            uint8_t dbuf[SFS_BLOCK_SIZE];
             int dphys = sfs_inode_get_block(fs, &dir_inode, dst_block, 0);
-            if (dphys < 0) break;
-            if (sfs_read_data(fs, (uint32_t)dphys, dbuf)) break;
-
-            if (sphys == dphys) {
-                /* Same src and dst block — use forward copy for left-shift */
-                if (src_off > dst_off) {
-                    for (uint32_t _k = 0; _k < chunk; _k++)
-                        dbuf[dst_off + _k] = sbuf[src_off + _k];
-                } else {
-                    kmemcpy(dbuf + dst_off, sbuf + src_off, chunk);
-                }
-                if (sfs_write_meta(fs, (uint32_t)dphys, dbuf)) break;
-            } else {
-                /* Cross-block copy */
-                kmemcpy(dbuf + dst_off, sbuf + src_off, chunk);
-                if (sfs_write_meta(fs, (uint32_t)dphys, dbuf)) break;
-                kmemset(sbuf + src_off, 0, chunk);
-                if (sfs_write_meta(fs, (uint32_t)sphys, sbuf)) break;
-            }
+            if (sphys < 0 || dphys < 0 ||
+                sfs_read_data(fs, (uint32_t)sphys, sbuf) != ERR_OK ||
+                sfs_read_data(fs, (uint32_t)dphys, dbuf) != ERR_OK)
+                return ERR_IO;
+            kmemcpy(dbuf + dst_off, sbuf + src_off, chunk);
+            err_t err = sfs_write_meta(fs, (uint32_t)dphys, dbuf);
+            if (err) return err;
 
             src_byte += chunk;
             dst_byte += chunk;
@@ -934,10 +929,15 @@ static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
     if (f->inode.type != SFS_TYPE_DIR) { kprintf("[CREATE] not a dir\n"); return -1; }
 
     if (sfs_lookup(f->fs, f->inum, name) >= 0) { kprintf("[CREATE] exists\n"); return -1; }
-    sfs_begin_op(f->fs);
+    err_t begin = sfs_begin_op(f->fs);
+    if (begin != ERR_OK) return begin;
 
     int inum = sfs_alloc_inode(f->fs);
-    if (inum < 0) { kprintf("[CREATE] alloc_inode failed\n"); return -1; }
+    if (inum < 0) {
+        kprintf("[CREATE] alloc_inode failed\n");
+        sfs_end_op(f->fs);
+        return -1;
+    }
 
     sfs_inode_t inode;
     kmemset(&inode, 0, sizeof(inode));
@@ -987,25 +987,9 @@ static int sfs_vfs_unlink(vfs_node_t* dir, const char* name) {
         return 0;
     }
 
-    /* Last link: free blocks and inode */
-    for (int i = 0; i < SFS_DIRECT_BLOCKS; i++) {
-        if (inode.direct[i])
-            sfs_free_block(f->fs, inode.direct[i]);
-    }
-    if (inode.indirect) {
-        sfs_free_indirect_chain(f->fs, inode.indirect);
-    }
-    if (inode.double_indirect) {
-        uint8_t dibuf[SFS_BLOCK_SIZE];
-        if (sfs_read_data(f->fs, inode.double_indirect, dibuf) == ERR_OK) {
-            uint32_t* dptrs = (uint32_t*)dibuf;
-            for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-                if (dptrs[i]) sfs_free_indirect_chain(f->fs, dptrs[i]);
-            }
-        }
-        sfs_free_block(f->fs, inode.double_indirect);
-    }
-
+    /* Last link: release both data and all levels of pointer blocks. */
+    e = sfs_trim_inode(f->fs, &inode, 0);
+    if (e) { sfs_end_op(f->fs); return e; }
     sfs_free_inode(f->fs, inum);
     sfs_end_op(f->fs);
     return 0;
@@ -1258,7 +1242,7 @@ int sfs_probe(block_dev_t* bdev) {
     sfs_superblock_t sb;
     err_t e = block_read(bdev, 0, 1, &sb);
     if (e) return 0;
-    if (sb.magic != SFS_MAGIC) return 0;
+    if (!SFS_VALID_MAGIC(sb.magic)) return 0;
     /* Verify checksum — temporarily zero it to compute */
     uint32_t stored = sb.checksum;
     sb.checksum = 0;
@@ -1266,7 +1250,10 @@ int sfs_probe(block_dev_t* bdev) {
     return ok;
 }
 
- err_t sfs_mount(block_dev_t* bdev) {
+err_t sfs_mount(block_dev_t* bdev) {
+    if (!bdev || bdev->block_size != SFS_BLOCK_SIZE || bdev->block_count <= JOURNAL_BLOCKS ||
+        bdev->block_count - JOURNAL_BLOCKS > 0x7fffffffU)
+        return ERR_INVAL;
     sfs_fs_t* fs = kmalloc(sizeof(sfs_fs_t));
     if (!fs) return ERR_NOMEM;
     kmemset(fs, 0, sizeof(sfs_fs_t));
@@ -1275,42 +1262,57 @@ int sfs_probe(block_dev_t* bdev) {
     fs->journal_start = (uint32_t)bdev->block_count - JOURNAL_BLOCKS;
     fs->journal_active = 1;
     mutex_init(&fs->bmap_lock);
+    mutex_init(&fs->append_lock);
 
     /* Recover journal before reading superblock */
     int journal_dirty = 0;
-    journal_recover(bdev, fs->journal_start, &journal_dirty);
-
-    err_t e = block_read(bdev, 0, 1, &fs->sb);
+    err_t e = journal_recover(bdev, fs->journal_start, &journal_dirty);
     if (e) { kfree(fs); return e; }
 
-    /* Initialise runtime block tracker from on-disk bitmap */
-    sfs_init_block_owner(fs);
+    e = block_read(bdev, 0, 1, &fs->sb);
+    if (e) { kfree(fs); return e; }
 
-    /* If journal was dirty, auto-run fsck to catch any lingering inconsistencies */
-    if (journal_dirty) {
-        kprintf("[SFS] Journal was dirty, running fsck -r...\n");
-        sfs_fsck(bdev, 1);
-        block_read(bdev, 0, 1, &fs->sb);
-        sfs_init_block_owner(fs);
-    }
-
-    if (fs->sb.magic != SFS_MAGIC || !sfs_sb_verify(&fs->sb)) {
-        kprintf("[SFS] Bad magic 0x%x or bad checksum, need to format\n", fs->sb.magic);
-        if (fs->block_owner) kfree(fs->block_owner);
+    if (!sfs_sb_verify(&fs->sb) || fs->sb.total_blocks > fs->journal_start ||
+        fs->sb.data_start >= fs->sb.total_blocks ||
+        fs->sb.inode_bmap_start == 0 ||
+        !fs->sb.total_inodes || fs->sb.total_inodes > SFS_BLOCK_SIZE * 8 ||
+        fs->sb.root_inode >= fs->sb.total_inodes ||
+        fs->sb.inode_bmap_start >= fs->sb.block_bmap_start ||
+        fs->sb.block_bmap_start >= fs->sb.inode_table_start ||
+        fs->sb.inode_table_start >= fs->sb.data_start ||
+        fs->sb.data_start - fs->sb.inode_table_start <
+          (uint32_t)sfs_blocks_for_inodes(fs->sb.total_inodes) ||
+        fs->sb.inode_table_start - fs->sb.block_bmap_start <
+          (uint32_t)sfs_blocks_for_bmap(fs->sb.total_blocks - fs->sb.data_start)) {
+        kputs("[SFS] Invalid filesystem geometry or checksum\n");
         kfree(fs);
         return ERR_INVAL;
     }
+
+    if (journal_dirty) {
+        kprintf("[SFS] Journal was dirty, running fsck -r...\n");
+        sfs_fsck(bdev, 1);
+        /* Recovery and fsck apply metadata before building the tracker. */
+        block_sync_dev(bdev);
+    }
+    sfs_init_block_owner(fs);
 
     kstrncpy(fs->vfs_fs.name, "sfs", sizeof(fs->vfs_fs.name) - 1);
     fs->vfs_fs.root = &fs->root_node;
     fs->vfs_fs.ops = &sfs_ops;
 
     sfs_file_t* rf = kmalloc(sizeof(sfs_file_t));
-    if (!rf) { kfree(fs); return ERR_NOMEM; }
+    if (!rf) { if (fs->block_owner) kfree(fs->block_owner); kfree(fs); return ERR_NOMEM; }
     rf->fs = fs;
     rf->inum = (int)fs->sb.root_inode;
     rf->offset = 0;
-    sfs_read_inode(fs, (int)fs->sb.root_inode, &rf->inode);
+    e = sfs_read_inode(fs, (int)fs->sb.root_inode, &rf->inode);
+    if (e || rf->inode.type != SFS_TYPE_DIR) {
+        if (fs->block_owner) kfree(fs->block_owner);
+        kfree(rf);
+        kfree(fs);
+        return e ? e : ERR_INVAL;
+    }
 
     kmemset(&fs->root_node, 0, sizeof(fs->root_node));
     kstrncpy(fs->root_node.name, "/", VFS_MAX_NAME - 1);

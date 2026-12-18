@@ -22,6 +22,7 @@ static uint64_t cache_hits = 0;
 static uint64_t cache_misses = 0;
 static uint64_t cache_writes = 0;
 static uint64_t cache_clock = 0;
+static uint64_t cache_write_generation = 0;
 static spinlock_t cache_lock = { .name = "cache_lock" };
 
 static cache_line_t* cache_lookup(block_dev_t* dev, uint64_t lba) {
@@ -77,26 +78,39 @@ err_t block_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
     if (!dev || !dev->read) return ERR_INVAL;
     uint8_t* p = (uint8_t*)buf;
     for (uint8_t i = 0; i < count; i++) {
-        cache_line_t* cl;
+        uint64_t sector = lba + i;
         cpu_flags_t flags;
         spinlock_acquire(&cache_lock, &flags);
-        cl = cache_lookup(dev, lba + i);
+        cache_line_t* cl = cache_lookup(dev, sector);
         if (cl) {
             kmemcpy(p + (uint64_t)i * BLOCK_SIZE, cl->data, BLOCK_SIZE);
             cache_hits++;
             spinlock_release(&cache_lock, flags);
-        } else {
-            cl = cache_evict(dev, lba + i);
-            if (!cl) {
-                spinlock_release(&cache_lock, flags);
-                return ERR_IO;
-            }
-            spinlock_release(&cache_lock, flags);
-            err_t e = dev->read(dev, lba + i, 1, cl->data);
-            if (e) return e;
-            kmemcpy(p + (uint64_t)i * BLOCK_SIZE, cl->data, BLOCK_SIZE);
-            cache_misses++;
+            continue;
         }
+        uint64_t generation = cache_write_generation;
+        cache_misses++;
+        spinlock_release(&cache_lock, flags);
+
+        /* Backends may sleep. Do not publish a cache key or pass a
+         * shared cache line to a backend while the lock is released. */
+        uint8_t data[BLOCK_SIZE];
+        err_t e = dev->read(dev, sector, 1, data);
+        if (e) return e;
+
+        spinlock_acquire(&cache_lock, &flags);
+        cl = cache_lookup(dev, sector);
+        if (cl) {
+            /* A concurrent fill or write already established this key. */
+            kmemcpy(data, cl->data, BLOCK_SIZE);
+        } else if (generation == cache_write_generation) {
+            /* A write followed by eviction during I/O can leave no hit
+             * above. In that case never cache an older disk snapshot. */
+            cl = cache_evict(dev, sector);
+            if (cl) kmemcpy(cl->data, data, BLOCK_SIZE);
+        }
+        spinlock_release(&cache_lock, flags);
+        kmemcpy(p + (uint64_t)i * BLOCK_SIZE, data, BLOCK_SIZE);
     }
     return ERR_OK;
 }
@@ -117,25 +131,28 @@ err_t block_write(block_dev_t* dev, uint64_t lba, uint8_t count, const void* buf
         }
         kmemcpy(cl->data, p + (uint64_t)i * BLOCK_SIZE, BLOCK_SIZE);
         cl->dirty = 1;
+        cache_write_generation++;
         spinlock_release(&cache_lock, flags);
     }
     return ERR_OK;
 }
 
-/* Non-blocking sync: returns 1 if cache_lock was acquired and sync ran,
- * 0 if lock was contended (caller should skip). */
+/* Panic path: report success, contention, or an incomplete writeback. */
 int block_try_sync(void) {
     cpu_flags_t flags;
     if (!spinlock_try_acquire(&cache_lock, &flags)) return 0;
+    int complete = 1;
     for (int i = 0; i < BLOCK_CACHE_SIZE; i++) {
         cache_line_t* cl = &block_cache[i];
         if (cl->valid && cl->dirty && cl->dev && cl->dev->write) {
-            cl->dev->write(cl->dev, cl->lba, 1, cl->data);
-            cl->dirty = 0;
+            if (cl->dev->write(cl->dev, cl->lba, 1, cl->data) == ERR_OK) {
+                cl->dirty = 0;
+                cache_writes++;
+            } else complete = -1;
         }
     }
     spinlock_release(&cache_lock, flags);
-    return 1;
+    return complete;
 }
 
 err_t block_sync(void) {

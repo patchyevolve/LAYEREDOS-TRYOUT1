@@ -108,20 +108,26 @@ while (to_process--) {
 }
 ```
 
-`fire_callbacks` iterates `subscribers[]` linearly.  Because the lock is
-not held, a subscriber that calls `eventbus_publish` will not deadlock.
-However, a subscriber that calls `eventbus_unsubscribe` during iteration
-creates a minor race (the unsubscribed entry might still be seen in this
-pass).  Acceptable for single-CPU use.
+`fire_callbacks` scans `subscribers[]` linearly. It claims each callback
+under the lock and invokes the copied callback and context without the
+lock, so callbacks may publish or request removal without deadlocking.
+A claim keeps the registration alive until the callback returns.
 
 ---
 
 ## `eventbus_subscribe` / `eventbus_unsubscribe`
 
 Both scan `subscribers[]` linearly under the spinlock.  Maximum 32
-simultaneous subscriptions.  Unsubscribe matches on all three of
-`(type, callback, context)` — the same callback with different context
-pointers is treated as a different subscription.
+reserved slots, including callbacks whose owner is still removing them.
+Each `(type, callback, context)` tuple is distinct. A duplicate active
+subscription returns `ERR_EXIST`; a duplicate retiring subscription
+returns `ERR_BUSY`.
+
+Unsubscribe disables new claims without blocking. If a callback is
+already claimed, unsubscribe returns `ERR_BUSY`. It can be called by the
+callback itself, but an owner must retry after returning and must retain
+the callback code and context until unsubscribe returns `ERR_OK`.
+Owners serialize subscription and removal for the same tuple.
 
 ---
 
@@ -131,4 +137,4 @@ pointers is treated as a different subscription.
 |-------|--------|
 | C15 — callbacks called while holding lock → deadlock | Fixed: lock released before `fire_callbacks` |
 | C19 — ring buffer index formula overwrites valid events | Fixed: proper `head`/`tail` ring buffer with `valid` flag |
-| Subscriber iteration is racy during unsubscribe | Known, acceptable for UP |
+| Subscriber iteration races with unsubscribe | Fixed: dispatch pins each registration under the lock and calls it unlocked. Unsubscribe disables new calls and returns `ERR_BUSY` until the owner can safely complete teardown. |

@@ -115,8 +115,10 @@ int route_lookup_v4(ipv4_addr_t dst, ipv4_addr_t* next_hop) {
             mask = (uint32_t)(0xFFFFFFFFULL << (32 - pl));
         }
 
-        uint32_t dst_raw = ipv4_to_u32(dst);
-        uint32_t route_dst = ipv4_to_u32(route_table[i].dst.v4);
+        /* The prefix mask is MSB-first; ipv4_to_u32 packs the first
+         * octet in the least significant byte. Compare in network order. */
+        uint32_t dst_raw = __builtin_bswap32(ipv4_to_u32(dst));
+        uint32_t route_dst = __builtin_bswap32(ipv4_to_u32(route_table[i].dst.v4));
 
         if ((dst_raw & mask) == (route_dst & mask)) {
             if (route_table[i].prefix_len > best_prefix) {

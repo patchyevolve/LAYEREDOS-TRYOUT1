@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Build the BIOS installer ISO and its embedded bootable ATA disk image."""
+"""Build a BIOS/UEFI ISO and its firmware-specific ATA disk payloads."""
 
+import argparse
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
+
+from mk_uefi_disk import build_uefi_disk
 
 INSTALLED_CONFIG = """serial --unit=0 --speed=115200
 terminal_input console serial
@@ -22,12 +24,15 @@ menuentry "Boot installed OPERtur" {
 }
 """
 BIOS_MODULES = Path("/usr/lib/grub/i386-pc")
+EFI_MODULES = Path("/usr/lib/grub/x86_64-efi")
 
 
-def build(kernel, rootfs, output, install_config):
+def build(kernel, rootfs, output, install_config, bios_only=False, uefi_kernel=None, release_info=None):
     rescue = shutil.which("grub2-mkrescue") or shutil.which("grub-mkrescue")
     if not rescue or not shutil.which("xorriso") or not BIOS_MODULES.is_dir():
         raise ValueError("install GRUB BIOS modules, grub-mkrescue and xorriso")
+    if not bios_only and not (EFI_MODULES / "multiboot2.mod").is_file():
+        raise ValueError("install GRUB x86_64 EFI modules or use make iso-bios")
     with tempfile.TemporaryDirectory(prefix="opertur-iso-", dir=output.parent) as temp:
         scratch = Path(temp)
         inner = scratch / "installed"
@@ -35,9 +40,15 @@ def build(kernel, rootfs, output, install_config):
         for tree in (inner, outer):
             (tree / "boot" / "grub").mkdir(parents=True)
             shutil.copyfile(kernel, tree / "boot" / "kernel.elf")
+        if not bios_only:
+            if uefi_kernel is None:
+                raise ValueError("dual-firmware ISO needs --uefi-kernel")
+            shutil.copyfile(uefi_kernel, outer / "boot" / "kernel-uefi.elf")
         (inner / "boot" / "grub" / "grub.cfg").write_text(INSTALLED_CONFIG)
         shutil.copyfile(install_config, outer / "boot" / "grub" / "grub.cfg")
 
+        if release_info is not None:
+            shutil.copyfile(release_info, outer / "OPERTUR-RELEASE.json")
         disk = outer / "boot" / "install.img"
         subprocess.run(
             [rescue, "-d", str(BIOS_MODULES), "-o", str(disk), str(inner),
@@ -61,17 +72,26 @@ def build(kernel, rootfs, output, install_config):
             raise ValueError("disk image exceeds the current BIOS installer limit")
 
         staged = scratch / "opertur.iso"
-        subprocess.run([rescue, "-d", str(BIOS_MODULES), "-o", str(staged), str(outer)],
-                       check=True)
+        if not bios_only:
+            build_uefi_disk(uefi_kernel, rootfs, outer / "boot" / "install-uefi.img", EFI_MODULES)
+        platform_args = ["-d", str(BIOS_MODULES)] if bios_only else []
+        subprocess.run([rescue, *platform_args, "-o", str(staged), str(outer)], check=True)
         os.replace(staged, output)
-    print(f"BIOS boot/install ISO: {output}")
+    label = "BIOS boot/install" if bios_only else "BIOS and UEFI boot/install"
+    print(f"{label} ISO: {output}")
 
 
 def main():
-    if len(sys.argv) != 5:
-        raise SystemExit("usage: mk_bios_iso.py KERNEL_ELF ROOT_SFS OUTPUT_ISO GRUB_CFG")
+    p = argparse.ArgumentParser(description=__doc__)
+    for arg in ("kernel", "rootfs", "output", "install_config"):
+        p.add_argument(arg, type=Path)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--bios-only", action="store_true")
+    mode.add_argument("--uefi-kernel", type=Path)
+    p.add_argument("--release-info", type=Path)
+    a = p.parse_args()
     try:
-        build(*(Path(arg) for arg in sys.argv[1:]))
+        build(a.kernel, a.rootfs, a.output, a.install_config, a.bios_only, a.uefi_kernel, a.release_info)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"mk_bios_iso: {exc}") from exc
 

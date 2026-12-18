@@ -13,6 +13,18 @@
 #include "rcu.h"
 #include "kernel_invariant.h"
 
+_Static_assert(__builtin_offsetof(thread_t, rsp) == 0 &&
+               __builtin_offsetof(thread_t, on_cpu) == 8, "switch_context ABI");
+
+static int thread_on_cpu(const thread_t* t) {
+    return __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE);
+}
+
+static void claim_thread(thread_t* t) {
+    __atomic_store_n(&t->on_cpu, 1, __ATOMIC_RELEASE);
+    t->state = THREAD_RUNNING;
+}
+
 uint64_t next_thread_id = 1;
 static uint64_t kernel_cr3 = 0;
 static thread_t* idle_thr = NULL;  /* CPU 0 (BSP) idle thread */
@@ -26,6 +38,10 @@ thread_t* current_thread_global = NULL;
 
 static spinlock_t all_threads_lock;
 spinlock_t sched_queue_lock;
+/* One entry per blocked thread, ordered by deadline. All list mutation,
+ * wake result selection, and runnable publication use sched_queue_lock. */
+static thread_t* timed_wait_head;
+static unsigned timed_wait_count;
 
 static inline per_cpu_data_t* sched_pcp(void) {
     return per_cpu_data[smp_cpu_id()];
@@ -112,12 +128,10 @@ void sched_reap_zombies(void) {
     while (t && n_reap < MAX_REAP_BATCH) {
         thread_t* next = t->all_next;
         cpu_flags_t jflags;
-        if (t->state == THREAD_TERMINATED && t != idle_thr) {
+        if (t->state == THREAD_TERMINATED && !thread_on_cpu(t) && t != idle_thr) {
             spinlock_acquire(&t->join_queue.lock, &jflags);
             if (t->join_queue.count == 0) {
                 all_threads_remove(t);
-                if (t->proc)
-                    list_del(&t->threads_node);
                 to_reap[n_reap++] = t;
             }
             spinlock_release(&t->join_queue.lock, jflags);
@@ -129,6 +143,7 @@ void sched_reap_zombies(void) {
     /* Process outside the lock — guard-page remap may send TLB IPIs */
     for (int i = 0; i < n_reap; i++) {
         thread_t* rt = to_reap[i];
+        if (rt->proc) process_detach_thread(rt);
         /* Safety net: ensure the thread is not on any run queue before
          * freeing its TCB and kernel stack.  If thread_exit() missed the
          * removal (e.g., the thread was stolen by sched_balance_push()),
@@ -154,10 +169,17 @@ void sched_reap_zombies(void) {
 #undef MAX_REAP_BATCH
 }
 
+static int thread_queued_locked(const thread_t* t) {
+    if (!t || t->priority < 0 || t->priority > THREAD_MAX_PRIO ||
+        t->cpu_queue >= MAX_CPUS || !per_cpu_data[t->cpu_queue]) return 0;
+    return t->rq_prev || t->rq_next ||
+        per_cpu_data[t->cpu_queue]->rq_heads[t->priority] == t;
+}
+
 static void sched_add_thread_to_cpu_locked(thread_t* t, int cpu) {
     if (!t || t->priority < 0 || t->priority > THREAD_MAX_PRIO)
         return;
-    if (cpu < 0 || cpu >= MAX_CPUS || !per_cpu_data[cpu])
+    if (cpu < 0 || cpu >= MAX_CPUS || !per_cpu_data[cpu] || t->timed_wait_key || thread_queued_locked(t))
         return;
 
     per_cpu_data_t* pcp = per_cpu_data[cpu];
@@ -209,7 +231,7 @@ void sched_add_thread(thread_t* t) {
      * If cpu_affinity is 0 (uninitialized / edge case), stay on the
      * current CPU rather than iterating an empty mask. */
     if (t->cpu_affinity != 0 && !(t->cpu_affinity & (1ULL << cpu))) {
-        int mask = t->cpu_affinity;
+        uint64_t mask = t->cpu_affinity;
         for (int c = 0; c < nr_cpus; c++) {
             if (mask & (1ULL << c)) { cpu = c; break; }
         }
@@ -272,78 +294,26 @@ void sched_remove_thread(thread_t* t) {
     spinlock_release(&sched_queue_lock, flags);
 }
 
-static int bitmap_find_highest(per_cpu_data_t* pcp) {
-    for (int i = 3; i >= 0; i--) {
-        if (pcp->priority_bitmap[i]) {
-            int bit = 63 - __builtin_clzll(pcp->priority_bitmap[i]);
-            return i * 64 + bit;
+/* Choose and claim under the queue lock: another CPU must not age, move,
+ * or choose the TCB between removal from the queue and the actual switch. */
+static thread_t* take_ready_locked(per_cpu_data_t* from, int cpu) {
+    for (int group = 3; group >= 0; --group) {
+        uint64_t priorities = from->priority_bitmap[group];
+        while (priorities) {
+            int bit = 63 - __builtin_clzll(priorities);
+            priorities &= ~(1ULL << bit);
+            int prio = group * 64 + bit;
+            for (thread_t* t = from->rq_heads[prio]; t; t = t->rq_next) {
+                if (t->state != THREAD_READY || thread_on_cpu(t) ||
+                    (t->cpu_affinity ? !(t->cpu_affinity & (1ULL << cpu))
+                                     : from->cpu_id != cpu))
+                    continue;
+                sched_remove_thread_locked(t);
+                t->cpu_queue = cpu;
+                claim_thread(t);
+                return t;
+            }
         }
-    }
-    return -1;
-}
-
-/* Try to steal a thread from another CPU's run queue.
- * Called when the local run queue is empty. Returns the stolen thread
- * (already dequeued from the source CPU) or NULL.
- * NOTE: `this_cpu` must be the CACHED CPU ID from schedule() — never call
- * smp_cpu_id() here because on TCG 4-CPU it can return inconsistent values. */
-static thread_t* sched_steal_thread(int this_cpu) {
-    int ncpus = smp_enabled ? nr_cpus : 1;
-    if (ncpus < 2) return NULL;
-
-    /* Scan other CPUs in round-robin order starting from this_cpu + 1 */
-    for (int i = 0; i < ncpus - 1; i++) {
-        int target = (this_cpu + 1 + i) % ncpus;
-        if (target == this_cpu || !per_cpu_data[target]) continue;
-
-        cpu_flags_t qflags;
-        if (!spinlock_try_acquire(&sched_queue_lock, &qflags)) {
-            /* Contended — skip this CPU and try the next */
-            continue;
-        }
-
-        per_cpu_data_t* tgt = per_cpu_data[target];
-        int tprio = bitmap_find_highest(tgt);
-        if (tprio < 0) {
-            spinlock_release(&sched_queue_lock, qflags);
-            continue;
-        }
-
-        thread_t* t = (thread_t*)tgt->rq_heads[tprio];
-        if (!t || t == (thread_t*)tgt->idle_thread) {
-            spinlock_release(&sched_queue_lock, qflags);
-            continue;
-        }
-
-        /* Only steal threads allowed to run on this CPU */
-        if (!(t->cpu_affinity & (1ULL << this_cpu))) {
-            spinlock_release(&sched_queue_lock, qflags);
-            continue;
-        }
-
-        /* Dequeue from target */
-        if (t->rq_next) {
-            tgt->rq_heads[tprio] = (void*)t->rq_next;
-            t->rq_next->rq_prev = NULL;
-        } else {
-            tgt->rq_heads[tprio] = NULL;
-            tgt->rq_tails[tprio] = NULL;
-        }
-        tgt->rq_counts[tprio]--;
-        tgt->rq_total--;
-        if (tgt->rq_counts[tprio] == 0)
-            tgt->priority_bitmap[tprio / 64] &= ~(1ULL << (tprio % 64));
-        t->rq_next = NULL;
-        t->rq_prev = NULL;
-        t->cpu_queue = this_cpu;
-
-        spinlock_release(&sched_queue_lock, qflags);
-
-        /* If the target CPU was idle, send IPI so it re-evaluates */
-        if ((thread_t*)tgt->cpu_thread == (thread_t*)tgt->idle_thread)
-            smp_send_reschedule(target);
-
-        return t;
     }
     return NULL;
 }
@@ -387,6 +357,7 @@ static void sched_balance_push(int this_cpu, per_cpu_data_t* pcp) {
     thread_t* t = NULL;
     int target = -1;
     for (thread_t* ct = (thread_t*)pcp->rq_heads[low_prio]; ct; ct = ct->rq_next) {
+        if (thread_on_cpu(ct)) continue;
         uint64_t aff = ct->cpu_affinity & ~(1ULL << this_cpu);
         if (aff == 0) continue;
 
@@ -457,61 +428,20 @@ static void sched_balance_push(int this_cpu, per_cpu_data_t* pcp) {
 }
 
 static thread_t* pick_next(per_cpu_data_t* pcp) {
-    int this_cpu = pcp->cpu_id;
-    int prio = bitmap_find_highest(pcp);
-    if (prio < 0) {
-        /* Local queue is empty — try to steal from another CPU */
-        thread_t* stolen = sched_steal_thread(this_cpu);
-        if (stolen) return stolen;
-        return (thread_t*)pcp->idle_thread;
-    }
-
-    /* Proactive stealing: if the best local thread is low-priority,
-     * try to steal a higher-priority thread from a loaded sibling. */
-    if (prio > 150 && smp_enabled && nr_cpus > 1) {
-        thread_t* stolen = sched_steal_thread(this_cpu);
-        if (stolen) {
-            if (stolen->priority < prio)
-                return stolen;
-            /* Stolen thread didn't meet priority threshold — re-queue locally */
-            sched_add_thread(stolen);
-        }
-        /* Fall through to local queue. */
-    }
-
+    int cpu = pcp->cpu_id;
+    int ncpus = smp_enabled ? nr_cpus : 1;
     cpu_flags_t qflags;
-    if (!spinlock_try_acquire(&sched_queue_lock, &qflags)) {
-        /* Contended — skip this round; called from ISR context. */
-        thread_t* stolen = sched_steal_thread(this_cpu);
-        if (stolen) return stolen;
-        return (thread_t*)pcp->idle_thread;
-    }
-    thread_t* t = (thread_t*)pcp->rq_heads[prio];
-    if (!t || t == (thread_t*)pcp->idle_thread) {
-        spinlock_release(&sched_queue_lock, qflags);
-        /* Race: thread was dequeued between bitmap check and lock.
-         * Try stealing instead of returning idle immediately. */
-        thread_t* stolen = sched_steal_thread(this_cpu);
-        if (stolen) return stolen;
-        return (thread_t*)pcp->idle_thread;
-    }
+    if (!spinlock_try_acquire(&sched_queue_lock, &qflags))
+        return pcp->idle_thread;
 
-    if (t->rq_next) {
-        pcp->rq_heads[prio] = (void*)t->rq_next;
-        ((thread_t*)pcp->rq_heads[prio])->rq_prev = NULL;
-    } else {
-        pcp->rq_heads[prio] = NULL;
-        pcp->rq_tails[prio] = NULL;
+    thread_t* next = take_ready_locked(pcp, cpu);
+    for (int i = 1; !next && i < ncpus; ++i) {
+        int other = (cpu + i) % ncpus;
+        if (per_cpu_data[other] && cpu_state[other] == CPU_STATE_ONLINE)
+            next = take_ready_locked(per_cpu_data[other], cpu);
     }
-    pcp->rq_counts[prio]--;
-    pcp->rq_total--;
-    if (pcp->rq_counts[prio] == 0)
-        pcp->priority_bitmap[prio / 64] &= ~(1ULL << (prio % 64));
-    t->rq_next = NULL;
-    t->rq_prev = NULL;
     spinlock_release(&sched_queue_lock, qflags);
-
-    return t;
+    return next ? next : pcp->idle_thread;
 }
 
 void sched_set_kernel_cr3(uint64_t cr3) {
@@ -556,10 +486,10 @@ static inline void sched_check_stack(thread_t* t) {
 }
 
 void schedule(void) {
-    /* Cache CPU ID once — ALL subsequent accesses to per-CPU data use this
-     * value.  On TCG, smp_cpu_id() can return different values across
-     * successive calls within the same schedule() invocation because
-     * apic_read(APIC_REG_ID) may be non-deterministic with 4 TCG vCPUs. */
+    /* Pin the execution context before taking any per-CPU pointers.
+     * A timer interrupt here used to be able to move this stack to
+     * another CPU while this invocation retained pointers to the old CPU. */
+    cpu_flags_t flags = hal_save_irq();
     int sched_cpu = smp_cpu_id();
     /* Diagnostics: validate current_thread's kernel stack.
      * Only runs on first invocation per context switch (before invariant checks). */
@@ -591,7 +521,13 @@ void schedule(void) {
         asm volatile("cli; 1: hlt; jmp 1b");
     }
 
-    if (!sched_running || !pcp->cpu_thread) return;
+    if (!sched_running || !pcp->cpu_thread) {
+        hal_restore_irq(flags);
+        return;
+    }
+
+    /* A new kernel thread may have bypassed schedule()'s resumed path. */
+    sched_finalize_retiring();
 
     /* Report RCU quiescent state — every context switch is a QS */
     rcu_quiescent_state();
@@ -626,7 +562,6 @@ void schedule(void) {
         }
     }
     pcp->need_reschedule = 0;
-    cpu_flags_t flags = hal_save_irq();
 
     /* Use pcp->cpu_thread directly to avoid redundant smp_cpu_id() calls
      * from the current_thread macro — on TCG with reduced nr_cpus,
@@ -638,10 +573,10 @@ void schedule(void) {
 
     thread_t* next = pick_next(pcp);
 
-    if (next == cur) {
-        if (cur->state == THREAD_RUNNING &&
-            cur != (thread_t*)pcp->idle_thread)
-            sched_add_thread(next);
+    if (next == cur ||
+        (next == pcp->idle_thread && cur->state == THREAD_RUNNING &&
+         (!cur->cpu_affinity || (cur->cpu_affinity & (1ULL << sched_cpu))))) {
+        cur->time_slice_remaining = THREAD_TIME_SLICE;
         hal_restore_irq(flags);
         return;
     }
@@ -685,7 +620,7 @@ void schedule(void) {
 
     thread_t* old = cur;
     pcp->cpu_thread = next;
-    next->state = THREAD_RUNNING;
+    claim_thread(next);
     next->time_slice_remaining = THREAD_TIME_SLICE;
     sched_switch_count++;
 
@@ -767,6 +702,7 @@ thread_t* thread_create(void (*func)(void*), void* arg,
 void thread_exit(int exit_code) {
     if (!current_thread) return;
 
+    cpu_flags_t flags = hal_save_irq();
     /* Finalize any prior retiring thread on this CPU first (before
      * publishing a new one).  After the switch_context below,
      * execution continues wherever the target thread was last
@@ -778,7 +714,6 @@ void thread_exit(int exit_code) {
      * have been stolen by sched_balance_push() while READY on another CPU.
      * If it stays in a foreign run queue, that CPU's pick_next() will later
      * return a freed TCB → UAF → crash (wrong RSP restored on context switch). */
-    cpu_flags_t flags = hal_save_irq();
     sched_remove_thread(current_thread);
     current_thread->exit_code = exit_code;
     current_thread->state = THREAD_ZOMBIE;
@@ -798,7 +733,7 @@ void thread_exit(int exit_code) {
     pcp_exit->retiring_thread = (uint64_t)(uintptr_t)old;
 
     pcp_exit->cpu_thread = next;
-    next->state = THREAD_RUNNING;
+    claim_thread(next);
     next->time_slice_remaining = THREAD_TIME_SLICE;
 
     uint64_t target_cr3 = next->cr3 ? next->cr3 : kernel_cr3;
@@ -885,6 +820,28 @@ void sched_block(wait_queue_t* wq) {
     schedule();
 }
 
+/* Publish the waiter before releasing the producer's condition lock, so
+ * a transition from empty/full cannot lose the corresponding wakeup. */
+void sched_block_unlock(wait_queue_t* wq, spinlock_t* condition, cpu_flags_t flags) {
+    thread_t* self = current_thread;
+    if (!self) {
+        spinlock_release(condition, flags);
+        return;
+    }
+    cpu_flags_t queue_flags;
+    spinlock_acquire(&wq->lock, &queue_flags);
+    if (self->state == THREAD_READY || self->state == THREAD_RUNNING)
+        sched_remove_thread(self);
+    self->state = THREAD_BLOCKED;
+    self->wq_next = wq->waiters;
+    wq->waiters = self;
+    wq->count++;
+    spinlock_release(&wq->lock, queue_flags);
+    spinlock_release(condition, 0);
+    schedule();
+    hal_restore_irq(flags);
+}
+
 void sched_wake(wait_queue_t* wq) {
     if (!wq) return;
 
@@ -907,11 +864,15 @@ void sched_wake(wait_queue_t* wq) {
 }
 
 void sched_wake_one(wait_queue_t* wq) {
-    if (!wq || !wq->waiters) return;
+    if (!wq) return;
 
     cpu_flags_t flags;
     spinlock_acquire(&wq->lock, &flags);
     thread_t* t = wq->waiters;
+    if (!t) {
+        spinlock_release(&wq->lock, flags);
+        return;
+    }
     wq->waiters = t->wq_next;
     wq->count--;
     t->wq_next = NULL;
@@ -925,13 +886,159 @@ void sched_wake_one(wait_queue_t* wq) {
     spinlock_release(&wq->lock, flags);
 }
 
-int check_sleepers(void) {
+static void timed_unlink_locked(thread_t** link) {
+    thread_t* t = *link;
+    *link = t->timed_wait_next;
+    t->timed_wait_next = NULL;
+    t->timed_wait_key = NULL;
+    __atomic_sub_fetch(&timed_wait_count, 1, __ATOMIC_RELAXED);
+}
+
+static void timed_cancel_thread_locked(thread_t* t) {
+    if (!t->timed_wait_key) return;
+    for (thread_t** link = &timed_wait_head; *link; link = &(*link)->timed_wait_next) {
+        if (*link != t) continue;
+        timed_unlink_locked(link);
+        return;
+    }
+}
+
+err_t sched_block_until_unlock(const void* key, uint64_t deadline,
+                               spinlock_t* condition, cpu_flags_t flags) {
+    thread_t* self = current_thread;
+    if (!self) {
+        spinlock_release(condition, flags);
+        return ERR_BUSY;
+    }
+    cpu_flags_t qflags;
+    spinlock_acquire(&sched_queue_lock, &qflags);
+    if (sched_deadline_reached(hal_timer_get_ns(), deadline)) {
+        spinlock_release(&sched_queue_lock, qflags);
+        spinlock_release(condition, flags);
+        return ERR_TIMEOUT;
+    }
+    if (self->state == THREAD_READY || self->state == THREAD_RUNNING)
+        sched_remove_thread_locked(self);
+    self->state = THREAD_BLOCKED;
+    self->timed_wait_key = key;
+    self->timed_wait_deadline = deadline;
+    self->timed_wait_result = ERR_TIMEOUT;
+    thread_t** link = &timed_wait_head;
+    while (*link && sched_deadline_reached(deadline, (*link)->timed_wait_deadline))
+        link = &(*link)->timed_wait_next;
+    self->timed_wait_next = *link;
+    *link = self;
+    __atomic_add_fetch(&timed_wait_count, 1, __ATOMIC_RELAXED);
+    spinlock_release(&sched_queue_lock, qflags);
+    spinlock_release(condition, 0);
+    schedule();
+    err_t result = self->timed_wait_result;
+    hal_restore_irq(flags);
+    return result;
+}
+
+/* The key is identity only. Unlink before queueing, so future timer or
+ * unlock visits cannot wake this same instance, or retain the old key. */
+static void timed_finish_locked(thread_t** link, err_t result, uint64_t* cpu_mask) {
+    thread_t* t = *link;
+    timed_unlink_locked(link);
+    t->timed_wait_result = result;
+    if (t->state != THREAD_BLOCKED) return;
+
+    int cpu = -1;
+    uint64_t allowed = t->cpu_affinity;
+    /* Prefer the previous CPU if it is still online. Hotplug publishes
+     * GOING_DOWN before draining its run queue under this same lock. */
+    int last = t->cpu_queue;
+    if (last < nr_cpus && per_cpu_data[last] &&
+        (last == 0 || cpu_state[last] == CPU_STATE_ONLINE) &&
+        (!allowed || (allowed & (1ULL << last))))
+        cpu = last;
+    for (int c = 0; cpu < 0 && c < nr_cpus; ++c) {
+        if (per_cpu_data[c] && (c == 0 || cpu_state[c] == CPU_STATE_ONLINE) &&
+            (!allowed || (allowed & (1ULL << c))))
+            cpu = c;
+    }
+    /* If all allowed CPUs are parked, preserve affinity and the completed
+     * result; the thread can resume when an allowed CPU comes online. */
+    for (int c = 0; cpu < 0 && c < nr_cpus; ++c) {
+        if (per_cpu_data[c] && (!allowed || (allowed & (1ULL << c))))
+            cpu = c;
+    }
+    if (cpu < 0) cpu = smp_cpu_id();
+    t->priority = t->base_priority;
+    t->time_slice_remaining = THREAD_TIME_SLICE;
+    t->age_ticks = 0;
+    sched_add_thread_to_cpu_locked(t, cpu);
+    per_cpu_data[cpu]->need_reschedule = 1;
+    if (cpu == 0 || cpu_state[cpu] == CPU_STATE_ONLINE)
+        *cpu_mask |= 1ULL << cpu;
+}
+
+static void timed_kick_cpus(uint64_t mask) {
+    mask &= ~(1ULL << smp_cpu_id());
+    while (mask) {
+        int cpu = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        smp_send_reschedule(cpu);
+    }
+}
+
+void sched_wake_timed(const void* key) {
+    if (!__atomic_load_n(&timed_wait_count, __ATOMIC_RELAXED)) return;
+    cpu_flags_t flags;
+    uint64_t cpus = 0;
+    spinlock_acquire(&sched_queue_lock, &flags);
+    uint64_t now = hal_timer_get_ns();
+    thread_t** link = &timed_wait_head;
+    while (*link) {
+        if ((*link)->timed_wait_key != key) {
+            link = &(*link)->timed_wait_next;
+            continue;
+        }
+        err_t result = sched_deadline_reached(now, (*link)->timed_wait_deadline)
+            ? ERR_TIMEOUT : ERR_OK;
+        timed_finish_locked(link, result, &cpus);
+    }
+    spinlock_release(&sched_queue_lock, flags);
+    timed_kick_cpus(cpus);
+}
+
+#ifdef KERNEL_SELF_TEST
+unsigned sched_test_timed_waiters(const void* key) {
+    unsigned count = 0;
+    cpu_flags_t flags;
+    spinlock_acquire(&sched_queue_lock, &flags);
+    for (thread_t* t = timed_wait_head; t; t = t->timed_wait_next)
+        count += t->timed_wait_key == key;
+    spinlock_release(&sched_queue_lock, flags);
+    return count;
+}
+#endif
+
+static int check_timed_waiters(void) {
+    if (!__atomic_load_n(&timed_wait_count, __ATOMIC_RELAXED)) return 0;
+    cpu_flags_t flags;
+    if (!spinlock_try_acquire(&sched_queue_lock, &flags)) return 0;
+    uint64_t cpus = 0;
     int woken = 0;
+    uint64_t now = hal_timer_get_ns();
+    while (timed_wait_head && sched_deadline_reached(now, timed_wait_head->timed_wait_deadline)) {
+        timed_finish_locked(&timed_wait_head, ERR_TIMEOUT, &cpus);
+        ++woken;
+    }
+    spinlock_release(&sched_queue_lock, flags);
+    timed_kick_cpus(cpus);
+    return woken;
+}
+
+int check_sleepers(void) {
+    int woken = check_timed_waiters();
     uint64_t now = hal_timer_get_ticks();
 
     cpu_flags_t flags;
     if (!spinlock_try_acquire(&all_threads_lock, &flags))
-        return 0;  /* Another CPU holds the lock; skip this tick. */
+        return woken;  /* Another CPU holds the lock; skip ordinary sleepers. */
 
     thread_t* t = all_threads_head;
     while (t) {
@@ -1042,6 +1149,7 @@ uint64_t sched_get_yield_count(void) { return sched_yield_count; }
 
 void set_current_thread(thread_t* t) {
     per_cpu_data_t* pcp_st = sched_pcp();
+    if (t) claim_thread(t);
     pcp_st->cpu_thread = t;
 }
 
@@ -1060,7 +1168,8 @@ void sched_timer_tick(void) {
                     thread_t* t = all_threads_head;
                     while (t) {
                         thread_t* next = t->all_next;
-                        if (t != idle_thr && t->state == THREAD_READY) {
+                        if (t != idle_thr && t->state == THREAD_READY &&
+                            !thread_on_cpu(t) && thread_queued_locked(t)) {
                             t->age_ticks++;
                             if (t->age_ticks >= AGING_INTERVAL && t->priority < THREAD_MAX_PRIO) {
                                 sched_remove_thread_locked(t);
@@ -1125,19 +1234,13 @@ void sched_timer_tick(void) {
     }
 }
 
-err_t sched_init_ap(void) {
-    if (!smp_enabled) return ERR_OK;
-    int cpu = smp_cpu_id();
-
+err_t sched_prepare_ap(int cpu) {
+    if (cpu <= 0 || cpu >= nr_cpus || !per_cpu_data[cpu]) return ERR_INVAL;
     thread_t* idle = thread_create(idle_thread, NULL, THREAD_IDLE_PRIO, "idle");
     if (!idle) return ERR_NOMEM;
-    idle->state = THREAD_READY;
-
-    if (cpu >= 0 && cpu < nr_cpus && per_cpu_data[cpu]) {
-        per_cpu_data[cpu]->idle_thread = (void*)idle;
-        per_cpu_data[cpu]->cpu_thread = (void*)idle;
-    }
-
+    idle->cpu_affinity = 1ULL << cpu;
+    /* A prepared idle thread is private to its AP and never enqueued. */
+    per_cpu_data[cpu]->idle_thread = idle;
     return ERR_OK;
 }
 
@@ -1184,6 +1287,22 @@ thread_t* sched_find_thread_by_tid(uint64_t tid) {
     }
     spinlock_release(&all_threads_lock, flags);
     return NULL;
+}
+
+/* Keep the owner alive until the priority update completes. Lock order:
+ * all_threads_lock -> sched_queue_lock, also used by check_sleepers(). */
+void sched_boost_lock_owner(uint64_t tid, int priority) {
+    if (!tid) return;
+    cpu_flags_t flags;
+    spinlock_acquire(&all_threads_lock, &flags);
+    for (thread_t* t = all_threads_head; t; t = t->all_next) {
+        if (t->id == tid) {
+            if (t->priority > priority)
+                sched_set_priority(t, priority);
+            break;
+        }
+    }
+    spinlock_release(&all_threads_lock, flags);
 }
 
 void sched_set_priority(thread_t* t, int priority) {
@@ -1242,6 +1361,7 @@ int sched_kill_thread(uint64_t id) {
     spinlock_acquire(&sched_queue_lock, &qflags);
     if (t->state == THREAD_READY)
         sched_remove_thread_locked(t);
+    timed_cancel_thread_locked(t);
     t->state = THREAD_ZOMBIE;
     spinlock_release(&sched_queue_lock, qflags);
     /* Wake joiners outside sched_queue_lock to avoid ABBA deadlock

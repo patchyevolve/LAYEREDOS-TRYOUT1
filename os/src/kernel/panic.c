@@ -6,8 +6,11 @@
 extern volatile uint64_t tsc_khz;
 
 void emergency_sync(void) {
-    if (block_try_sync()) {
+    int result = block_try_sync();
+    if (result > 0) {
         kprintf("[PANIC] emergency_sync: block cache flushed\n");
+    } else if (result < 0) {
+        kprintf("[PANIC] emergency_sync: writeback incomplete; dirty sectors remain\n");
     } else {
         kprintf("[PANIC] emergency_sync: cache_lock contended, skipping\n");
     }

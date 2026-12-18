@@ -7,6 +7,7 @@
 extern uint64_t _text_start, _text_end, _rodata_start, _rodata_end;
 extern uint64_t _data_start, _data_end, _bss_start, _bss_end, _kernel_end;
 
+void kconsole_set_serial_only(void);
 void kputchar(char c);
 void kputs(const char* s);
 void kprintf(const char* fmt, ...);

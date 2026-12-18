@@ -18,8 +18,8 @@ def read_root(image):
 
     fields = struct.unpack_from("<9I", image)
     magic, inode_count, usable, imap, bmap, table, data_start, root, _ = fields
-    want(magic == 0x53465301 and root == 0, "bad superblock")
-    want(inode_count == 1024 and imap == 1 and table == bmap + (usable + 4095) // 4096
+    want(magic == 0x53465302 and root == 0, "bad superblock")
+    want(inode_count == 1024 and imap == 1 and table >= bmap + (usable + 4095) // 4096
          and data_start == table + (inode_count + 4) // 5, "incorrect metadata geometry")
     want(len(image) == (usable + 256) * 512, "journal reservation mismatch")
     checksum = 0
@@ -53,16 +53,27 @@ def read_root(image):
         want(struct.unpack_from("<I", image, offset + 80)[0] == 1, "link count not set")
         direct = struct.unpack_from("<12I", image, offset + 8)
         single, double, triple = struct.unpack_from("<3I", image, offset + 56)
-        want(triple == 0, "unsupported triple indirect addressing")
         count = (size + 511) // 512
         blocks = list(direct[:min(count, 12)])
-        if count > 12:
-            blocks.extend(pointers(single)[:min(count - 12, 128)])
-        if count > 140:
-            remaining = count - 140
-            for child in pointers(double)[:(remaining + 127) // 128]:
-                blocks.extend(pointers(child)[:min(remaining, 128)])
-                remaining -= 128
+
+        def walk(block, count, depth):
+            if depth == 0:
+                return [block]
+            step = 128 ** (depth - 1)
+            result = []
+            for child in pointers(block)[:(count + step - 1) // step]:
+                result.extend(walk(child, min(count, step), depth - 1))
+                count -= step
+            return result
+
+        remaining = max(count - 12, 0)
+        for depth, ptr in enumerate((single, double, triple), 1):
+            use_count = min(remaining, 128 ** depth)
+            if use_count:
+                blocks.extend(walk(ptr, use_count, depth))
+            else:
+                want(ptr == 0, "unexpected unused indirect tree")
+            remaining -= use_count
         return b"".join(use(block) for block in blocks)[:size]
 
     directory = inode_bytes(root, 2)
@@ -88,13 +99,18 @@ class SFSImageTests(unittest.TestCase):
     def roundtrip(self, files):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "test.sfs"
-            build_sfs(files, path, 4096)
+            build_sfs(files, path, max(4096, sum((len(data) + 511) // 512 for data in files.values()) + 1024))
             self.assertEqual(read_root(path.read_bytes()), files)
 
     def test_direct_single_and_double_indirect_boundaries(self):
         rng = random.Random(42)
         sizes = (0, 1, 6143, 6144, 6145, 71679, 71680, 71681, 137217)
         self.roundtrip({f"size-{size}": rng.randbytes(size) for size in sizes})
+
+    def test_triple_indirect_boundary(self):
+        boundary = (12 + 128 + 128 ** 2) * 512
+        rng = random.Random(73)
+        self.roundtrip({"triple": rng.randbytes(boundary + 2 * 512 + 7)})
 
     def test_directory_crosses_inode_sectors_and_uses_indirect_blocks(self):
         self.roundtrip({f"entry-{index:03}": f"value {index}".encode() for index in range(100)})

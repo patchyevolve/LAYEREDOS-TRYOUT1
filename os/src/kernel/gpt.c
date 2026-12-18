@@ -3,7 +3,20 @@
 #include "kmalloc.h"
 #include "kernel.h"
 
-#define MAX_BLOCK_DEVICES 8
+_Static_assert(sizeof(gpt_mbr_t) == BLOCK_SIZE, "invalid protective MBR layout");
+_Static_assert(sizeof(gpt_header_t) == 92, "invalid GPT header layout");
+_Static_assert(sizeof(gpt_entry_t) == 128, "invalid GPT entry layout");
+
+uint32_t gpt_crc32(const void* data, size_t size) {
+    uint32_t crc = 0xffffffffU;
+    const uint8_t* bytes = data;
+    for (size_t i = 0; i < size; i++) {
+        crc ^= bytes[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+    }
+    return ~crc;
+}
 
 /* Per-partition private data for block_dev_t */
 typedef struct {
@@ -49,7 +62,8 @@ void gpt_scan(void) {
     int bcnt = block_count();
     for (int bi = 0; bi < bcnt; bi++) {
         block_dev_t* parent = block_get(bi);
-        if (!parent) continue;
+        if (!parent || parent->block_size != BLOCK_SIZE || parent->block_count < 68 ||
+            !parent->read || !parent->write) continue;
 
         /* Read protective MBR (LBA 0) */
         uint8_t* mbr_buf = kmalloc(BLOCK_SIZE);
@@ -64,9 +78,7 @@ void gpt_scan(void) {
         int has_gpt = 0;
         if (mbr->signature == 0xAA55) {
             for (int j = 0; j < 4; j++) {
-                if (mbr->mbr_part[j].type[0] == 0xEE &&
-                    mbr->mbr_part[j].type[1] == 0 &&
-                    mbr->mbr_part[j].type[2] == 0) {
+                if (mbr->mbr_part[j].type == 0xEE && mbr->mbr_part[j].start_lba == 1) {
                     has_gpt = 1;
                     break;
                 }
@@ -80,21 +92,35 @@ void gpt_scan(void) {
         if (!hdr) continue;
         if (parent->read(parent, 1, 1, hdr) != ERR_OK ||
             hdr->signature != GPT_SIGNATURE ||
-            hdr->entry_size < sizeof(gpt_entry_t) ||
-            hdr->entry_count == 0 ||
-            hdr->entry_start_lba == 0) {
+            hdr->revision != 0x00010000U ||
+            hdr->header_size < sizeof(gpt_header_t) || hdr->header_size > BLOCK_SIZE ||
+            hdr->my_lba != 1 || hdr->alternate_lba != parent->block_count - 1 ||
+            hdr->first_usable_lba > hdr->last_usable_lba ||
+            hdr->last_usable_lba >= hdr->alternate_lba ||
+            hdr->entry_size != sizeof(gpt_entry_t) ||
+            hdr->entry_count == 0 || hdr->entry_count > GPT_MAX_PARTS ||
+            hdr->entry_start_lba < 2 || hdr->entry_start_lba >= hdr->first_usable_lba) {
             kfree(hdr);
             continue;
         }
 
         uint32_t entry_cnt = hdr->entry_count;
-        if (entry_cnt > GPT_MAX_PARTS) entry_cnt = GPT_MAX_PARTS;
-        uint32_t entry_blk_sz = (entry_cnt * hdr->entry_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        uint32_t entry_bytes = entry_cnt * hdr->entry_size;
+        uint32_t entry_blk_sz = (entry_bytes + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        uint32_t header_crc = hdr->header_crc32;
+        hdr->header_crc32 = 0;
+        if (gpt_crc32(hdr, hdr->header_size) != header_crc ||
+            entry_blk_sz > hdr->first_usable_lba - hdr->entry_start_lba ||
+            entry_blk_sz >= hdr->alternate_lba - hdr->last_usable_lba) {
+            kfree(hdr);
+            continue;
+        }
 
         /* Read partition entries */
         uint8_t* entries = kmalloc(entry_blk_sz * BLOCK_SIZE);
         if (!entries) { kfree(hdr); continue; }
-        if (parent->read(parent, hdr->entry_start_lba, (uint8_t)entry_blk_sz, entries) != ERR_OK) {
+        if (parent->read(parent, hdr->entry_start_lba, (uint8_t)entry_blk_sz, entries) != ERR_OK ||
+            gpt_crc32(entries, entry_bytes) != hdr->entry_crc32) {
             kfree(entries);
             kfree(hdr);
             continue;
@@ -111,17 +137,18 @@ void gpt_scan(void) {
             }
             if (empty) continue;
 
+            if (e->start_lba < hdr->first_usable_lba || e->start_lba > e->end_lba ||
+                e->end_lba > hdr->last_usable_lba) continue;
             uint64_t blocks = e->end_lba - e->start_lba + 1;
-            if (blocks == 0 || e->start_lba == 0) continue;
 
             /* Build partition name: parent name + "p" + index */
-            char pname[20];
+            char pname[sizeof(parent->name)] = {0};
             char pname_utf8[GPT_PART_NAME];
             format_guid_part_name(e, pname_utf8, sizeof(pname_utf8));
             strip_trailing(pname_utf8);
             /* sprintf parent name + p%d manually */
             int plen = kstrlen(parent->name);
-            if (plen > 14) plen = 14;
+            if (plen > (int)sizeof(pname) - 5) continue;
             kmemcpy(pname, parent->name, plen);
             pname[plen] = 'p';
             int part_num = pi + 1;

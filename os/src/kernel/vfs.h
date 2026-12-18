@@ -15,6 +15,7 @@
 #define O_WRONLY    1
 #define O_RDWR      2
 #define O_CREAT   0100
+#define O_EXCL    0200
 #define O_TRUNC   01000
 #define O_APPEND  02000
 #define O_NONBLOCK 04000
@@ -69,18 +70,7 @@ typedef struct vfs_node {
  * Returns 0 on success, negative errno on denial. */
 extern int vfs_access_check(vfs_node_t* node, int want_write);
 
-typedef struct vfs_stat {
-    uint64_t    size;
-    uint64_t    inode;
-    uint32_t    mode;       // <-- permissions + type (type in upper 16 bits)
-    uint32_t    flags;
-    uint64_t    atime;
-    uint64_t    mtime;
-    uint64_t    ctime;
-    uint32_t    fs_flags;
-    uid_t       uid;        // file owner
-    gid_t       gid;        // file group
-} vfs_stat_t;
+#include "file_info.h"
 
 typedef struct vfs_file_ops {
     int     (*open)(vfs_node_t* node);
@@ -88,6 +78,8 @@ typedef struct vfs_file_ops {
     int64_t (*read)(vfs_node_t* node, void* buf, uint64_t count, uint64_t offset);
     int64_t (*write)(vfs_node_t* node, const void* buf, uint64_t count, uint64_t offset);
     int     (*readdir)(vfs_node_t* node, uint32_t index, vfs_node_t** out);
+    /* Most backends allocate each result; ramdisk returns tree-owned nodes. */
+    int readdir_borrowed;
     int     (*create)(vfs_node_t* dir, const char* name, int is_dir);
     int     (*unlink)(vfs_node_t* dir, const char* name);
     int     (*link)(vfs_node_t* dir, const char* name, vfs_node_t* target);
@@ -102,6 +94,7 @@ typedef struct vfs_file_ops {
     int     (*ioctl)(vfs_node_t* node, uint64_t request, void* argp);
     int     (*poll)(vfs_node_t* node, int events, int* revents);
     uint64_t (*get_page)(vfs_node_t* node, uint64_t offset);
+    int64_t (*append)(vfs_node_t* node, const void* buf, uint64_t count, uint64_t* offset);
 } vfs_file_ops_t;
 
 typedef struct vfs_fs {
@@ -120,6 +113,7 @@ typedef struct vfs_fd {
 err_t vfs_init(void);
 err_t vfs_mount(const char* path, vfs_fs_t* fs);
 vfs_node_t* vfs_find(const char* path);
+void vfs_put_node(vfs_node_t* node);
 vfs_node_t* vfs_find_nofollow(const char* path);
 int  vfs_open(const char* path, int flags);
 int  vfs_close(int fd);
@@ -143,5 +137,6 @@ int  vfs_readlink(const char* path, char* buf, uint64_t size);
 int  vfs_ioctl(int fd, uint64_t request, void* argp);
 int  vfs_poll(int fd, int events, int* revents);
 vfs_fd_t* vfs_get_fd_table(void);
+int vfs_dir_name_at(int fd, uint32_t index, char name[OP_DIR_NAME_CAP]);
 
 #endif

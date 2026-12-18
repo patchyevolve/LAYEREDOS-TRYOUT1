@@ -7,6 +7,7 @@
 #include "hal.h"
 #include "sched.h"
 #include "net_ns.h"
+#include "boot_info.h"
 
 #define ICMPV6_PING_DATA "opencode6"
 #define ICMPV6_PING_DATALEN 9
@@ -166,11 +167,14 @@ static void icmpv6_handler(const uint8_t* src, const uint8_t* dst,
     }
 
     case ICMPV6_RA:
-        kprintf("[ICMPv6] RA received from %x:%x:%x:%x:%x:%x:%x:%x\n",
-                (uint32_t)((src[0]<<8)|src[1]), (uint32_t)((src[2]<<8)|src[3]),
-                (uint32_t)((src[4]<<8)|src[5]), (uint32_t)((src[6]<<8)|src[7]),
-                (uint32_t)((src[8]<<8)|src[9]), (uint32_t)((src[10]<<8)|src[11]),
-                (uint32_t)((src[12]<<8)|src[13]), (uint32_t)((src[14]<<8)|src[15]));
+        /* Boot-time SLAAC has its own status. Do not interrupt the prompt. */
+        if (opertur_diag_build) {
+            kprintf("[ICMPv6] RA received from %x:%x:%x:%x:%x:%x:%x:%x\n",
+                    (uint32_t)((src[0]<<8)|src[1]), (uint32_t)((src[2]<<8)|src[3]),
+                    (uint32_t)((src[4]<<8)|src[5]), (uint32_t)((src[6]<<8)|src[7]),
+                    (uint32_t)((src[8]<<8)|src[9]), (uint32_t)((src[10]<<8)|src[11]),
+                    (uint32_t)((src[12]<<8)|src[13]), (uint32_t)((src[14]<<8)|src[15]));
+        }
         if (icmpv6_ra_callback) {
             icmpv6_ra_callback(src, data, len);
         }

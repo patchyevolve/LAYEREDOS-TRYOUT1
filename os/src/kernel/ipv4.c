@@ -146,6 +146,9 @@ static void ipv4_eth_handler(const uint8_t* src_mac, uint16_t type,
     int ihl = (ver_ihl & 0x0F) * 4;
     if (ihl < IPV4_HDR_LEN || (uint32_t)ihl > len) return;
 
+    /* Ethernet may pad short frames; never present padding as IP payload. */
+    uint32_t ip_len = __builtin_bswap16(hdr->total_len);
+    if (ip_len < (uint32_t)ihl || ip_len > len) return;
     if (ipv4_checksum(hdr, ihl) != 0) return;
 
     ipv4_addr_t src;
@@ -158,7 +161,7 @@ static void ipv4_eth_handler(const uint8_t* src_mac, uint16_t type,
     if (!is_mcast && !ipv4_addr_equal(dst, OUR_IPV4) && !ipv4_addr_equal(dst, bcast)) return;
 
     uint8_t protocol = hdr->protocol;
-    uint32_t payload_len = len - ihl;
+    uint32_t payload_len = ip_len - ihl;
     const uint8_t* payload = data + ihl;
 
     ipv4_dispatch_pkt(protocol, src, dst, payload, payload_len);

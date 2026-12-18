@@ -109,39 +109,37 @@ pm_entry:
     .word   0x18
 
 /* ===== offset 0x200: BSP-filled data fields ===== */
-.org 0x200
-stack_ptr:
-    .quad 0
-.org 0x208
-percpu_ptr:
-    .quad 0
 .org 0x210
 kernel_cr3:
-    .quad 0
-.org 0x218
-trampoline_abort:
     .quad 0
 
 /* ===== offset 0x300: 64-bit entry code ===== */
 .org 0x300
 .code64
 lm_entry:
-    /* Load stack pointer from phys 0x4200 */
-    movq    $0x4200, %rax
-    movq    (%rax), %rsp
-
-    /* Load per-CPU data pointer from phys 0x4208 */
-    movq    $0x4208, %rax
-    movq    (%rax), %rdi
-
-    /* Zero frame pointer */
+    /* Match this processor to its immutable boot descriptor. A late SIPI
+     * must never use the next processor's stack or per-CPU state. */
+    movl    $0x1b, %ecx
+    rdmsr
+    testl   $0x400, %eax
+    jz      2f
+    movl    $0x802, %ecx
+    rdmsr
+    jmp     3f
+2:  movl    $1, %eax
+    cpuid
+    movl    %ebx, %eax
+    shrl    $24, %eax
+3:  movq    $0x4400, %rsi
+    movl    $64, %ecx
+4:  cmpq    (%rsi), %rax
+    je      5f
+    addq    $24, %rsi
+    loop    4b
+    jmp     1f
+5:  movq    8(%rsi), %rsp
+    movq    16(%rsi), %rdi
     xorq    %rbp, %rbp
-
-    /* Check abort flag at phys 0x4218 — BSP sets this if boot timed out */
-    movq    $0x4218, %rcx
-    movq    (%rcx), %rcx
-    testq   %rcx, %rcx
-    jnz     1f       /* abort flag set → go to HLT loop */
 
     /* Call ap_entry(percpu_ptr) */
     movabsq $ap_entry, %rax

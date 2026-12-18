@@ -7,9 +7,13 @@
 #include "errno.h"
 #include "process.h"
 #include "sched.h"
+#include "vma.h"
+#include <sys/shm.h>
+#include "vfs.h"
 
 static shm_object_t shm_objs[SHM_MAX_OBJS];
 static spinlock_t   shm_global_lock;
+static unsigned next_sys_id;
 
 void shm_init(void) {
     spinlock_init(&shm_global_lock, "shm-global");
@@ -18,7 +22,7 @@ void shm_init(void) {
 
 static shm_object_t* shm_find(const char* name) {
     for (int i = 0; i < SHM_MAX_OBJS; i++) {
-        if (shm_objs[i].used && kstrcmp(shm_objs[i].name, name) == 0)
+        if (shm_objs[i].used && !shm_objs[i].deleted && !shm_objs[i].sys_id && kstrcmp(shm_objs[i].name, name) == 0)
             return &shm_objs[i];
     }
     return NULL;
@@ -34,6 +38,8 @@ static int shm_alloc_slot(const char* name) {
             shm_objs[i].pages = NULL;
             shm_objs[i].refcount = 0;
             shm_objs[i].deleted = 0;
+            shm_objs[i].mapped = 0;
+            shm_objs[i].sys_id = shm_objs[i].sys_key = 0;
             spinlock_init(&shm_objs[i].lock, "shm-obj");
             return i;
         }
@@ -46,27 +52,28 @@ static int shm_vfs_open(vfs_node_t* node) {
     return 0;
 }
 
-static int shm_vfs_close(vfs_node_t* node) {
-    if (!node || !node->private_data) return -1;
-    shm_object_t* obj = (shm_object_t*)node->private_data;
-    cpu_flags_t _sf;
-    spinlock_acquire(&obj->lock, &_sf);
-    obj->refcount--;
-    int should_free = (obj->refcount <= 0 && obj->deleted);
-    spinlock_release(&obj->lock, _sf);
-    if (should_free) {
-        if (obj->pages) {
-            uint64_t np = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
-            for (uint64_t i = 0; i < np; i++) {
-                if (obj->pages[i]) pmm_free_page(obj->pages[i]);
-            }
-            kfree(obj->pages);
-            obj->pages = NULL;
-        }
-        obj->used = 0;
-        obj->size = 0;
+/* The global namespace lock protects object retirement. Each open node
+ * retains one object reference; mappings and dup refer to that node. */
+static void retire(shm_object_t* obj) {
+    if (!obj->deleted || obj->refcount) return;
+    if (obj->pages) {
+        uint64_t n = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (uint64_t i = 0; i < n; ++i)
+            if (obj->pages[i]) pmm_free_page(obj->pages[i]);
+        kfree(obj->pages);
     }
-    return 0;
+    obj->pages = NULL;
+    obj->size = 0;
+    obj->used = 0;
+}
+
+static void shm_destroy(void* private_data) {
+    shm_object_t* obj = private_data;
+    cpu_flags_t irq;
+    spinlock_acquire(&shm_global_lock, &irq);
+    --obj->refcount;
+    retire(obj);
+    spinlock_release(&shm_global_lock, irq);
 }
 
 static int64_t shm_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_t offset) {
@@ -83,7 +90,9 @@ static int64_t shm_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
         uint64_t pg_off = (offset + done) % PAGE_SIZE;
         uint64_t chunk = PAGE_SIZE - pg_off;
         if (chunk > count - done) chunk = count - done;
-        if (!obj->pages || !obj->pages[pg]) { done += chunk; continue; }
+        if (!obj->pages || !obj->pages[pg]) {
+            kmemset((uint8_t*)buf + done, 0, chunk); done += chunk; continue;
+        }
         kmemcpy((uint8_t*)buf + done, (void*)PHYS_TO_VIRT(obj->pages[pg]) + pg_off, chunk);
         done += chunk;
     }
@@ -117,56 +126,52 @@ static int shm_vfs_truncate(vfs_node_t* node, uint64_t size) {
     if (!node || !node->private_data) return -1;
     shm_object_t* obj = (shm_object_t*)node->private_data;
 
-    uint64_t old_np = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t new_np = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-
-    if (new_np < old_np) {
-        cpu_flags_t _sf;
-        spinlock_acquire(&obj->lock, &_sf);
-        for (uint64_t i = new_np; i < old_np; i++) {
-            if (obj->pages[i]) { pmm_free_page(obj->pages[i]); obj->pages[i] = 0; }
-        }
-        obj->size = size;
-        spinlock_release(&obj->lock, _sf);
-        return 0;
+    if (size > 64ULL * 1024 * 1024) return ERR_INVAL;
+    cpu_flags_t irq;
+    spinlock_acquire(&obj->lock, &irq);
+    if (obj->mapped && size != obj->size) {
+        spinlock_release(&obj->lock, irq);
+        return ERR_BUSY;
     }
-
-    if (new_np > old_np) {
-        cpu_flags_t _sf;
-        spinlock_acquire(&obj->lock, &_sf);
-        uintptr_t* new_pages = (uintptr_t*)kmalloc(new_np * sizeof(uintptr_t));
-        if (!new_pages) { spinlock_release(&obj->lock, _sf); return -1; }
-        kmemset(new_pages, 0, new_np * sizeof(uintptr_t));
-        if (obj->pages) {
-            kmemcpy(new_pages, obj->pages, old_np * sizeof(uintptr_t));
-            kfree(obj->pages);
-        }
-        for (uint64_t i = old_np; i < new_np; i++) {
-            uint64_t p = pmm_alloc_page();
-            if (!p) {
-                for (uint64_t j = old_np; j < i; j++)
-                    if (new_pages[j]) pmm_free_page(new_pages[j]);
-                kfree(new_pages);
-                spinlock_release(&obj->lock, _sf);
-                return -1;
+    uint64_t old_n = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t new_n = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (new_n > old_n) {
+        uintptr_t* pages = kmalloc(new_n * sizeof(*pages));
+        if (!pages) { spinlock_release(&obj->lock, irq); return ERR_NOMEM; }
+        if (old_n) kmemcpy(pages, obj->pages, old_n * sizeof(*pages));
+        for (uint64_t i = old_n; i < new_n; ++i) {
+            pages[i] = pmm_alloc_page();
+            if (!pages[i]) {
+                while (i > old_n) pmm_free_page(pages[--i]);
+                kfree(pages);
+                spinlock_release(&obj->lock, irq);
+                return ERR_NOMEM;
             }
-            kmemset((void*)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
-            new_pages[i] = p;
+            kmemset((void*)PHYS_TO_VIRT(pages[i]), 0, PAGE_SIZE);
         }
-        obj->pages = new_pages;
-        obj->size = size;
-        spinlock_release(&obj->lock, _sf);
+        if (obj->pages) kfree(obj->pages);
+        obj->pages = pages;
+    } else if (new_n < old_n) {
+        for (uint64_t i = new_n; i < old_n; ++i) pmm_free_page(obj->pages[i]);
+        if (!new_n) { kfree(obj->pages); obj->pages = NULL; }
     }
+    if (size < obj->size && size % PAGE_SIZE)
+        kmemset((uint8_t*)PHYS_TO_VIRT(obj->pages[size / PAGE_SIZE]) + size % PAGE_SIZE,
+                0, PAGE_SIZE - size % PAGE_SIZE);
+    obj->size = size;
+    spinlock_release(&obj->lock, irq);
     return 0;
 }
 
 static uint64_t shm_vfs_get_page(vfs_node_t* node, uint64_t offset) {
     if (!node || !node->private_data) return 0;
-    shm_object_t* obj = (shm_object_t*)node->private_data;
-    uint64_t pg = offset / PAGE_SIZE;
-    if (pg * PAGE_SIZE >= obj->size) return 0;
-    if (!obj->pages || !obj->pages[pg]) return 0;
-    return (uint64_t)obj->pages[pg];
+    shm_object_t* obj = node->private_data;
+    cpu_flags_t irq;
+    spinlock_acquire(&obj->lock, &irq);
+    uint64_t phys = offset < obj->size && obj->pages ? obj->pages[offset / PAGE_SIZE] : 0;
+    if (phys) obj->mapped = 1;
+    spinlock_release(&obj->lock, irq);
+    return phys;
 }
 
 static int shm_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
@@ -176,16 +181,15 @@ static int shm_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
     spinlock_acquire(&obj->lock, &_sf);
     kmemset(st, 0, sizeof(*st));
     st->size = obj->size;
-    st->mode = 0644;
-    st->uid  = current_thread && current_thread->proc ? current_thread->proc->euid : 0;
-    st->gid  = current_thread && current_thread->proc ? current_thread->proc->egid : 0;
+    st->mode = obj->mode;
+    st->uid = obj->owner;
+    st->gid = 0;
     spinlock_release(&obj->lock, _sf);
     return 0;
 }
 
 static vfs_file_ops_t shm_ops = {
     .open     = shm_vfs_open,
-    .close    = shm_vfs_close,
     .read     = shm_vfs_read,
     .write    = shm_vfs_write,
     .truncate = shm_vfs_truncate,
@@ -199,7 +203,11 @@ static vfs_fs_t shm_fs = {
 };
 
 int sys_shm_open(const char* name, int oflag, int mode) {
-    (void)mode;
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    unsigned owner = self ? self->euid : 0;
+    int access = oflag & 3, created = 0;
+    if (access != O_RDONLY && access != O_RDWR) return ERR_INVAL;
+    if (access == O_RDONLY && (oflag & O_TRUNC)) return ERR_INVAL;
     char kname[SHM_NAME_MAX];
     if (!name) return ERR_INVAL;
 
@@ -214,7 +222,7 @@ int sys_shm_open(const char* name, int oflag, int mode) {
     spinlock_acquire(&shm_global_lock, &_sf);
 
     shm_object_t* obj = shm_find(kname);
-    if (obj && (oflag & O_EXCL)) {
+    if (obj && (oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         spinlock_release(&shm_global_lock, _sf);
         return ERR_EXIST;
     }
@@ -230,22 +238,22 @@ int sys_shm_open(const char* name, int oflag, int mode) {
             return ERR_NOMEM;
         }
         obj = &shm_objs[slot];
+        obj->owner = owner;
+        obj->mode = mode & 0600;
+        created = 1;
     }
 
-    int rw_flag = O_RDWR | (oflag & O_NONBLOCK);
-    uint64_t flags = rw_flag;
-    if (oflag & O_TRUNC) {
-        uint64_t old_np = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
-        for (uint64_t i = 0; i < old_np; i++) {
-            if (obj->pages[i]) { pmm_free_page(obj->pages[i]); obj->pages[i] = 0; }
-        }
-        obj->size = 0;
-        if (obj->pages) { kfree(obj->pages); obj->pages = NULL; }
+    if (!created && owner &&
+        (owner != obj->owner || !(obj->mode & 0400) ||
+         (access == O_RDWR && !(obj->mode & 0200)))) {
+        spinlock_release(&shm_global_lock, _sf);
+        return ERR_PERM;
     }
+    uint64_t flags = access | (oflag & O_NONBLOCK);
 
     vfs_node_t* node = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));
     if (!node) {
-        if (!obj->deleted && obj->refcount <= 0) { obj->used = 0; }
+        if (created) obj->used = 0;
         spinlock_release(&shm_global_lock, _sf);
         return ERR_NOMEM;
     }
@@ -256,7 +264,16 @@ int sys_shm_open(const char* name, int oflag, int mode) {
     node->private_data = (void*)obj;
     node->dynamic = 1;
     node->refcount = 1;
-    node->destructor = NULL;
+    node->destructor = shm_destroy;
+    if (oflag & O_TRUNC) {
+        int ret = shm_vfs_truncate(node, 0);
+        if (ret < 0) {
+            kfree(node);
+            if (created) obj->used = 0;
+            spinlock_release(&shm_global_lock, _sf);
+            return ret;
+        }
+    }
 
     int fd = -1;
     vfs_fd_t* ft = vfs_get_fd_table();
@@ -268,7 +285,6 @@ int sys_shm_open(const char* name, int oflag, int mode) {
             ft[i].offset = 0;
             ft[i].flags = flags;
             ft[i].used = 1;
-            __sync_fetch_and_add(&node->refcount, 1);
             fd = i;
             break;
         }
@@ -277,7 +293,7 @@ int sys_shm_open(const char* name, int oflag, int mode) {
 
     if (fd < 0) {
         kfree(node);
-        if (!obj->deleted && obj->refcount <= 0) { obj->used = 0; }
+        if (created) obj->used = 0;
         spinlock_release(&shm_global_lock, _sf);
         return ERR_NOMEM;
     }
@@ -306,22 +322,146 @@ int sys_shm_unlink(const char* name) {
         return ERR_NOENT;
     }
 
-    obj->deleted = 1;
-    int should_free = (obj->refcount <= 0);
-
-    if (should_free) {
-        if (obj->pages) {
-            uint64_t np = (obj->size + PAGE_SIZE - 1) / PAGE_SIZE;
-            for (uint64_t i = 0; i < np; i++) {
-                if (obj->pages[i]) pmm_free_page(obj->pages[i]);
-            }
-            kfree(obj->pages);
-            obj->pages = NULL;
-        }
-        obj->used = 0;
-        obj->size = 0;
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    if (self && self->euid && self->euid != obj->owner) {
+        spinlock_release(&shm_global_lock, _sf);
+        return ERR_PERM;
     }
-
+    obj->deleted = 1;
+    retire(obj);
     spinlock_release(&shm_global_lock, _sf);
     return 0;
+}
+
+/* SysV IDs use a separate namespace and share the same page lifetime as shm_open. */
+static shm_object_t* system_id(int id) {
+    if (id <= 0) return NULL;
+    for (int i = 0; i < SHM_MAX_OBJS; ++i)
+        if (shm_objs[i].used && !shm_objs[i].deleted && shm_objs[i].sys_id == id)
+            return &shm_objs[i];
+    return NULL;
+}
+
+static uint32_t caller_euid(void) {
+    process_t* p = current_thread ? current_thread->proc : NULL;
+    return p ? p->euid : 0;
+}
+
+static int system_access(shm_object_t* obj, unsigned required) {
+    uint32_t uid = caller_euid();
+    return !uid || (uid == obj->owner && (obj->mode & required) == required);
+}
+
+int kernel_shmget(int key, uint64_t size, int flags) {
+    if ((flags & ~(IPC_CREAT | IPC_EXCL | 0777)) || size > OP_SYSV_SHM_LIMIT)
+        return ERR_INVAL;
+    cpu_flags_t irq;
+    spinlock_acquire(&shm_global_lock, &irq);
+    if (key != IPC_PRIVATE) {
+        for (int i = 0; i < SHM_MAX_OBJS; ++i) {
+            shm_object_t* obj = &shm_objs[i];
+            if (!obj->used || obj->deleted || !obj->sys_id || obj->sys_key != key) continue;
+            int result = obj->sys_id;
+            if ((flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL)) result = ERR_EXIST;
+            else if (size > obj->size) result = ERR_INVAL;
+            else if (!system_access(obj, 0400)) result = ERR_PERM;
+            spinlock_release(&shm_global_lock, irq);
+            return result;
+        }
+        if (!(flags & IPC_CREAT)) {
+            spinlock_release(&shm_global_lock, irq);
+            return ERR_NOENT;
+        }
+    }
+    if (!size || next_sys_id >= 0x7fffffffU) {
+        spinlock_release(&shm_global_lock, irq);
+        return ERR_INVAL;
+    }
+    int slot = shm_alloc_slot("");
+    if (slot < 0) {
+        spinlock_release(&shm_global_lock, irq);
+        return ERR_NOSPACE;
+    }
+    shm_object_t* obj = &shm_objs[slot];
+    obj->owner = caller_euid();
+    obj->mode = flags & 0600;
+    obj->sys_key = key;
+    obj->sys_id = (int)++next_sys_id;
+    vfs_node_t node = {.private_data = obj};
+    int ret = shm_vfs_truncate(&node, size);
+    if (ret < 0) {
+        obj->deleted = 1;
+        retire(obj);
+    } else {
+        ret = obj->sys_id;
+    }
+    spinlock_release(&shm_global_lock, irq);
+    return ret;
+}
+
+uint64_t kernel_shmat(int id, uint64_t requested, int flags) {
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    if (!self || self->thread_count != 1 || requested || (flags & ~SHM_RDONLY))
+        return (uint64_t)(int64_t)ERR_INVAL;
+    vfs_node_t* node = kmalloc(sizeof(*node));
+    if (!node) return (uint64_t)(int64_t)ERR_NOMEM;
+    cpu_flags_t irq;
+    spinlock_acquire(&shm_global_lock, &irq);
+    shm_object_t* obj = system_id(id);
+    if (!obj || !system_access(obj, flags & SHM_RDONLY ? 0400 : 0600)) {
+        spinlock_release(&shm_global_lock, irq);
+        kfree(node);
+        return (uint64_t)(int64_t)(obj ? ERR_PERM : ERR_NOENT);
+    }
+    uint64_t size = (obj->size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ULL);
+    ++obj->refcount;
+    spinlock_release(&shm_global_lock, irq);
+
+    kmemset(node, 0, sizeof(*node));
+    node->fs = &shm_fs;
+    node->private_data = obj;
+    node->dynamic = 1;
+    node->refcount = 1;
+    node->destructor = shm_destroy;
+    uint64_t at = self->mmap_brk;
+    if (at >= 0x7FFF0000ULL || size > 0x7FFF0000ULL - at ||
+        !vma_add(self, at, at + size, flags & SHM_RDONLY ? 1 : 3, 1, node, 0)) {
+        vfs_put_node(node);
+        return (uint64_t)(int64_t)ERR_NOMEM;
+    }
+    self->mmap_brk = at + size;
+    vfs_put_node(node);
+    return at;
+}
+
+int kernel_shmdt(uint64_t address) {
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    if (!self || self->thread_count != 1) return ERR_INVAL;
+    vma_t* v = vma_find(self, address);
+    if (!v || v->start != address || !v->node || v->node->fs != &shm_fs)
+        return ERR_INVAL;
+    shm_object_t* obj = v->node->private_data;
+    if (!obj || !obj->sys_id || v->file_offset ||
+        v->end - v->start != ((obj->size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ULL)))
+        return ERR_INVAL;
+    return vma_remove(self, address, v->end - v->start);
+}
+
+int kernel_shmctl(int id, int command, struct shmid_ds* info) {
+    if (command != IPC_STAT && command != IPC_RMID) return ERR_INVAL;
+    cpu_flags_t irq;
+    spinlock_acquire(&shm_global_lock, &irq);
+    shm_object_t* obj = system_id(id);
+    int result = 0;
+    if (!obj) result = ERR_NOENT;
+    else if (command == IPC_RMID) {
+        uint32_t uid = caller_euid();
+        if (uid && uid != obj->owner) result = ERR_PERM;
+        else { obj->deleted = 1; retire(obj); }
+    } else {
+        if (!info || !system_access(obj, 0400)) result = ERR_PERM;
+        else *info = (struct shmid_ds){obj->size, obj->owner, obj->mode};
+    }
+    spinlock_release(&shm_global_lock, irq);
+    return result;
 }

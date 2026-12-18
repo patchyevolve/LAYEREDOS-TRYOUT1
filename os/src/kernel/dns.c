@@ -1,22 +1,45 @@
 #include "kernel.h"
 #include "dns.h"
 #include "udp.h"
+#include "tcp.h"
+#include "kmalloc.h"
 #include "route.h"
 #include "sched.h"
+#include "hal.h"
+#include "random.h"
+#include "net_ns.h"
 
 static int dns_initialized = 0;
 
-static uint8_t dns_resolver_v4[4] = {8, 8, 8, 8};
-static uint8_t dns_resolver_v6[16];
+static int dns_lookup_at(const char* name, const uint8_t server[4], uint16_t qtype,
+                         uint8_t* out, unsigned timeout_ms);
 
-static uint16_t dns_next_port = 50000;
-
-void dns_set_resolver_v4(const uint8_t* addr) {
-    kmemcpy(dns_resolver_v4, addr, 4);
+void dns_set_resolver_v4(const uint8_t addr[4]) {
+    kmemcpy(get_current_ns()->resolver_ipv4, addr, 4);
 }
 
-void dns_set_resolver_v6(const uint8_t* addr) {
-    kmemcpy(dns_resolver_v6, addr, 16);
+int dns_lookup4(const char* name, uint8_t out[4], unsigned timeout_ms) {
+    uint8_t resolver[4];
+    kmemcpy(resolver, get_current_ns()->resolver_ipv4, sizeof resolver);
+    if (!(resolver[0] | resolver[1] | resolver[2] | resolver[3])) return ERR_NOENT;
+    return dns_lookup4_at(name, resolver, out, timeout_ms);
+}
+
+int dns_lookup6(const char* name, uint8_t out[16], unsigned timeout_ms) {
+    uint8_t resolver[4];
+    kmemcpy(resolver, get_current_ns()->resolver_ipv4, sizeof resolver);
+    if (!(resolver[0] | resolver[1] | resolver[2] | resolver[3])) return ERR_NOENT;
+    return dns_lookup6_at(name, resolver, out, timeout_ms);
+}
+
+int dns_lookup4_at(const char* name, const uint8_t server[4], uint8_t out[4],
+                   unsigned timeout_ms) {
+    return dns_lookup_at(name, server, DNS_TYPE_A, out, timeout_ms);
+}
+
+int dns_lookup6_at(const char* name, const uint8_t server[4], uint8_t out[16],
+                   unsigned timeout_ms) {
+    return dns_lookup_at(name, server, DNS_TYPE_AAAA, out, timeout_ms);
 }
 
 static int dns_encode_name(uint8_t* buf, int bufsize, const char* hostname) {
@@ -66,158 +89,234 @@ static int dns_build_query(uint8_t* buf, int bufsize,
     return pos;
 }
 
-static int dns_skip_name(const uint8_t* pkt, int pktlen, int pos) {
-    int jumped = 0;
-    int orig_pos = pos;
-    while (pos < pktlen) {
-        uint8_t b = pkt[pos];
-        if (b == 0) {
-            if (!jumped) pos++;
-            return pos;
-        }
-        if ((b & 0xC0) == 0xC0) {
-            if (pos + 2 > pktlen) return ERR_INVAL;
-            if (!jumped) {
-                orig_pos = pos + 2;
-                jumped = 1;
-            }
-            pos = (int)(((uint16_t)(b & 0x3F) << 8) | pkt[pos + 1]);
+#define DNS_WIRE_NAME_MAX 255
+#define DNS_ALIAS_HOPS 8
+#define DNS_QUERY_FOLLOW 1
+#define DNS_QUERY_TCP 2
+#define DNS_TCP_CAP 4096
+
+/* Decode a compressed RFC 1035 name, keeping label boundaries and folding
+ * ASCII case for matching. Return the end of the original encoded field. */
+static int dns_read_name(const uint8_t* pkt, int n, int pos,
+                         uint8_t out[DNS_WIRE_NAME_MAX], int* out_len) {
+    int end = -1, length = 0, last_pointer = n;
+    while (pos < n) {
+        unsigned label = pkt[pos];
+        if ((label & 0xc0) == 0xc0) {
+            if (n - pos < 2 || pos >= last_pointer) return ERR_INVAL;
+            int target = (int)((label & 63) << 8) | pkt[pos + 1];
+            if (target < 12 || target >= pos) return ERR_INVAL;
+            last_pointer = pos;
+            if (end < 0) end = pos + 2;
+            pos = target;
             continue;
         }
-        if (pos + 1 + (int)b > pktlen) return ERR_INVAL;
-        pos += 1 + (int)b;
-        if (jumped) break;
-    }
-    return jumped ? orig_pos : pos;
-}
-
-static int dns_parse_response(const uint8_t* resp, int rlen,
-                               uint16_t expected_id,
-                               uint8_t* addr_out, int* addrlen_out) {
-    if (rlen < 12) return ERR_INVAL;
-
-    uint16_t id = (uint16_t)((resp[0] << 8) | resp[1]);
-    if (id != expected_id) return ERR_AGAIN;
-
-    uint8_t rcode = resp[3] & 0x0F;
-    if (rcode == 3) return ERR_NOENT;
-    if (rcode != 0) return ERR_GENERAL;
-    if (!(resp[2] & 0x80)) return ERR_INVAL;
-
-    uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
-    uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
-    if (ancount == 0) return ERR_NOENT;
-
-    int pos = 12;
-    for (uint16_t i = 0; i < qdcount; i++) {
-        int e = dns_skip_name(resp, rlen, pos);
-        if (e < 0) return e;
-        pos = e + 4;
-        if (pos > rlen) return ERR_INVAL;
-    }
-
-    for (uint16_t i = 0; i < ancount; i++) {
-        int e = dns_skip_name(resp, rlen, pos);
-        if (e < 0) return e;
-        pos = e;
-        if (pos + 10 > rlen) return ERR_INVAL;
-
-        uint16_t rtype  = (uint16_t)((resp[pos] << 8) | resp[pos + 1]);
-        uint16_t rclass = (uint16_t)((resp[pos + 2] << 8) | resp[pos + 3]);
-        uint32_t rr_ttl  = (uint32_t)((resp[pos + 4] << 24) | (resp[pos + 5] << 16) |
-                                      (resp[pos + 6] << 8)  | resp[pos + 7]);
-        (void)rr_ttl;
-        pos += 8;
-
-        uint16_t rdlen = (uint16_t)((resp[pos] << 8) | resp[pos + 1]);
-        pos += 2;
-        if (pos + rdlen > rlen) return ERR_INVAL;
-
-        if (rclass == DNS_CLASS_IN) {
-            if (rtype == DNS_TYPE_A && rdlen == 4) {
-                kmemcpy(addr_out, resp + pos, 4);
-                *addrlen_out = 4;
-                return ERR_OK;
-            }
-            if (rtype == DNS_TYPE_AAAA && rdlen == 16) {
-                kmemcpy(addr_out, resp + pos, 16);
-                *addrlen_out = 16;
-                return ERR_OK;
-            }
+        if (label > 63 || (int)label > n - pos - 1 ||
+            length + 1 + (int)label > DNS_WIRE_NAME_MAX) return ERR_INVAL;
+        out[length++] = (uint8_t)label;
+        pos++;
+        if (!label) {
+            *out_len = length;
+            return end < 0 ? pos : end;
         }
-        pos += rdlen;
+        for (unsigned i = 0; i < label; ++i) {
+            uint8_t c = pkt[pos++];
+            out[length++] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+        }
     }
-    return ERR_NOENT;
+    return ERR_INVAL;
 }
 
 int dns_resolve(const char* hostname, uint8_t* addr_out, int* af_out, int timeout_ms) {
-    if (!dns_initialized) return ERR_NOSYS;
     if (!hostname || !addr_out || !af_out) return ERR_INVAL;
-
-    uint8_t query[DNS_MAX_PACKET];
-    uint8_t resp[DNS_MAX_PACKET];
-    uint16_t port;
-    int e;
-
-    if (timeout_ms <= 0) timeout_ms = 5000;
-
-    port = dns_next_port++;
-    e = udp_bind_endpoint(AF_INET, NULL, port, timeout_ms, 0, 1);
-    if (e == ERR_NOSPACE) {
-        port = dns_next_port++;
-    e = udp_bind_endpoint(AF_INET, NULL, port, timeout_ms, 0, 1);
-    }
-    if (e != ERR_OK) return e;
-
-    udp_endpoint_t* ep = udp_find_endpoint(AF_INET, port);
-
-    int addrlen = 0;
-    uint16_t qtypes[2] = {DNS_TYPE_A, DNS_TYPE_AAAA};
-
-    for (int qi = 0; qi < 2 && addrlen == 0; qi++) {
-        uint16_t txid = (uint16_t)(port ^ ((uint16_t)(uintptr_t)hostname << qi));
-        int qlen = dns_build_query(query, sizeof(query), hostname,
-                                    qtypes[qi], txid);
-        if (qlen < 0) continue;
-
-        if (qtypes[qi] == DNS_TYPE_A) {
-            e = udp_sendto(AF_INET, dns_resolver_v4, DNS_PORT, port, query, qlen);
-        } else {
-            if (dns_resolver_v6[0] == 0 || dns_resolver_v6[1] == 0) continue;
-            e = udp_sendto(AF_INET6, dns_resolver_v6, DNS_PORT, port, query, qlen);
-        }
-        if (e < 0) continue;
-
-        int remaining = timeout_ms;
-        while (remaining > 0 && addrlen == 0) {
-            int rlen = udp_endpoint_dequeue(ep, resp, sizeof(resp),
-                                             NULL, NULL, NULL, remaining);
-            if (rlen <= 0) break;
-
-            int parsed_len = 0;
-            e = dns_parse_response(resp, rlen, txid, addr_out, &parsed_len);
-            if (e == ERR_OK && parsed_len > 0) {
-                addrlen = parsed_len;
-                break;
-            }
-            if (e == ERR_AGAIN) {
-                remaining -= 100;
-                continue;
-            }
-            break;
-        }
-    }
-
-    udp_unbind_endpoint(ep);
-
-    if (addrlen == 4) { *af_out = AF_INET; return ERR_OK; }
-    if (addrlen == 16) { *af_out = AF_INET6; return ERR_OK; }
-    return ERR_NOENT;
+    int ret = dns_lookup4(hostname, addr_out, timeout_ms <= 0 ? 5000 : (unsigned)timeout_ms);
+    if (!ret) *af_out = AF_INET;
+    return ret;
 }
 
 void dns_init(void) {
     if (dns_initialized) return;
-    kmemset(dns_resolver_v6, 0, 16);
     dns_initialized = 1;
-    kprintf("[DNS] Resolver initialized (8.8.8.8:53)\n");
+    kprintf("[DNS] IPv4 resolver ready; default supplied by DHCP\n");
+}
+
+/* Accept only the requested address type for its owner or an owner linked to it
+ * through validated answer-section aliases. Answer order is immaterial. */
+static int lookup_response(const uint8_t* packet, int n, const uint8_t* query,
+                           int qlen, uint16_t qtype, uint8_t* out,
+                           uint8_t follow[DNS_WIRE_NAME_MAX], int* follow_len,
+                           unsigned* budget) {
+    unsigned address_len = qtype == DNS_TYPE_AAAA ? 16U : 4U;
+    if (n < qlen || packet[0] != query[0] || packet[1] != query[1]) return ERR_AGAIN;
+    if ((packet[2] & 0xf8) != 0x80 || packet[4] != 0 || packet[5] != 1 ||
+        kmemcmp(packet + 12, query + 12, (size_t)qlen - 12)) return ERR_INVAL;
+    if (packet[2] & 0x02) return DNS_QUERY_TCP;
+    if ((packet[3] & 15) == 3) return ERR_NOENT;
+    if (packet[3] & 15) return ERR_GENERAL;
+    unsigned answers = ((unsigned)packet[6] << 8) | packet[7];
+    uint8_t want[DNS_WIRE_NAME_MAX], owner[DNS_WIRE_NAME_MAX], alias[DNS_WIRE_NAME_MAX];
+    int want_len;
+    if (dns_read_name(query, qlen, 12, want, &want_len) != qlen - 4) return ERR_INVAL;
+    int redirected = 0;
+    for (;;) {
+        int pos = qlen, alias_len = 0;
+        const uint8_t* found = NULL;
+        for (unsigned i = 0; i < answers; ++i) {
+            int owner_len;
+            int end = dns_read_name(packet, n, pos, owner, &owner_len);
+            if (end < 0 || n - end < 10) return ERR_INVAL;
+            const uint8_t* rr = packet + end;
+            unsigned type = ((unsigned)rr[0] << 8) | rr[1];
+            unsigned len = ((unsigned)rr[8] << 8) | rr[9];
+            pos = end + 10;
+            if (len > (unsigned)(n - pos)) return ERR_INVAL;
+            if (owner_len == want_len && !kmemcmp(owner, want, (size_t)want_len) &&
+                rr[2] == 0 && rr[3] == DNS_CLASS_IN) {
+                if (type == qtype && len == address_len && !found) found = packet + pos;
+                if (type == 5U) {
+                    if (alias_len || dns_read_name(packet, n, pos, alias, &alias_len) != pos + (int)len)
+                        return ERR_INVAL;
+                }
+            }
+            pos += (int)len;
+        }
+        if (found && alias_len) return ERR_INVAL;
+        if (found) { kmemcpy(out, found, address_len); return ERR_OK; }
+        if (!alias_len) {
+            if (!redirected) return ERR_NOENT;
+            kmemcpy(follow, want, (size_t)want_len);
+            *follow_len = want_len;
+            return DNS_QUERY_FOLLOW;
+        }
+        if (!*budget || (want_len == alias_len && !kmemcmp(want, alias, (size_t)want_len)))
+            return ERR_INVAL;
+        --*budget;
+        redirected = 1;
+        kmemcpy(want, alias, (size_t)alias_len);
+        want_len = alias_len;
+    }
+}
+
+static unsigned budget_ms(uint64_t start, unsigned ms) {
+    uint64_t spent = (hal_timer_get_ns() - start) / 1000000;
+    return spent >= ms ? 0 : ms - (unsigned)spent;
+}
+static int read_stream(tcp_conn_t* conn, uint8_t* out, unsigned len, uint64_t start, unsigned ms) {
+    for (unsigned at = 0; at < len; ) {
+        unsigned left = budget_ms(start, ms);
+        if (left < 50) return ERR_TIMEOUT;
+        int n = tcp_conn_recv(conn, out + at, len - at, (int)left);
+        if (n <= 0) return n < 0 ? n : ERR_IO;
+        at += (unsigned)n;
+    }
+    return ERR_OK;
+}
+static int dns_over_tcp(const uint8_t server[4], const uint8_t* query, int qlen,
+                        uint16_t qtype, uint8_t* out, uint8_t follow[DNS_WIRE_NAME_MAX],
+                        int* follow_len, unsigned* aliases, uint64_t start, unsigned ms) {
+    unsigned left = budget_ms(start, ms);
+    if (left < 50) return ERR_TIMEOUT;
+    tcp_conn_t* conn = tcp_conn_create(AF_INET);
+    if (!conn) return ERR_BUSY;
+    ipv4_addr_t peer;
+    kmemcpy(peer.bytes, server, 4);
+    int ret = tcp_conn_connect(conn, &peer, DNS_PORT, (int)left);
+    if (ret) { tcp_conn_destroy(conn); return ret; }
+    uint8_t stream[DNS_MAX_PACKET + 2];
+    stream[0] = (uint8_t)(qlen >> 8);
+    stream[1] = (uint8_t)qlen;
+    kmemcpy(stream + 2, query, (size_t)qlen);
+    uint8_t header[2];
+    uint8_t* packet = NULL;
+    left = budget_ms(start, ms);
+    if (left < 50) { ret = ERR_TIMEOUT; goto close; }
+    conn->send_timeout = (int)left;
+    ret = tcp_conn_send(conn, stream, (uint32_t)qlen + 2);
+    if (ret != qlen + 2) { if (ret >= 0) ret = ERR_IO; goto close; }
+    ret = read_stream(conn, header, 2, start, ms);
+    if (ret) goto close;
+    unsigned len = ((unsigned)header[0] << 8) | header[1];
+    if (len < 12 || len > DNS_TCP_CAP) { ret = ERR_INVAL; goto close; }
+    packet = kmalloc(len);
+    if (!packet) { ret = ERR_NOMEM; goto close; }
+    ret = read_stream(conn, packet, len, start, ms);
+    if (!ret) {
+        ret = lookup_response(packet, (int)len, query, qlen, qtype, out, follow, follow_len, aliases);
+        if (ret == DNS_QUERY_TCP || ret == ERR_AGAIN) ret = ERR_INVAL;
+    }
+close:
+    if (packet) kfree(packet);
+    tcp_conn_close(conn);
+    return ret;
+}
+
+static int dns_lookup_at(const char* name, const uint8_t server[4], uint16_t qtype,
+                         uint8_t* out, unsigned timeout_ms) {
+    if (!dns_initialized || !name || !*name || !timeout_ms || timeout_ms > 5000)
+        return ERR_INVAL;
+    for (const char* p = name; *p; ++p) {
+        char c = *p;
+        if (c == '.' && (p == name || p[-1] == '.')) return ERR_INVAL;
+        if (!(c == '.' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9'))) return ERR_INVAL;
+    }
+    uint16_t txid;
+    random_get_bytes((uint8_t*)&txid, sizeof txid);
+    uint8_t query[DNS_MAX_PACKET], answer[DNS_MAX_PACKET];
+    int qlen = dns_build_query(query, sizeof query, name, qtype, txid);
+    if (qlen < 0) return qlen;
+
+    uint16_t port = 0;
+    int ret = ERR_BUSY;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        random_get_bytes((uint8_t*)&port, sizeof port);
+        port = (port & 0x3fff) | 0xc000;
+        ret = udp_bind_endpoint(AF_INET, NULL, port, (int)timeout_ms, 0, 1);
+        if (!ret) break;
+    }
+    if (ret) return ret;
+    udp_endpoint_t* endpoint = udp_find_endpoint(AF_INET, port);
+    if (!endpoint) return ERR_IO;
+    uint64_t begin = hal_timer_get_ns();
+    unsigned alias_budget = DNS_ALIAS_HOPS;
+    uint8_t follow[DNS_WIRE_NAME_MAX];
+    for (;;) {
+        if ((hal_timer_get_ns() - begin) / 1000000 >= timeout_ms) { ret = ERR_TIMEOUT; break; }
+        ret = udp_sendto(AF_INET, server, DNS_PORT, port, query, (uint32_t)qlen);
+        if (ret < 0) break;
+        int follow_len = 0;
+        ret = ERR_TIMEOUT;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            uint64_t elapsed = (hal_timer_get_ns() - begin) / 1000000;
+            if (elapsed >= timeout_ms) break;
+            uint8_t source[16];
+            int af;
+            uint16_t source_port;
+            int len = udp_endpoint_dequeue(endpoint, answer, sizeof answer, &af, source,
+                                           &source_port, (int)(timeout_ms - elapsed));
+            if (len < 0) { ret = len; break; }
+            if (af != AF_INET || source_port != DNS_PORT || kmemcmp(source, server, 4))
+                continue;
+            int e = lookup_response(answer, len, query, qlen, qtype, out,
+                                    follow, &follow_len, &alias_budget);
+            if (e != ERR_AGAIN) { ret = e; break; }
+        }
+        if (ret == DNS_QUERY_TCP)
+            ret = dns_over_tcp(server, query, qlen, qtype, out, follow, &follow_len,
+                               &alias_budget, begin, timeout_ms);
+        if (ret != DNS_QUERY_FOLLOW) break;
+        /* This decoded wire name is capacity-bounded and already canonical.
+         * Retain the original qtype/class, change the transaction ID. */
+        random_get_bytes((uint8_t*)&txid, sizeof txid);
+        query[0] = (uint8_t)(txid >> 8);
+        query[1] = (uint8_t)txid;
+        kmemcpy(query + 12, follow, (size_t)follow_len);
+        qlen = 12 + follow_len;
+        query[qlen++] = (uint8_t)(qtype >> 8);
+        query[qlen++] = (uint8_t)qtype;
+        query[qlen++] = 0;
+        query[qlen++] = DNS_CLASS_IN;
+    }
+    udp_unbind_endpoint(endpoint);
+    return ret;
 }

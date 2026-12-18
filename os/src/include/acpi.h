@@ -261,4 +261,6 @@ extern int      mcfg_end_bus;
 /* Parse MCFG from RSDT/XSDT. Returns 0 on success (mcfg_* filled), -1 if absent. */
 int acpi_parse_mcfg(void);
 
+uint64_t acpi_hpet_address(void);
+
 #endif /* ACPI_H */

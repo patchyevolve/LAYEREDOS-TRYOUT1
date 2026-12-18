@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "sync.h"
+#include "diagnostic_console.h"
 
 #define UART_LSR 0x3FD
 #define UART_THR 0x3F8
@@ -13,6 +14,8 @@ static char hexdigits[] = "0123456789ABCDEF";
 static volatile uint16_t* const vga_buf = (volatile uint16_t*)(KERNEL_VMA_BASE + VGA_ADDR);
 static int vga_row = 0;
 static int vga_col = 0;
+static int serial_only_console = 0;
+void kconsole_set_serial_only(void) { serial_only_console = 1; }
 static spinlock_t kputchar_lock = { .lock = 0, .name = "kputchar", .holder = 0 };
 
 static inline void outb(uint16_t port, uint8_t val) {
@@ -43,6 +46,15 @@ static void vga_update_cursor(void) {
 /* Optional kmsg buffer; linked when kmsg.c is compiled in */
 extern void kmsg_putchar(char c) __attribute__((weak));
 
+static void uart_tx(char c) {
+    /* Some laptops have no usable legacy UART; never hang the display. */
+    for (unsigned i = 0; i < 8192; i++) {
+        uint8_t status = inb(UART_LSR);
+        if (status == 0xff) return;
+        if (status & 0x20) { outb(UART_THR, (uint8_t)c); return; }
+    }
+}
+
 void kputchar(char c) {
     /* Buffer into kmsg ring first (no lock needed — ring buffer) */
     if (kmsg_putchar) kmsg_putchar(c);
@@ -52,12 +64,8 @@ void kputchar(char c) {
     {
         cpu_flags_t kpflags;
         if (spinlock_try_acquire(&kputchar_lock, &kpflags)) {
-            if (c == '\n') {
-                while (!(inb(UART_LSR) & 0x20));
-                outb(UART_THR, '\r');
-            }
-            while (!(inb(UART_LSR) & 0x20));
-            outb(UART_THR, c);
+            if (c == '\n') uart_tx('\r');
+            uart_tx(c);
             spinlock_release(&kputchar_lock, kpflags);
         } else {
             /* Contended: fallback to raw CLI/STI serial write (no VGA).
@@ -65,14 +73,21 @@ void kputchar(char c) {
              * concurrent kprintf from another CPU. */
             unsigned long _kpflags;
             asm volatile("pushfq; popq %0; cli" : "=r"(_kpflags));
-            if (c == '\n') {
-                while (!(inb(UART_LSR) & 0x20));
-                outb(UART_THR, '\r');
-            }
-            while (!(inb(UART_LSR) & 0x20));
-            outb(UART_THR, c);
+            if (c == '\n') uart_tx('\r');
+            uart_tx(c);
             if (_kpflags & 0x200) asm volatile("sti");
         }
+    }
+
+    /* UEFI live boot uses COM1; a legacy VGA text aperture is not
+     * part of the EFI console contract. */
+    if (serial_only_console) {
+        cpu_flags_t flags;
+        if (diag_console_active() && spinlock_try_acquire(&kputchar_lock, &flags)) {
+            diag_console_put(c);
+            spinlock_release(&kputchar_lock, flags);
+        }
+        return;
     }
 
     /* VGA output — only when the lock is available (no contention).
@@ -348,6 +363,7 @@ void kpanic(const char* msg, ...) {
 
     __builtin_va_list ap;
     __builtin_va_start(ap, msg);
+    if (opertur_diag_build) diag_console_panic(msg);
     kprintf("\n====== KERNEL PANIC ======\n");
     kprintf("  Message: ");
     for (const char* p = msg; *p; p++) {
@@ -363,6 +379,11 @@ void kpanic(const char* msg, ...) {
     __builtin_va_end(ap);
     kdump_stack();
     kprintf("\n==========================\n");
+
+    if (opertur_diag_build) {
+        kputs("[PANIC] Live diagnostics halted. Photograph the reason and checkpoint.\n");
+        for (;;) asm volatile("cli; hlt");
+    }
 
     /* Panic recovery: dump recent log, sync filesystems, reboot */
     if (kmsg_dump) kmsg_dump();

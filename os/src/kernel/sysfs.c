@@ -1,3 +1,4 @@
+#include "opertur_version.h"
 #include "kernel.h"
 #include "sysfs.h"
 #include "vfs.h"
@@ -5,6 +6,8 @@
 #include "block.h"
 #include "hal.h"
 #include "smp.h"
+#include "nic.h"
+#include "e1000.h"
 
 static int sfmt(char* buf, int sz, const char* f, ...) {
     __builtin_va_list ap;
@@ -23,6 +26,8 @@ enum sysfs_type {
     SYSFS_KERNEL,
     SYSFS_VERSION,
     SYSFS_UPTIME,
+    SYSFS_CLASS, SYSFS_NET, SYSFS_ETH0,
+    SYSFS_NET_ADDRESS, SYSFS_NET_OPERSTATE, SYSFS_NET_TYPE,
 };
 
 typedef struct {
@@ -31,12 +36,12 @@ typedef struct {
 } sysfs_info_t;
 
 /* Root directory entries */
-#define SYSFS_ROOT_ENTRIES 2
+#define SYSFS_ROOT_ENTRIES 3
 static const char* sysfs_root_names[SYSFS_ROOT_ENTRIES] = {
-    "block", "kernel"
+    "block", "kernel", "class"
 };
 static const int sysfs_root_types[SYSFS_ROOT_ENTRIES] = {
-    SYSFS_BLOCK, SYSFS_KERNEL
+    SYSFS_BLOCK, SYSFS_KERNEL, SYSFS_CLASS
 };
 
 /* Block device subdirectory file entries */
@@ -65,7 +70,8 @@ static vfs_node_t* sysfs_alloc_child(vfs_fs_t* fs, const char* name,
     kstrncpy(node->name, name, VFS_MAX_NAME - 1);
     node->name[VFS_MAX_NAME - 1] = 0;
     node->flags = (type == SYSFS_BLOCK || type == SYSFS_BLOCK_DEV_DIR ||
-                   type == SYSFS_KERNEL) ? 1 : 0;
+                   type == SYSFS_KERNEL || type == SYSFS_CLASS || type == SYSFS_NET ||
+                   type == SYSFS_ETH0) ? 1 : 0;
     node->fs = fs;
     /* Children are cached in dentry tree — no dynamic freeing */
     sysfs_info_t* info = (sysfs_info_t*)kmalloc(sizeof(sysfs_info_t));
@@ -94,7 +100,7 @@ static int write_uptime(char* buf, int sz) {
 }
 
 static int write_version(char* buf, int sz) {
-    return sfmt(buf, sz, "OPERtur/TRY1 OS v0.2.0 (%d CPU)\n", smp_nr_cpus());
+    return sfmt(buf, sz, "OPERtur/TRY1 OS v" OPERTUR_VERSION " (%d CPU)\n", smp_nr_cpus());
 }
 
 static int write_block_size(char* buf, int sz, int blk_idx) {
@@ -128,6 +134,25 @@ static int64_t sysfs_vfs_read(vfs_node_t* node, void* buf,
         break;
     case SYSFS_BLOCK_DEV_SECTOR_SIZE:
         len = write_block_sector_size(tmp, sizeof(tmp), info->blk_idx);
+        break;
+    case SYSFS_NET_ADDRESS: {
+        static const char hex[] = "0123456789abcdef";
+        if (!nic.present) return 0;
+        for (int i = 0; i < 6; ++i) {
+            tmp[len++] = hex[nic.mac[i] >> 4];
+            tmp[len++] = hex[nic.mac[i] & 15];
+            tmp[len++] = i < 5 ? ':' : '\n';
+        }
+        break;
+    }
+    case SYSFS_NET_OPERSTATE:
+        if (!nic.present) return 0;
+        len = sfmt(tmp, sizeof(tmp), "%s\n",
+                   (nic_reg_read(E1000_STATUS) & E1000_STATUS_LU) ? "up" : "down");
+        break;
+    case SYSFS_NET_TYPE:
+        if (!nic.present) return 0;
+        len = sfmt(tmp, sizeof(tmp), "1\n"); /* Ethernet */
         break;
     default:
         return 0;
@@ -180,6 +205,21 @@ static int sysfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out)
         }
         return -1;
 
+    case SYSFS_CLASS:
+        if (index) return -1;
+        *out = sysfs_alloc_child(node->fs, "net", SYSFS_NET, 0);
+        return *out ? 0 : -1;
+    case SYSFS_NET:
+        if (index || !nic.present) return -1;
+        *out = sysfs_alloc_child(node->fs, "eth0", SYSFS_ETH0, 0);
+        return *out ? 0 : -1;
+    case SYSFS_ETH0: {
+        static const char* entries[] = {"address", "operstate", "type"};
+        static const int kinds[] = {SYSFS_NET_ADDRESS, SYSFS_NET_OPERSTATE, SYSFS_NET_TYPE};
+        if (index >= sizeof(entries) / sizeof(entries[0]) || !nic.present) return -1;
+        *out = sysfs_alloc_child(node->fs, entries[index], kinds[index], 0);
+        return *out ? 0 : -1;
+    }
     default:
         return -1;
     }
@@ -190,6 +230,7 @@ static int sysfs_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
     kmemset(st, 0, sizeof(*st));
     st->size = 0;
     st->mode = (node->flags & 1) ? 0555 : 0444;
+    st->flags = node->flags;
     st->uid  = 0;
     st->gid  = 0;
     return 0;

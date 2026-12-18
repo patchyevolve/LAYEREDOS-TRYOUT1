@@ -35,7 +35,8 @@ typedef struct wait_queue {
 void wait_queue_init(wait_queue_t* wq);
 
 typedef struct thread {
-    uint64_t            rsp;   /* must be first field: accessed by switch_context (offset 0) */
+    uint64_t            rsp;   /* switch_context ABI: offset 0 */
+    uint32_t            on_cpu;/* switch_context ABI: offset 8; saved stack unavailable if nonzero */
     uint64_t            id;
     uint64_t            cr3;
     thread_state_t      state;
@@ -49,6 +50,10 @@ typedef struct thread {
     thread_t*           rq_next;
     thread_t*           rq_prev;
     thread_t*           wq_next;
+    thread_t*           timed_wait_next;
+    const void*         timed_wait_key;  /* protected by sched_queue_lock */
+    uint64_t            timed_wait_deadline;
+    err_t               timed_wait_result;
     thread_t*           all_next;
     thread_t*           all_prev;
     wait_queue_t        join_queue;
@@ -106,7 +111,7 @@ extern thread_t* current_thread;
 #endif
 
 void set_current_thread(thread_t* t);
-err_t sched_init_ap(void);
+err_t sched_prepare_ap(int cpu);
 void sched_foreach(void (*cb)(thread_t* t, void* ctx), void* ctx);
 void sched_timer_tick(void);
 uint32_t sched_thread_count(void);
@@ -126,6 +131,18 @@ void  all_threads_add(thread_t* t);
 void  sched_set_kernel_cr3(uint64_t cr3);
 void  sched_remove_thread(thread_t* t);
 void  sched_block(wait_queue_t* wq);
+void sched_boost_lock_owner(uint64_t tid, int priority);
+void sched_block_unlock(wait_queue_t* wq, spinlock_t* condition, cpu_flags_t flags);
+/* Modular comparison: callers limit relative deadlines to INT64_MAX ns. */
+static inline int sched_deadline_reached(uint64_t now, uint64_t deadline) {
+    return now - deadline < (1ULL << 63);
+}
+err_t sched_block_until_unlock(const void* key, uint64_t deadline,
+                               spinlock_t* condition, cpu_flags_t flags);
+void sched_wake_timed(const void* key);
+#ifdef KERNEL_SELF_TEST
+unsigned sched_test_timed_waiters(const void* key);
+#endif
 void  sched_wake(wait_queue_t* wq);
 void  sched_wake_one(wait_queue_t* wq);
 void  schedule(void);

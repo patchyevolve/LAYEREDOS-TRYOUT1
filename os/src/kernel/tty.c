@@ -52,21 +52,32 @@ static vfs_fs_t tty_fs = {
 /* ── Worker (process context) for ISR-detected signals ────────────────── */
 
 static void tty_signal_fg(int sig);
-static void tty_signal_worker(void* data) {
-    tty_t* t = (tty_t*)data;
-    int sig;
-    while ((sig = t->sig_pending) > 0) {
+/* Drain deferred control characters in process context. In recovery the
+ * kernel console also drains this mailbox while a native session owns the
+ * TTY, so foreground delivery does not depend on the global worker running. */
+void tty_dispatch_signals(void) {
+    tty_t* t = &tty_console;
+    for (unsigned n = 0; n < 16; n++) {
+        cpu_flags_t flags;
+        spinlock_acquire(&t->state_lock, &flags);
+        int sig = t->sig_pending;
+        uint64_t pgid = t->sig_pgid;
+        uint32_t lflag = t->lflag;
         t->sig_pending = 0;
-        if (t->lflag & TTY_ECHO) {
-            if (sig == SIGINT)  kprintf("^C\n");
+        spinlock_release(&t->state_lock, flags);
+        if (sig <= 0) return;
+        if (lflag & TTY_ECHO) {
+            if (sig == SIGINT) kprintf("^C\n");
             else if (sig == SIGQUIT) kprintf("^\\\n");
             else if (sig == SIGTSTP) kprintf("^Z\n");
         }
-        tty_signal_fg(sig);
+        if (pgid) signal_send_pgid((pid_t)pgid, sig);
     }
-    /* If a new signal arrived during the loop, reschedule */
-    if (t->sig_pending > 0)
-        work_queue_schedule(&system_wq, &t->sig_work);
+}
+
+static void tty_signal_worker(void* data) {
+    (void)data;
+    tty_dispatch_signals();
 }
 
 void tty_init(void) {
@@ -138,6 +149,7 @@ void tty_input_push(char c) {
         else if (c == t->cc[TTY_VSUSP]) sig = SIGTSTP;
         if (sig) {
             t->sig_pending = sig;
+            t->sig_pgid = t->fg_pgid;
             spinlock_release(&t->state_lock, _sf);
             /* Schedule work only if the previous item completed */
             if (t->sig_work.state == 2)

@@ -7,6 +7,7 @@
 typedef struct tls_ctx tls_ctx_t;
 
 tls_ctx_t* tls_new(int sockfd);
+/* Returns EOPNOTSUPP until network peer authentication is implemented. */
 int tls_connect(tls_ctx_t* ctx);
 ssize_t tls_send(tls_ctx_t* ctx, const void* buf, size_t len);
 ssize_t tls_recv(tls_ctx_t* ctx, void* buf, size_t len);

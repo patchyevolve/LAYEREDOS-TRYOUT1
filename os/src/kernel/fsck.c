@@ -18,13 +18,37 @@ static int fsck_verbose = 1;
 #define fsck_fix(fmt, ...) \
     kprintf("[FSCK] FIX: " fmt, ##__VA_ARGS__)
 
+static unsigned fsck_tree(sfs_fs_t* fs, uint8_t* used, uint32_t count,
+                          uint32_t inum, uint32_t block, unsigned depth) {
+    if (!block) return 0;
+    if (block < fs->sb.data_start || block - fs->sb.data_start >= count) {
+        fsck_error("Inode %u: block %u out of range (level %u)\n", inum, block, depth);
+        return 1;
+    }
+    uint32_t bit = block - fs->sb.data_start;
+    if (used[bit / 8] & (1U << (bit % 8))) {
+        fsck_error("Inode %u: duplicate block %u (level %u)\n", inum, block, depth);
+        return 1;
+    }
+    used[bit / 8] |= 1U << (bit % 8);
+    if (!depth) return 0;
+    uint32_t children[SFS_INDIRECT_PTRS];
+    if (sfs_read_data(fs, block, children) != ERR_OK) {
+        fsck_error("Inode %u: unreadable pointer block %u\n", inum, block);
+        return 1;
+    }
+    unsigned errors = 0;
+    for (unsigned i = 0; i < SFS_INDIRECT_PTRS; i++)
+        errors += fsck_tree(fs, used, count, inum, children[i], depth - 1);
+    return errors;
+}
+
 /* Build a should-be-allocated block bitmap from inode scan.
    Returns number of inodes found, or -1 on error. */
 static int fsck_scan_inodes(sfs_fs_t* fs, uint8_t* block_used, uint32_t total_data_blocks,
                             uint8_t* inode_used, uint32_t total_inodes) {
     int inode_count = 0;
     uint32_t errors = 0;
-    uint32_t data_start = fs->sb.data_start;
 
     /* Read the inode bitmap to cross-check */
     uint32_t imap_blocks = (total_inodes + SFS_BLOCK_SIZE * 8 - 1) / (SFS_BLOCK_SIZE * 8);
@@ -67,94 +91,12 @@ static int fsck_scan_inodes(sfs_fs_t* fs, uint8_t* block_used, uint32_t total_da
         inode_used[inum / 8] |= (1 << (inum % 8));
         inode_count++;
 
-        /* Check direct blocks */
-        for (int i = 0; i < SFS_DIRECT_BLOCKS; i++) {
-            if (!inode.direct[i]) continue;
-            uint32_t blk = inode.direct[i];
-            if (blk < data_start || blk >= data_start + total_data_blocks) {
-                fsck_error("Inode %u: direct[%d] block %u out of range\n", inum, i, blk);
-                errors++;
-                continue;
-            }
-            uint32_t idx = blk - data_start;
-            if (block_used[idx / 8] & (1 << (idx % 8))) {
-                fsck_error("Inode %u: direct[%d] block %u double-allocated\n", inum, i, blk);
-                errors++;
-            }
-            block_used[idx / 8] |= (1 << (idx % 8));
-        }
-
-        /* Check indirect block */
-        if (inode.indirect) {
-            uint32_t blk = inode.indirect;
-            if (blk < data_start || blk >= data_start + total_data_blocks) {
-                fsck_error("Inode %u: indirect block %u out of range\n", inum, blk);
-                errors++;
-            } else {
-                uint32_t idx = blk - data_start;
-                block_used[idx / 8] |= (1 << (idx % 8));
-            }
-
-            uint8_t ibuf[SFS_BLOCK_SIZE];
-            if (sfs_read_data(fs, inode.indirect, ibuf) == ERR_OK) {
-                uint32_t* ptrs = (uint32_t*)ibuf;
-                for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-                    if (!ptrs[i]) continue;
-                    uint32_t dblk = ptrs[i];
-                    if (dblk < data_start || dblk >= data_start + total_data_blocks) {
-                        fsck_error("Inode %u: indirect[%u] block %u out of range\n", inum, i, dblk);
-                        errors++;
-                        continue;
-                    }
-                    uint32_t didx = dblk - data_start;
-                    block_used[didx / 8] |= (1 << (didx % 8));
-                }
-            }
-        }
-
-        /* Check double-indirect block */
-        if (inode.double_indirect) {
-            uint32_t blk = inode.double_indirect;
-            if (blk < data_start || blk >= data_start + total_data_blocks) {
-                fsck_error("Inode %u: double_indirect block %u out of range\n", inum, blk);
-                errors++;
-            } else {
-                uint32_t idx = blk - data_start;
-                block_used[idx / 8] |= (1 << (idx % 8));
-            }
-
-            uint8_t dibuf[SFS_BLOCK_SIZE];
-            if (sfs_read_data(fs, inode.double_indirect, dibuf) == ERR_OK) {
-                uint32_t* dptrs = (uint32_t*)dibuf;
-                for (uint32_t i = 0; i < SFS_INDIRECT_PTRS; i++) {
-                    if (!dptrs[i]) continue;
-                    uint32_t iblk = dptrs[i];
-                    if (iblk < data_start || iblk >= data_start + total_data_blocks) {
-                        fsck_error("Inode %u: dindirect[%u] indirect block %u out of range\n", inum, i, iblk);
-                        errors++;
-                        continue;
-                    }
-                    uint32_t iidx = iblk - data_start;
-                    block_used[iidx / 8] |= (1 << (iidx % 8));
-
-                    uint8_t ibuf[SFS_BLOCK_SIZE];
-                    if (sfs_read_data(fs, iblk, ibuf) == ERR_OK) {
-                        uint32_t* iptrs = (uint32_t*)ibuf;
-                        for (uint32_t j = 0; j < SFS_INDIRECT_PTRS; j++) {
-                            if (!iptrs[j]) continue;
-                            uint32_t dblk = iptrs[j];
-                            if (dblk < data_start || dblk >= data_start + total_data_blocks) {
-                                fsck_error("Inode %u: dindirect[%u][%u] block %u out of range\n", inum, i, j, dblk);
-                                errors++;
-                                continue;
-                            }
-                            uint32_t didx = dblk - data_start;
-                            block_used[didx / 8] |= (1 << (didx % 8));
-                        }
-                    }
-                }
-            }
-        }
+        for (unsigned i = 0; i < SFS_DIRECT_BLOCKS; i++)
+            errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.direct[i], 0);
+        errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.indirect, 1);
+        errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.double_indirect, 2);
+        if (fs->sb.magic == SFS_MAGIC)
+            errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.triple_indirect, 3);
     }
 
     kfree(imap_disk);
@@ -163,7 +105,7 @@ static int fsck_scan_inodes(sfs_fs_t* fs, uint8_t* block_used, uint32_t total_da
     } else {
         fsck_printf("Inode scan OK: %d inodes found\n", inode_count);
     }
-    return inode_count;
+    return errors ? -1 : inode_count;
 }
 
 /* Compare a should-be-allocated bitmap with the actual on-disk bitmap.
@@ -221,29 +163,30 @@ static uint32_t fsck_check_dirs(sfs_fs_t* fs, uint8_t* inode_used, uint32_t tota
     for (uint32_t inum = 0; inum < total_inodes; inum++) {
         sfs_inode_t inode;
         if (sfs_read_inode(fs, (int)inum, &inode) != ERR_OK) continue;
-        if (inode.type != SFS_TYPE_DIR) continue;
+        if (inode.type != SFS_TYPE_DIR || !(inode_used[inum / 8] & (1U << (inum % 8)))) continue;
 
         uint32_t max_entries = inode.size / sizeof(sfs_dirent_t);
-        uint8_t tmp[SFS_BLOCK_SIZE];
+        uint8_t tmp[2 * SFS_BLOCK_SIZE];
 
         for (uint32_t i = 0; i < max_entries; i++) {
-            uint32_t bi = i / SFS_DIRENTS_PER_BLOCK;
-            uint32_t off = i % SFS_DIRENTS_PER_BLOCK;
-
-            if (off == 0) {
-                int phys = sfs_inode_get_block(fs, &inode, bi, 0);
-                if (phys < 0) {
-                    fsck_error("Dir inode %u: missing block for entry %u\n", inum, i);
-                    errors++;
-                    break;
-                }
-                if (sfs_read_data(fs, (uint32_t)phys, tmp) != ERR_OK) {
+            uint32_t pos = i * sizeof(sfs_dirent_t);
+            uint32_t bi = pos / SFS_BLOCK_SIZE, off = pos % SFS_BLOCK_SIZE;
+            int phys = sfs_inode_get_block(fs, &inode, bi, 0);
+            if (phys < 0 || sfs_read_data(fs, (uint32_t)phys, tmp) != ERR_OK) {
+                fsck_error("Dir inode %u: unreadable entry %u\n", inum, i);
+                errors++;
+                break;
+            }
+            if (off + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE) {
+                phys = sfs_inode_get_block(fs, &inode, bi + 1, 0);
+                if (phys < 0 ||
+                    sfs_read_data(fs, (uint32_t)phys, tmp + SFS_BLOCK_SIZE) != ERR_OK) {
+                    fsck_error("Dir inode %u: truncated entry %u\n", inum, i);
                     errors++;
                     break;
                 }
             }
-
-            sfs_dirent_t* de = (sfs_dirent_t*)tmp + off;
+            sfs_dirent_t* de = (sfs_dirent_t*)(tmp + off);
             if (de->inode == 0) {
                 continue;
             }
@@ -253,14 +196,14 @@ static uint32_t fsck_check_dirs(sfs_fs_t* fs, uint8_t* inode_used, uint32_t tota
                 continue;
             }
             if (!(inode_used[de->inode / 8] & (1 << (de->inode % 8)))) {
-                fsck_error("Dir inode %u: entry '%s' points to free inode %u\n", inum, de->name, de->inode);
+                fsck_error("Dir inode %u: entry %u points to free inode %u\n", inum, i, de->inode);
                 errors++;
                 continue;
             }
             sfs_inode_t cinode;
             sfs_read_inode(fs, (int)de->inode, &cinode);
             if (cinode.type == SFS_TYPE_FREE) {
-                fsck_error("Dir inode %u: entry '%s' points to type-FREE inode %u\n", inum, de->name, de->inode);
+                fsck_error("Dir inode %u: entry %u points to type-FREE inode %u\n", inum, i, de->inode);
                 errors++;
             }
         }
@@ -284,7 +227,7 @@ err_t sfs_fsck(block_dev_t* bdev, int repair) {
         return ERR_IO;
     }
 
-    if (sb.magic != SFS_MAGIC) {
+    if (!SFS_VALID_MAGIC(sb.magic)) {
         fsck_error("Bad magic 0x%x (expected 0x%x)\n", sb.magic, SFS_MAGIC);
         return ERR_INVAL;
     }

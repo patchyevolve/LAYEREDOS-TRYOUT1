@@ -6,7 +6,11 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "hal.h"
+#include "platform_rtc.h"
 #include "apic.h"
+#include "sync.h"
+#include "eventbus.h"
+#include "service_event.h"
 
 /* Virtual address region for E1000 MMIO + DMA pages */
 #define E1000_VADDR_BASE  0xFFFFFFA000000000ULL
@@ -30,6 +34,9 @@ static volatile int      e1000_rx_cur  = 0;
 static int               e1000_irq    = 0;
 static int               e1000_present = 0;
 static volatile int      e1000_tx_lock = 0;
+static spinlock_t        e1000_rx_lock;
+static uint64_t          e1000_link_sample_ns;
+static int               e1000_last_link = -1;
 static e1000_model_t     e1000_model  = E1000_MODEL_LEGACY;
 static int               e1000_msix_on = 0;
 static volatile uint32_t e1000_msix_irq_count = 0;
@@ -379,6 +386,7 @@ static err_t e1000_init_nic(pci_device_t* dev) {
 
     /* Store IRQ */
     e1000_irq = dev->irq_line;
+    spinlock_init(&e1000_rx_lock, "e1000-rx");
     e1000_present = 1;
 
     kprintf("[E1000] Found Intel %s (%x:%x) at %02d:%02d.%d\n",
@@ -424,8 +432,11 @@ static err_t e1000_send(const struct nic* nic, const uint8_t* frame, uint32_t le
     /* Longer timeout for virtual NIC where DD bit may be delayed */
     int timeout = 5000000;
 
-    /* Wait for descriptor to be available (no lock held) */
+    /* Check and claim the same head under the TX lock. Polling an unlocked
+     * head and then claiming a different one can overwrite in-flight DMA. */
+    cpu_flags_t _txfl;
     while (1) {
+        _txfl = e1000_tx_lock_acquire();
         tx_next = e1000_tx_head % E1000_NUM_TX_DESC;
         if (igb_mode) {
             volatile uint32_t* st =
@@ -436,21 +447,15 @@ static err_t e1000_send(const struct nic* nic, const uint8_t* frame, uint32_t le
         } else {
             __asm__ volatile("clflush %0" : "+m" (ltx[tx_next].status));
             __asm__ volatile("" ::: "memory");
-            if (ltx[tx_next].status & E1000_TXD_STAT_DD)
-                break;
+            if (ltx[tx_next].status & E1000_TXD_STAT_DD) break;
         }
+        e1000_tx_lock_release(_txfl);
         hal_udelay(1);
         if (--timeout == 0) {
             kprintf("[E1000] TX timeout on desc %d (head=%d)\n", tx_next, e1000_tx_head);
             return ERR_TIMEOUT;
         }
     }
-
-    /* Critical section: claim descriptor, copy data, advance head */
-    cpu_flags_t _txfl = e1000_tx_lock_acquire();
-
-    /* Re-check head in case another thread advanced it */
-    tx_next = e1000_tx_head % E1000_NUM_TX_DESC;
 
     /* Uncomment for per-packet E1000 TX debugging:
     KDEBUG("[E1000 SEND] head=%d tx_next=%d len=%u status=0x%x\n",
@@ -498,6 +503,23 @@ static int e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len) {
     e1000_rx_desc_t*     lrx = (e1000_rx_desc_t*)e1000_rx_ring;
     e1000_adv_rx_desc_t* arx = (e1000_adv_rx_desc_t*)e1000_rx_ring;
 
+    /* Multiple polling contexts may race, even with the background NIC
+     * thread pinned. Claim, copy and release one descriptor as a unit. */
+    cpu_flags_t flags;
+    if (!spinlock_try_acquire(&e1000_rx_lock, &flags)) return 0;
+    /* Sample the real link even when the NIC is running in polling mode.
+     * The first sample establishes a baseline; later edges emit one record. */
+    uint64_t now = hal_timer_get_ns();
+    if (e1000_last_link < 0 || now - e1000_link_sample_ns >= 50000000ULL) {
+        uint32_t status = e1000_reg_read(E1000_STATUS);
+        e1000_link_sample_ns = now;
+        if (status != 0xffffffffU) {
+            int up = !!(status & E1000_STATUS_LU);
+            if (e1000_last_link >= 0 && up != e1000_last_link)
+                eventbus_publish_activity(OP_EVENT_DEVICE_LINK, OP_DEVICE_ETH0, up, status, 0);
+            e1000_last_link = up;
+        }
+    }
     int idx = e1000_rx_cur % E1000_NUM_RX_DESC;
 
     /* QEMU writes DD=1 to physical RAM during the VM exit above.
@@ -507,8 +529,10 @@ static int e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len) {
     if (igb_mode) {
         __asm__ volatile("clflush %0" : "+m" (arx[idx].status_error));
         __asm__ volatile("" ::: "memory");
-        if (!(arx[idx].status_error & E1000_RXD_STAT_DD))
-            return 0; /* No frame available */
+        if (!(arx[idx].status_error & E1000_RXD_STAT_DD)) {
+            spinlock_release(&e1000_rx_lock, flags);
+            return 0;
+        }
         len = arx[idx].length;
         if (len > max_len) len = (uint16_t)max_len;
         /* Copy data before releasing descriptor (NIC may reuse buffer after DD cleared) */
@@ -523,8 +547,10 @@ static int e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len) {
     } else {
         __asm__ volatile("clflush %0" : "+m" (lrx[idx].status));
         __asm__ volatile("" ::: "memory");
-        if (!(lrx[idx].status & E1000_RXD_STAT_DD))
-            return 0; /* No frame available */
+        if (!(lrx[idx].status & E1000_RXD_STAT_DD)) {
+            spinlock_release(&e1000_rx_lock, flags);
+            return 0;
+        }
         len = lrx[idx].length;
         if (len > max_len) len = (uint16_t)max_len;
         /* Copy data before releasing descriptor (QEMU may reuse buffer after DD cleared) */
@@ -543,6 +569,7 @@ static int e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len) {
      * its internal RDH. */
     uint32_t new_rdt = (e1000_rx_cur + E1000_NUM_RX_DESC - 2) % E1000_NUM_RX_DESC;
     e1000_reg_write(E1000_RDT, new_rdt);
+    spinlock_release(&e1000_rx_lock, flags);
 
     /* Uncomment for per-packet E1000 RX debugging:
     KDEBUG("[E1000] RX desc=%d len=%u status=0x%x errors=0x%x\n",
@@ -689,6 +716,29 @@ err_t nic_init(void) {
             outb(0x21, mask & 0xFF);
             outb(0xA1, (mask >> 8) & 0xFF);
         }
+    }
+
+    /* QEMU's legacy e1000 blocks receive for 1 s of virtual time after
+     * setting RCTL (QEMU hw/net/e1000.c, set_rx_control/e1000_can_receive).
+     * Do not start boot-time DHCP against that closed receive window.
+     * This only applies to the tested emulation, not e1000e or hardware. */
+    if (e1000_model == E1000_MODEL_LEGACY && hal_is_qemu_tcg() && tsc_khz) {
+        /* A single TSC-only sleep can be short in a busy TCG VM. Wait for
+         * two RTC second boundaries as an independent elapsed-time check;
+         * this brackets at least one complete second. Fall back to the
+         * normal DHCP retry if the RTC does not advance. */
+        uint64_t start, now;
+        unsigned polls = 0;
+        if (!platform_rtc_epoch(&start)) {
+            for (; polls < 400; ++polls) {
+                hal_udelay(20000);
+                if (!platform_rtc_epoch(&now) && now >= start && now - start >= 2)
+                    break;
+            }
+        } else {
+            hal_udelay(1250000);
+        }
+        kprintf("[E1000] QEMU receive delay observed (%u polls)\n", polls);
     }
 
     /* Wire up NIC abstraction */

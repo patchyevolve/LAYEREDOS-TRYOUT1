@@ -1,5 +1,13 @@
 # OPERtur TLS Implementation Plan
 
+**Runtime status:** Public TLS connections are disabled. The experimental
+implementation does not authenticate the server certificate and
+CertificateVerify. The public client entry point returns EOPNOTSUPP rather
+than exposing an unauthenticated stream; closing a never-established session
+does not send a TLS alert. Do not use this implementation for HTTPS until
+certificate-chain, hostname, and handshake-signature verification are in place.
+The isolated VM regression is `bash tools/run_tls_boundary_gate.sh OUT_DIR`.
+
 **Version:** 1.0
 **Target:** Minimal TLS 1.3 with TLS_AES_128_GCM_SHA256 (RFC 8446)
 **Architecture:** Pure userspace library wrapping existing TCP socket API

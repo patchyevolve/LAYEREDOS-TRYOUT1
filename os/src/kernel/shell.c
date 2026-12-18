@@ -1,3 +1,4 @@
+#include <pkg_selection.h>
 /*
  * shell.c — Interactive kernel shell
  *
@@ -21,10 +22,15 @@
  *          kbtest, atatest, format, mount
  */
 
+#include "opertur_version.h"
 #include "kernel.h"
+#include "init_power.h"
+#include "power_request.h"
+#include "boot_info.h"
 #include "shell.h"
 #include "hal.h"
 #include "pmm.h"
+#include "vmm.h"
 #include "sched.h"
 #include "sync.h"
 #include "eventbus.h"
@@ -693,7 +699,7 @@ static void cmd_clear(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 static void cmd_version(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out,
-        "OPERtur/TRY1 OS v0.1.0\n"
+        OPERTUR_VERSION_LINE
         "Layered x86-64 Kernel\n"
         "Architecture: 9-layer model\n"
         "Built: %s %s\n", __DATE__, __TIME__);
@@ -708,7 +714,7 @@ static void cmd_uname(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (all || (argc > 1 && kstrcmp(args[1], "-s") == 0))
         cmd_puts(out, "OPERtur ");
     if (all || (argc > 1 && kstrcmp(args[1], "-r") == 0))
-        cmd_puts(out, "0.1.0 ");
+        cmd_puts(out, OPERTUR_VERSION " ");
     if (all || (argc > 1 && kstrcmp(args[1], "-m") == 0))
         cmd_puts(out, "x86_64");
     cmd_puts(out, "\n");
@@ -717,13 +723,15 @@ static void cmd_uname(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 /* ── reboot / poweroff / panic ─────────────────────────────────────────── */
 static void cmd_reboot(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
-    kprintf("Rebooting...\n"); hal_reboot();
+    err_t err = init_power_request(OP_POWER_REBOOT);
+    if (err == ERR_OK) kputs("Reboot requested from PID 1.\n");
+    else kprintf("Reboot request failed (%d).\n", (int)err);
 }
 static void cmd_poweroff(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
-    sched_reap_zombies();
-    kprintf("Threads: %u  Powering off...\n", sched_thread_count());
-    hal_poweroff();
+    err_t err = init_power_request(OP_POWER_OFF);
+    if (err == ERR_OK) kputs("Poweroff requested from PID 1.\n");
+    else kprintf("Poweroff request failed (%d).\n", (int)err);
 }
 static void cmd_panic(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
@@ -804,6 +812,157 @@ static void cmd_mutex(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         if (t) sched_add_thread(t);
     }
 }
+
+#ifdef KERNEL_SELF_TEST
+struct condtest_state {
+    mutex_t lock;
+    condvar_t work;
+    condvar_t changed;
+    unsigned arrived, round, tickets, completed;
+};
+
+static void condtest_worker(void* arg) {
+    struct condtest_state* state = arg;
+    for (unsigned i = 0; i < 64; ++i) {
+        mutex_lock(&state->lock, (uint64_t)-1);
+        ++state->arrived;
+        condvar_signal(&state->changed);
+        while (state->round != i || !state->tickets)
+            condvar_wait(&state->work, &state->lock);
+        --state->tickets;
+        ++state->completed;
+        condvar_signal(&state->changed);
+        mutex_unlock(&state->lock);
+    }
+    thread_exit(0);
+}
+
+struct mutextest_waiter {
+    mutex_t* lock;
+    uint64_t timeout_ms;
+    uint64_t elapsed_ns;
+    err_t result;
+    int done;
+};
+
+static void mutextest_waiter(void* arg) {
+    struct mutextest_waiter* w = arg;
+    uint64_t started = hal_timer_get_ns();
+    w->result = mutex_lock(w->lock, w->timeout_ms);
+    w->elapsed_ns = hal_timer_get_ns() - started;
+    if (w->result == ERR_OK) mutex_unlock(w->lock);
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    thread_exit(0);
+}
+
+static unsigned mutextest_launch(struct mutextest_waiter* w, mutex_t* lock,
+                                const uint64_t* timeouts, unsigned total) {
+    unsigned n = 0;
+    for (; n < total; ++n) {
+        w[n] = (struct mutextest_waiter){.lock = lock, .timeout_ms = timeouts[n]};
+        thread_t* worker = thread_create(mutextest_waiter, &w[n], THREAD_DEF_PRIO, "mtxdeadline");
+        if (!worker) break;
+        if (smp_nr_cpus() > 1)
+            sched_set_thread_affinity(worker, 1ULL << (n % smp_nr_cpus()));
+        sched_add_thread(worker);
+    }
+    return n;
+}
+
+static void cmd_mutextimetest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
+    (void)args; (void)argc; (void)in; (void)out;
+    mutex_t lock;
+    mutex_init(&lock);
+    if (mutex_lock(&lock, (uint64_t)-1) != ERR_OK) return;
+
+    int ok = mutex_lock(&lock, 0) == ERR_BUSY &&
+             mutex_lock(&lock, ((1ULL << 63) - 1) / 1000000ULL + 1) == ERR_INVAL &&
+             !sched_deadline_reached((uint64_t)-3, 2) &&
+             sched_deadline_reached(2, 2) &&
+             sched_deadline_reached(3, 2);
+
+    struct mutextest_waiter w[3];
+    const uint64_t expiry[] = {20, 45, 70};
+    unsigned n = mutextest_launch(w, &lock, expiry, 3);
+    ok &= n == 3;
+    /* Keep ownership until every waiter has observed its deadline. A
+     * timeout that only checks on retry hangs here and fails the VM gate. */
+    for (unsigned i = 0; i < n; ++i) {
+        while (!__atomic_load_n(&w[i].done, __ATOMIC_ACQUIRE))
+            thread_sleep(1);
+        ok &= w[i].result == ERR_TIMEOUT && w[i].elapsed_ns >= expiry[i] * 1000000ULL;
+    }
+    mutex_unlock(&lock);
+
+    /* Reuse the same mutex and exercise unlock-before-deadline and
+     * infinite waits together, checking that neither timer entries nor
+     * wait-queue state from the first round leak into this one. */
+    mutex_lock(&lock, (uint64_t)-1);
+    const uint64_t release[] = {5000, 5000, (uint64_t)-1};
+    n = mutextest_launch(w, &lock, release, 3);
+    ok &= n == 3;
+    unsigned expected = n < 2 ? n : 2;
+    uint64_t publish_by = hal_timer_get_ns() + 3000000000ULL;
+    while (sched_test_timed_waiters(&lock) != expected &&
+           !sched_deadline_reached(hal_timer_get_ns(), publish_by))
+        thread_sleep(1);
+    ok &= sched_test_timed_waiters(&lock) == expected;
+    mutex_unlock(&lock);
+    for (unsigned i = 0; i < n; ++i) {
+        while (!__atomic_load_n(&w[i].done, __ATOMIC_ACQUIRE))
+            thread_sleep(1);
+        ok &= w[i].result == ERR_OK;
+    }
+    ok &= mutex_lock(&lock, 0) == ERR_OK;
+    if (ok) {
+        mutex_unlock(&lock);
+        kputs("PASS mutextimetest: deadline without unlock, early wake, and mutex reuse\n");
+    } else {
+        kputs("FAIL mutextimetest: mutex deadline behavior\n");
+    }
+}
+
+static void cmd_condtest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
+    (void)args; (void)argc; (void)in; (void)out;
+    struct condtest_state state = {0};
+    mutex_init(&state.lock);
+    condvar_init(&state.work);
+    condvar_init(&state.changed);
+    /* Retain the lock so each newly scheduled worker also exercises the
+     * contended mutex path. Rotate across CPUs when available. */
+    mutex_lock(&state.lock, (uint64_t)-1);
+    unsigned n = 0;
+    for (; n < 3; ++n) {
+        thread_t* worker = thread_create(condtest_worker, &state, THREAD_DEF_PRIO, "condtest");
+        if (!worker) break;
+        if (smp_nr_cpus() > 1)
+            sched_set_thread_affinity(worker, 1ULL << (n % smp_nr_cpus()));
+        sched_add_thread(worker);
+    }
+
+    for (unsigned i = 0; n && i < 64; ++i) {
+        unsigned base = i * n;
+        while (state.arrived < base + n)
+            condvar_wait(&state.changed, &state.lock);
+        state.round = i;
+        state.tickets = 1;
+        condvar_signal(&state.work);
+        while (state.completed < base + 1)
+            condvar_wait(&state.changed, &state.lock);
+        state.tickets = n - 1;
+        condvar_broadcast(&state.work);
+        while (state.completed < base + n)
+            condvar_wait(&state.changed, &state.lock);
+    }
+    /* The last completion and unlock are the worker's last access to
+     * state. A worker TCB may already have been reaped here. */
+    mutex_unlock(&state.lock);
+    if (n == 3 && state.completed == 192)
+        kputs("PASS condtest: 64 rounds of signal, broadcast, and mutex reacquisition\n");
+    else
+        kputs("FAIL condtest: worker allocation or completion count\n");
+}
+#endif
 
 /* ── event ─────────────────────────────────────────────────────────────── */
 static void cmd_event(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
@@ -918,14 +1077,15 @@ static void cmd_fg(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 
     shell_update_job((pid_t)pid);
     /* Wait for the process to exit or be stopped again */
-    while (!proc->exited && !(proc->flags & PROC_FLAG_STOPPED))
-        sched_block(&proc->exit_waiters);
+    while (!process_exit_ready(proc) && !(proc->flags & PROC_FLAG_STOPPED))
+        thread_sleep(5);
 
     tty_set_fg_pgid(old_fg);
 
-    if (proc->exited) {
+    if (process_exit_ready(proc)) {
         kprintf("[fg] pid %lu exited with code %d\n", pid, proc->exit_code);
         shell_remove_job((pid_t)pid);
+        if (proc->ppid == 0 && proc->pid != 1) process_reap(proc);
     }
 }
 
@@ -964,8 +1124,8 @@ static void cmd_nice(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("Fault injection:\n"
-            "  1. Alloc until OOM\n"
-            "  2. NULL deref (panic)\n"
+            "  1. Allocate and free up to 1024 pages\n"
+            "  2. Unmapped kernel read (panic and reboot)\n"
             "Select [1-2]: ");
     char c = hal_uart_getchar();
     kprintf("%c\n", c);
@@ -979,8 +1139,19 @@ static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         for (int i = 0; i < np; i++) pmm_free_page(pages[i]);
         kprintf("Allocated and freed %d pages\n", np);
     } else if (c == '2') {
-        kprintf("Triggering NULL dereference...\n");
-        volatile int* p = NULL; *p = 42;
+        /* Use a checked, canonical unmapped address. A C NULL access is
+         * undefined and may become UD2; page zero may also be mapped. */
+        const uint64_t address = 0x0000600000001000ULL;
+        uint64_t cr3;
+        asm volatile("mov %%cr3, %0" : "=r"(cr3));
+        page_entry_t* pte = vmm_walk_pagetable(cr3 & 0x000ffffffffff000ULL, address);
+        if (pte && (*pte & PAGE_PRESENT)) {
+            kprintf("Fault test refused: address %lx is mapped\n", address);
+            return;
+        }
+        kprintf("Triggering kernel page fault at %lx...\n", address);
+        asm volatile("mov (%0), %%rax" :: "r"(address) : "rax", "memory");
+        kputs("Fault test failed: unmapped read did not trap\n");
     } else {
         kprintf("Invalid.\n");
     }
@@ -989,7 +1160,7 @@ static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 /* ── usermode / elfload / run ──────────────────────────────────────────── */
 static void cmd_usermode(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
-    process_t* proc = process_create("usermode", 1);
+    process_t* proc = process_create("usermode", 0);
     if (!proc) { kprintf("[usermode] failed to create process\n"); return; }
     uint8_t* d = (uint8_t*)_binary_build_user_program_elf_start;
     size_t   l = (uint64_t)_binary_build_user_program_elf_end
@@ -1001,7 +1172,7 @@ static void cmd_usermode(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
 
 static void cmd_elfload(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
-    process_t* proc = process_create("elf-test", 1);
+    process_t* proc = process_create("elf-test", 0);
     if (!proc) { kprintf("Failed to create process\n"); return; }
     uint8_t* d = (uint8_t*)_binary_build_user_program_elf_start;
     size_t   l = (uint64_t)_binary_build_user_program_elf_end
@@ -1012,39 +1183,51 @@ static void cmd_elfload(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     kprintf("ELF loaded: entry=%llx\n", proc->entry_point);
 }
 
-static void cmd_run(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
-    (void)in; (void)out;
-    if (argc < 2) { kprintf("Usage: run <filename>\n"); return; }
-    char path[SHELL_LINE_BUF];
-    resolve_path(args[1], path, SHELL_LINE_BUF);
+static int shell_run_elf(const char* path, char** argv, int argc, int foreground, const char* working_dir) {
     int fd = vfs_open(path, 0);
-    if (fd < 0) { kprintf("run: '%s' not found\n", path); return; }
+    if (fd < 0) { kprintf("run: '%s' not found\n", path); return 1; }
     uint64_t fsz = vfs_lseek(fd, 0, VFS_SEEK_END);
     vfs_lseek(fd, 0, VFS_SEEK_SET);
     if (!fsz || fsz > 1024 * 1024) {
-        kprintf("run: bad file size\n"); vfs_close(fd); return;
+        kprintf("run: bad file size\n"); vfs_close(fd); return 1;
     }
     uint8_t* buf = kmalloc(fsz);
-    if (!buf) { kprintf("run: OOM\n"); vfs_close(fd); return; }
+    if (!buf) { kprintf("run: OOM\n"); vfs_close(fd); return 1; }
     int64_t nread = vfs_read(fd, buf, fsz);
     vfs_close(fd);
-    if (nread <= 0) { kfree(buf); kprintf("run: read failed\n"); return; }
+    if (nread <= 0) { kfree(buf); kprintf("run: read failed\n"); return 1; }
     if ((uint64_t)nread < fsz) { kprintf("run: short read (%ld < %lu)\n", nread, fsz); }
-    process_t* proc = process_create(args[1], 1);
-    if (!proc) { kfree(buf); kprintf("run: create failed\n"); return; }
-    err_t e = process_exec(proc, buf, (uint64_t)nread);
-    if (e) { kprintf("run: exec failed: %d\n", e); kfree(buf); return; }
-    kprintf("[run] pid=%d '%s'\n", proc->pid, args[1]);
+    process_t* proc = process_create(argv[0], 0);
+    if (!proc) { kfree(buf); kprintf("run: create failed\n"); return 1; }
+    if (working_dir) kstrncpy(proc->cwd, working_dir, sizeof(proc->cwd) - 1);
+    err_t e = process_exec_argv(proc, buf, (uint64_t)nread, argc, argv);
+    if (e) { kprintf("run: exec failed: %d\n", e); kfree(buf); return 1; }
+    kprintf("[run] pid=%d '%s'\n", proc->pid, argv[0]);
 
     /* Give foreground TTY ownership to the child */
     uint64_t old_fg = tty_get_fg_pgid();
-    tty_set_fg_pgid(proc->pgid);
-    while (!proc->exited && !(proc->flags & PROC_FLAG_STOPPED))
-        sched_block(&proc->exit_waiters);
-    tty_set_fg_pgid(old_fg);
-    process_reap(proc);
+    if (foreground) tty_set_fg_pgid(proc->pgid);
+    while (!process_exit_ready(proc) && !(proc->flags & PROC_FLAG_STOPPED))
+        thread_sleep(5);
+    if (foreground) tty_set_fg_pgid(old_fg);
+    int status = 0;
+    if (process_exit_ready(proc)) { status = proc->exit_code; process_reap(proc); }
+    else { shell_add_job(proc->pid, argv[0]); shell_update_job(proc->pid); }
 
     kfree(buf);
+    return status;
+}
+
+static void cmd_run_mode(char** args, int argc, int foreground) {
+    if (argc < 2) { kprintf("Usage: run <filename> [arguments ...]\n"); return; }
+    char path[SHELL_LINE_BUF];
+    resolve_path(args[1], path, SHELL_LINE_BUF);
+    (void)shell_run_elf(path, args + 1, argc - 1, foreground, NULL);
+}
+
+static void cmd_run(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
+    (void)in; (void)out;
+    cmd_run_mode(args, argc, 1);
 }
 
 /* ── pwd ───────────────────────────────────────────────────────────────── */
@@ -1334,25 +1517,45 @@ static void cmd_find(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 }
 
 /* ── cp ────────────────────────────────────────────────────────────────── */
+static int file_copy(const char* src, const char* dst, const char* command) {
+    int fdsrc = vfs_open(src, O_RDONLY);
+    if (fdsrc < 0) { kprintf("%s: '%s' not found\n", command, src); return 0; }
+
+    if (kstrcmp(src, dst) == 0) {
+        kprintf("%s: source and destination are the same path\n", command);
+        vfs_close(fdsrc);
+        return 0;
+    }
+    int fddst = vfs_open(dst, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fddst < 0) {
+        kprintf("%s: cannot open dst '%s'\n", command, dst);
+        vfs_close(fdsrc);
+        return 0;
+    }
+
+    char buf[512];
+    int64_t n, written = 0;
+    while ((n = vfs_read(fdsrc, buf, sizeof(buf))) > 0) {
+        written = vfs_write(fddst, buf, (uint64_t)n);
+        if (written != n) break;
+    }
+    vfs_close(fdsrc);
+    vfs_close(fddst);
+    if (n > 0)
+        kprintf("%s: %s; destination may be incomplete\n", command,
+                written == ERR_NOSPACE || written >= 0 ? "disk full or short write" : "write failed");
+    else if (n < 0)
+        kprintf("%s: read failed; destination may be incomplete\n", command);
+    return n == 0;
+}
+
 static void cmd_cp(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 3) { kprintf("Usage: cp <src> <dst>\n"); return; }
     char src[SHELL_LINE_BUF], dst[SHELL_LINE_BUF];
     resolve_path(args[1], src, SHELL_LINE_BUF);
     resolve_path(args[2], dst, SHELL_LINE_BUF);
-
-    int fdsrc = vfs_open(src, O_RDONLY);
-    if (fdsrc < 0) { kprintf("cp: '%s' not found\n", src); return; }
-
-    int fddst = vfs_open(dst, O_WRONLY | O_CREAT | O_TRUNC);
-    if (fddst < 0) { kprintf("cp: cannot open dst '%s'\n", dst); vfs_close(fdsrc); return; }
-
-    char buf[512]; int64_t n;
-    while ((n = vfs_read(fdsrc, buf, sizeof(buf))) > 0)
-        vfs_write(fddst, buf, (uint64_t)n);
-    vfs_close(fdsrc);
-    vfs_close(fddst);
-    kprintf("cp: '%s' -> '%s'\n", src, dst);
+    if (file_copy(src, dst, "cp")) kprintf("cp: '%s' -> '%s'\n", src, dst);
 }
 
 /* ── mv ────────────────────────────────────────────────────────────────── */
@@ -1370,15 +1573,10 @@ static void cmd_mv(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 
     /* Fallback: cp + unlink */
-    char* mv_args[3] = { "cp", src, dst };
-    cmd_cp(mv_args, 3, NULL, NULL);
-
-    vfs_stat_t st;
-    if (vfs_stat(dst, &st) == 0 && st.size > 0) {
-        int r = vfs_unlink(src);
-        if (r < 0) kprintf("mv: warning: could not remove src '%s'\n", src);
-        else        kprintf("mv: '%s' -> '%s'\n", src, dst);
-    }
+    if (!file_copy(src, dst, "mv")) return;
+    int r = vfs_unlink(src);
+    if (r < 0) kprintf("mv: warning: could not remove src '%s'\n", src);
+    else        kprintf("mv: '%s' -> '%s'\n", src, dst);
 }
 
 /* ── ln ────────────────────────────────────────────────────────────────── */
@@ -1687,17 +1885,19 @@ static void cmd_writefile(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out
     int fd = vfs_open(rp, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) { kprintf("writefile: cannot open '%s'\n", rp); return; }
 
+    int ok = 1;
     if (in && in->len > 0) {
-        vfs_write(fd, in->data, (uint64_t)in->len);
+        ok = vfs_write(fd, in->data, (uint64_t)in->len) == (int64_t)in->len;
     } else {
-        for (int i = 2; i < argc; i++) {
-            vfs_write(fd, args[i], kstrlen(args[i]));
-            if (i < argc - 1) vfs_write(fd, " ", 1);
+        for (int i = 2; ok && i < argc; i++) {
+            size_t len = kstrlen(args[i]);
+            ok = vfs_write(fd, args[i], len) == (int64_t)len;
+            if (ok && i < argc - 1) ok = vfs_write(fd, " ", 1) == 1;
         }
-        vfs_write(fd, "\n", 1);
+        if (ok) ok = vfs_write(fd, "\n", 1) == 1;
     }
     vfs_close(fd);
-    kprintf("writefile: ok\n");
+    kprintf(ok ? "writefile: ok\n" : "writefile: failed (disk full or write error)\n");
 }
 
 /* ── kbtest ────────────────────────────────────────────────────────────── */
@@ -1811,27 +2011,35 @@ static void cmd_df(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         /* Try to read SFS superblock for free counts */
         if (d->block_count >= 2) {
             sfs_superblock_t sb;
-            if (block_read(d, 0, 1, &sb) == 0 && sb.magic == SFS_MAGIC) {
-                uint32_t total_b = sb.total_blocks;
-                uint32_t bmap_start = sb.block_bmap_start;
-                uint32_t bmap_blocks = (total_b + 4095) / 4096;
+            if (block_read(d, 0, 1, &sb) == ERR_OK && SFS_VALID_MAGIC(sb.magic) &&
+                sb.total_blocks > sb.data_start && sb.total_blocks <= d->block_count &&
+                sb.block_bmap_start < sb.inode_table_start &&
+                sb.inode_table_start < sb.data_start && sfs_probe(d)) {
+                uint32_t total_data = sb.total_blocks - sb.data_start;
+                uint32_t bmap_blocks = (total_data - 1) / 4096 + 1;
                 uint32_t free_b = 0;
                 uint8_t bitbuf[512];
-                for (uint32_t bi = 0; bi < bmap_blocks && bi < 256; bi++) {
-                    if (block_read(d, bmap_start + bi, 1, bitbuf) != 0) break;
-                    for (int bj = 0; bj < 512 && (bi * 4096 + bj * 8) < total_b; bj++) {
-                        uint8_t byte = bitbuf[bj];
-                        for (int bk = 0; bk < 8; bk++) {
-                            if (!(byte & (1 << bk))) free_b++;
-                        }
-                    }
+                if (bmap_blocks > sb.inode_table_start - sb.block_bmap_start) {
+                    cmd_printf(out, "%s: invalid SFS bitmap geometry\n", d->name);
+                    continue;
                 }
-                total_kb = (uint64_t)total_b;
-                uint64_t free_kb = (uint64_t)free_b;
-                used = total_kb - free_kb;
-                uint64_t pct = total_kb ? (used * 100 / total_kb) : 0;
+                uint32_t bi;
+                for (bi = 0; bi < bmap_blocks; bi++) {
+                    if (block_read(d, sb.block_bmap_start + bi, 1, bitbuf) != ERR_OK) break;
+                    uint32_t bits = total_data - bi * 4096;
+                    if (bits > 4096) bits = 4096;
+                    for (uint32_t bit = 0; bit < bits; bit++)
+                        if (!(bitbuf[bit / 8] & (1U << (bit % 8)))) free_b++;
+                }
+                if (bi < bmap_blocks) {
+                    cmd_printf(out, "%s: could not read SFS bitmap\n", d->name);
+                    continue;
+                }
+                total_kb = total_data / 2;
+                used = (total_data - free_b) / 2;
+                uint64_t pct = (uint64_t)(total_data - free_b) * 100 / total_data;
                 cmd_printf(out, "%-16s %12llu %12llu %12llu %3llu%%  /\n",
-                           d->name, total_kb, used, free_kb, pct);
+                           d->name, total_kb, used, (uint64_t)free_b / 2, pct);
                 continue;
             }
         }
@@ -1913,7 +2121,7 @@ static void process_line(const char* line) {
         kmemcpy(task->stages, stages, sizeof(pipeline_stage_t) * nstages);
         task->nstages = nstages;
         kstrncpy(task->cmd, stages[0].argv[0], 63);
-        task->stages[0].background = 0;
+        task->stages[0].background = 1;
         thread_t* t = thread_create(bg_thread_func, task, THREAD_DEF_PRIO, task->cmd);
         if (!t) { kfree(task); kprintf("shell: failed to create bg thread\n"); return; }
         sched_add_thread(t);
@@ -2237,6 +2445,10 @@ static shell_cmd_t commands[] = {
     {"demo",      cmd_demo,      "Run 3 demo threads"},
     {"compute",   cmd_compute,   "Spawn compute threads [n]"},
     {"mutex",     cmd_mutex,     "Mutex contention test"},
+#ifdef KERNEL_SELF_TEST
+    {"condtest",  cmd_condtest,  "Condition-variable SMP self-test"},
+    {"mutextimetest", cmd_mutextimetest, "Finite mutex deadline self-test"},
+#endif
     {"event",     cmd_event,     "Event bus stress test"},
     {"cleanup",   cmd_cleanup,   "Reap zombie threads"},
     {"kill",      cmd_kill,      "Send signal to process"},
@@ -2275,6 +2487,88 @@ static shell_cmd_t commands[] = {
  * Pipeline executor
  * ══════════════════════════════════════════════════════════════════════════ */
 
+static int shell_package_stat(const char* path, unsigned flags, unsigned mode) {
+    vfs_node_t* node = vfs_find_nofollow(path);
+    vfs_stat_t st;
+    return node && (node->flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK)) == flags &&
+           node->fs && node->fs->ops && node->fs->ops->stat &&
+           !node->fs->ops->stat(node, &st) && !st.uid && !(st.mode & 022) &&
+           (st.mode & mode) == mode;
+}
+
+static unsigned shell_active_generation(const char *slot, unsigned n) {
+    char path[80];
+    kmemcpy(path,slot,n);
+    kmemcpy(path+n,"/switch.log",12);
+    if (!vfs_find_nofollow(path)) return PKG_SEL_LEGACY;
+    if (!shell_package_stat(path,0,0)) return 0;
+    int fd=vfs_open(path,O_RDONLY);
+    if (fd<0) return 0;
+    int64_t size=vfs_lseek(fd,0,VFS_SEEK_END);
+    unsigned result=0;
+    if (size>=0 && size<=PKG_SEL_BLOCK*PKG_SEL_MAX) {
+        unsigned blocks=(unsigned)size/PKG_SEL_BLOCK;
+        char *buf=kmalloc(PKG_SEL_BLOCK);
+        if (buf) {
+            int valid=0;
+            for (unsigned i=0;i<2 && i<blocks;++i) {
+                unsigned seq=blocks-i;
+                int64_t off=(int64_t)(seq-1)*PKG_SEL_BLOCK;
+                struct pkg_selection sel;
+                if (vfs_lseek(fd,off,VFS_SEEK_SET)==off &&
+                    vfs_read(fd,buf,PKG_SEL_BLOCK)==PKG_SEL_BLOCK &&
+                    !pkg_sel_decode(buf,seq,&sel)) {
+                    result=sel.active; valid=1; break;
+                }
+            }
+            if (!valid && blocks<=1) result=PKG_SEL_LEGACY;
+            kfree(buf);
+        }
+    }
+    vfs_close(fd);
+    return result;
+}
+
+/* No PATH search of writable directories or unmarked data packages.
+ * Builtins take priority. Only repository command installs set this mode. */
+static int shell_package_command(const char* name, char path[128]) {
+    size_t n = 0;
+    for (; name[n]; ++n) {
+        char c = name[n];
+        if (n == 32 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                         (n && c == '-'))) return 0;
+    }
+    if (!n || !shell_package_stat("/packages", OP_FILE_DIRECTORY, 0)) return 0;
+    char slot[64], ready[96], receipt[64];
+    kmemcpy(slot, "/packages/.deps/", 16);
+    kmemcpy(slot+16, name, n+1);
+    if (shell_package_stat("/packages/.deps", OP_FILE_DIRECTORY, 0) &&
+        shell_package_stat(slot, OP_FILE_DIRECTORY, 0)) {
+        unsigned len=16+n;
+        unsigned selected=shell_active_generation(slot,len);
+        if (selected) {
+            kmemcpy(path,slot,len);
+            if (selected!=PKG_SEL_LEGACY) {
+                char dir[10];
+                pkg_sel_dir(selected,dir);
+                path[len++]='/'; kmemcpy(path+len,dir,10); len+=9;
+                if (!shell_package_stat(path,OP_FILE_DIRECTORY,0)) return 0;
+            }
+            kmemcpy(ready,path,len);
+            kmemcpy(ready+len,"/ready",7);
+            kmemcpy(path+len,"/app.elf",9);
+            if (shell_package_stat(ready,0,0) && shell_package_stat(path,0,0111)) return 2;
+        }
+        return 0;
+    }
+    kmemcpy(path, "/packages/", 10);
+    kmemcpy(path + 10, name, n + 1);
+    kmemcpy(receipt, "/packages/.", 11);
+    kmemcpy(receipt + 11, name, n);
+    kmemcpy(receipt + 11 + n, ".receipt", 9);
+    return shell_package_stat(receipt, 0, 0) && shell_package_stat(path, 0, 0111);
+}
+
 static void exec_stage(pipeline_stage_t* st,
                        pipe_buf_t* pipe_in,
                        pipe_buf_t* pipe_out) {
@@ -2304,6 +2598,23 @@ static void exec_stage(pipeline_stage_t* st,
             st->argv[i] = alias_argv[i];
         st->argv[alias_argc] = NULL;
         st->argc  = alias_argc;
+    }
+
+    int builtin = -1;
+    for (int i = 0; commands[i].name; ++i)
+        if (!kstrcmp(commands[i].name, cmd_name)) { builtin = i; break; }
+
+    char package_path[128];
+    int package_kind = builtin < 0 ? shell_package_command(cmd_name, package_path) : 0;
+    if (package_kind) {
+        if (pipe_in || pipe_out || st->redir_in || st->redir_out || st->background) {
+            kprintf("shell: installed commands are foreground-only, without pipes or redirection\n");
+            last_exit_code = 2;
+        } else {
+            if (package_kind == 2) st->argv[0] = package_path;
+            last_exit_code = shell_run_elf(package_path, st->argv, st->argc, 1, cwd);
+        }
+        return;
     }
 
     pipe_buf_t  redir_in_buf;
@@ -2348,8 +2659,12 @@ static void exec_stage(pipeline_stage_t* st,
     if (!found) { kprintf("Unknown command: %s\n", cmd_name); last_exit_code = 1; }
 
     if (redir_out_fd >= 0) {
-        vfs_write(redir_out_fd, redir_out_buf.data, (uint64_t)redir_out_buf.len);
+        int64_t written = vfs_write(redir_out_fd, redir_out_buf.data, (uint64_t)redir_out_buf.len);
         vfs_close(redir_out_fd);
+        if (written != redir_out_buf.len) {
+            kprintf("shell: redirection failed (disk full or write error)\n");
+            last_exit_code = 1;
+        }
     }
 }
 
@@ -2502,24 +2817,160 @@ static void editor_delete_word_left(void) {
 
 void shell_init(void) {
     shell_setenv("OS",   "OPERtur");
-    shell_setenv("VER",  "0.1.0");
+    shell_setenv("VER",  OPERTUR_VERSION);
     shell_setenv("HOME", "/");
     kstrncpy(cwd, "/", SHELL_LINE_BUF - 1);
     kprintf("[SHELL] Initialised\n");
 }
 
+static void service_boot_thread(void* unused) {
+    (void)unused;
+    char command[] = "run";
+    char path[] = "/serviced.elf";
+    char* args[] = {command, path, NULL};
+    cmd_run_mode(args, 2, 0);
+    thread_exit(0);
+}
+
+static int trusted_boot_file(const char* path) {
+    vfs_node_t* node = vfs_find_nofollow(path);
+    vfs_stat_t st;
+    return node && !(node->flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK)) &&
+           node->fs && node->fs->ops && node->fs->ops->stat &&
+           !node->fs->ops->stat(node, &st) && !st.uid && !(st.mode & 022);
+}
+
+static uint64_t session_console_pid;
+static unsigned session_console_allowed;
+static unsigned session_console_released;
+static spinlock_t session_console_lock;
+
+int shell_console_power_authorized(const process_t* self) {
+    return self && !self->euid && self->ppid == 1 &&
+        self->pid == __atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE);
+}
+
+int shell_console_claim(process_t* self) {
+    if (!self || self->euid || self->ppid != 1 || self->pid != self->pgid ||
+        !__atomic_load_n(&session_console_allowed, __ATOMIC_ACQUIRE)) return ERR_PERM;
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    if (session_console_pid) {
+        spinlock_release(&session_console_lock, flags);
+        return ERR_BUSY;
+    }
+    tty_set_fg_pgid(self->pgid);
+    __atomic_store_n(&session_console_pid, self->pid, __ATOMIC_RELEASE);
+    spinlock_release(&session_console_lock, flags);
+    return 0;
+}
+
+int shell_console_foreground(process_t *self, uint64_t pid) {
+    if (!self || self->euid || self->pid != self->pgid) return ERR_PERM;
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    int ret = ERR_PERM;
+    if (session_console_pid == self->pid) {
+        uint64_t group = self->pgid;
+        if (pid) {
+            process_t *child = process_find(pid);
+            if (!child || child->ppid != self->pid || child->pgid != pid) goto done;
+            group = child->pgid;
+        }
+        tty_set_fg_pgid(group);
+        ret = ERR_OK;
+    }
+done:
+    spinlock_release(&session_console_lock, flags);
+    return ret;
+}
+
+void shell_console_release(uint64_t pid) {
+    if (__atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE) != pid) return;
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    if (session_console_pid == pid) {
+        tty_set_fg_pgid(0);
+        __atomic_store_n(&session_console_released, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&session_console_pid, 0, __ATOMIC_RELEASE);
+    }
+    spinlock_release(&session_console_lock, flags);
+}
+
+static int try_native_init(void) {
+    if (!vfs_find_nofollow("/init.autostart")) return 0;
+    if (!trusted_boot_file("/init.autostart") || !trusted_boot_file("/init.elf")) {
+        kprintf("[INIT] Untrusted or missing init; recovery shell remains available\n");
+        return 1;
+    }
+    process_t* proc = process_find(1);
+    if (!proc || proc->thread_count || proc->exited) return 1;
+    int fd = vfs_open("/init.elf", O_RDONLY);
+    if (fd < 0) return 1;
+    int64_t len = vfs_lseek(fd, 0, VFS_SEEK_END);
+    vfs_lseek(fd, 0, VFS_SEEK_SET);
+    uint8_t* bytes = len > 0 && len <= 1024 * 1024 ? kmalloc((size_t)len) : NULL;
+    int64_t got = bytes ? vfs_read(fd, bytes, (uint64_t)len) : -1;
+    vfs_close(fd);
+    spinlock_init(&session_console_lock, "native-console");
+    if (trusted_boot_file("/init.console"))
+        __atomic_store_n(&session_console_allowed, 1, __ATOMIC_RELEASE);
+    if (!bytes || got != len || process_exec(proc, bytes, (size_t)len) != ERR_OK) {
+        __atomic_store_n(&session_console_allowed, 0, __ATOMIC_RELEASE);
+        kprintf("[INIT] Could not load PID 1; recovery shell remains available\n");
+    } else {
+        init_power_enable();
+        kprintf("[INIT] Started native PID 1\n");
+    }
+    if (bytes) kfree(bytes);
+    return 1;
+}
+
+static void service_autostart(void) {
+    const char* marker = "/services.autostart";
+    if (opertur_diag_build || try_native_init()) return;
+    vfs_node_t* node = vfs_find_nofollow(marker);
+    if (!node || (node->flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK))) return;
+    vfs_stat_t st;
+    if (!node->fs || !node->fs->ops || !node->fs->ops->stat ||
+        node->fs->ops->stat(node, &st) || st.uid || (st.mode & 022)) {
+        kprintf("[SERVICE] Ignoring untrusted autostart marker\n");
+        return;
+    }
+    thread_t* service = thread_create(service_boot_thread, NULL, THREAD_DEF_PRIO, "service-boot");
+    if (!service) {
+        kprintf("[SERVICE] Could not start supervisor; using recovery shell\n");
+        return;
+    }
+    kprintf("[SERVICE] Starting opt-in supervisor\n");
+    sched_add_thread(service);
+}
+
 void shell_run(void) {
     kprintf("\n");
-    kprintf("╔══════════════════════════════════════════════╗\n");
-    kprintf("║  OPERtur/TRY1 OS v0.1.0                      ║\n");
-    kprintf("║  Layered x86-64 Kernel                        ║\n");
-    kprintf("║  Type 'help' for commands                     ║\n");
-    kprintf("║  Pipes: cmd|cmd   Redir: >f >>f <f            ║\n");
-    kprintf("║  Vars:  $NAME     Aliases: alias n=v          ║\n");
-    kprintf("╚══════════════════════════════════════════════╝\n");
+    if (boot_info_is_efi()) {
+        keyboard_diagnostic_tty();
+        if (opertur_diag_build)
+            kputs("OPERtur live diagnostic shell\n"
+                  "Try version or help. Files created here stay in RAM.\n");
+        else
+            kputs("OPERtur UEFI shell\nTry version or help.\n");
+    } else {
+        kprintf("╔══════════════════════════════════════════════╗\n");
+        static const char title[] = "OPERtur/TRY1 OS v" OPERTUR_VERSION;
+        kprintf("║  %s", title);
+        for (size_t col = sizeof(title) - 1; col < 44; col++) kputchar(' ');
+        kputs("║\n");
+        kprintf("║  Layered x86-64 Kernel                        ║\n");
+        kprintf("║  Type 'help' for commands                     ║\n");
+        kprintf("║  Pipes: cmd|cmd   Redir: >f >>f <f            ║\n");
+        kprintf("║  Vars:  $NAME     Aliases: alias n=v          ║\n");
+        kprintf("╚══════════════════════════════════════════════╝\n");
+    }
 
     /* Run startup script */
     shell_source("/etc/rc");
+    service_autostart();
 
     line_pos = line_len = 0;
     hist_nav = hist_count;
@@ -2532,6 +2983,26 @@ void shell_run(void) {
 
         eth_rx_poll();
 
+        if (boot_info_is_efi()) {
+            /* Do not rely on the firmware leaving legacy IRQ1 routed. The
+             * IRQ and polling path use the same scancode decoder. */
+            cpu_flags_t flags = hal_save_irq();
+            keyboard_irq_handler(NULL, NULL);
+            hal_restore_irq(flags);
+        }
+        if (__atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE)) {
+            /* IRQ publishes input to the foreground TTY. If unrouted,
+             * poll the hardware only; never requeue a TTY byte. */
+            hal_uart_poll_into_tty();
+            tty_dispatch_signals();
+            thread_sleep(5);
+            continue;
+        }
+        /* A very short native session can claim and release between two
+         * shell polls. A release notification, not observing it active,
+         * controls recovery prompt restoration. */
+        if (__atomic_exchange_n(&session_console_released, 0, __ATOMIC_ACQ_REL))
+            kprintf("\nRecovery console restored.\n" SHELL_PROMPT);
         if (!hal_uart_data_available()) {
             thread_sleep(10);
             continue;

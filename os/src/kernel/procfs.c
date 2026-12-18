@@ -1,3 +1,4 @@
+#include "opertur_version.h"
 #include "kernel.h"
 #include "procfs.h"
 #include "vfs.h"
@@ -80,7 +81,7 @@ static int gen_uptime(char* b, int sz) {
 }
 
 static int gen_version(char* b, int sz) {
-    return fmt(b, sz, "OPERtur/TRY1 OS v0.2.0 (x86-64, %d CPU)\n", smp_nr_cpus());
+    return fmt(b, sz, "OPERtur/TRY1 OS v" OPERTUR_VERSION " (x86-64, %d CPU)\n", smp_nr_cpus());
 }
 
 static int gen_stat(char* b, int sz) {

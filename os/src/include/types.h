@@ -47,6 +47,7 @@ typedef enum { ERR_OK = 0,
     ERR_BADFD     = -20,
     ERR_NOTCONN   = -21,
     ERR_CONNREFUSED = -22,
+    ERR_INTR = -23,
 } err_t;
 
 #define KERNEL_PHYS_BASE   0x100000

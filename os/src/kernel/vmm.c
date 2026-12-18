@@ -25,6 +25,8 @@ static page_entry_t* get_entry(uint64_t pml4_phys, uint64_t virt,
         page_entry_t entry = entries[indices[l]];
 
         if (l == level - 1) return &entries[indices[l]];
+        if ((entry & (PAGE_PRESENT | PAGE_HUGE)) == (PAGE_PRESENT | PAGE_HUGE))
+            return NULL; /* never interpret large-page data as a page table */
 
         if (!(entry & PAGE_PRESENT)) {
             if (!create) return NULL;
@@ -128,6 +130,9 @@ void vmm_flush_tlb_page(uint64_t virt) {
     smp_tlb_shootdown_safe(virt, virt + PAGE_SIZE);
 }
 
+/* Leaf PTE permissions include NX above the physical-address field. */
+#define VMM_PTE_PHYS_MASK 0x000ffffffffff000ULL
+
 err_t vmm_duplicate_user_pages(uint64_t dst_pml4, uint64_t src_pml4) {
     cpu_flags_t flags = hal_save_irq();
     page_entry_t* src_entries = (page_entry_t*)PHYS_TO_VIRT(src_pml4);
@@ -155,13 +160,23 @@ err_t vmm_duplicate_user_pages(uint64_t dst_pml4, uint64_t src_pml4) {
                                     ((uint64_t)pdpt_idx << 30) |
                                     ((uint64_t)pd_idx << 21) |
                                     ((uint64_t)pt_idx << 12);
-                    uint64_t src_phys = src_pt[pt_idx] & ~0xFFFULL;
-                    uint64_t flags2 = src_pt[pt_idx] & 0xFFF;
+                    uint64_t src_phys = src_pt[pt_idx] & VMM_PTE_PHYS_MASK;
+                    uint64_t flags2 = src_pt[pt_idx] & (0xFFFULL | PAGE_NX);
+                    if (flags2 & PAGE_FILE_OWNED) {
+                        err_t ret = vmm_map_page(dst_pml4, virt, src_phys, flags2);
+                        if (ret != ERR_OK) { hal_restore_irq(flags); return ret; }
+                        continue;
+                    }
                     uint64_t new_phys = pmm_alloc_node_pages(1, pmm_current_node());
                     if (!new_phys) { hal_restore_irq(flags); return ERR_NOMEM; }
                     kmemcpy((void*)PHYS_TO_VIRT(new_phys),
                             (void*)PHYS_TO_VIRT(src_phys), PAGE_SIZE);
-                    vmm_map_page(dst_pml4, virt, new_phys, flags2);
+                    err_t rc = vmm_map_page(dst_pml4, virt, new_phys, flags2);
+                    if (rc != ERR_OK) {
+                        pmm_free_page(new_phys);
+                        hal_restore_irq(flags);
+                        return rc;
+                    }
                 }
             }
         }
@@ -183,7 +198,7 @@ void vmm_free_user_pages(uint64_t pml4_phys) {
         for (int pdpt_idx = 0; pdpt_idx < 512; pdpt_idx++) {
             if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) continue;
             if (pdpt[pdpt_idx] & PAGE_HUGE) {
-                pmm_free_pages(pdpt[pdpt_idx] & ~0x3FFFFFFFULL, 262144);
+                pmm_free_pages(pdpt[pdpt_idx] & VMM_PTE_PHYS_MASK & ~0x3FFFFFFFULL, 262144);
                 continue;
             }
             uint64_t pd_phys = pdpt[pdpt_idx] & ~0xFFFULL;
@@ -191,15 +206,15 @@ void vmm_free_user_pages(uint64_t pml4_phys) {
             for (int pd_idx = 0; pd_idx < 512; pd_idx++) {
                 if (!(pd[pd_idx] & PAGE_PRESENT)) continue;
                 if (pd[pd_idx] & PAGE_HUGE) {
-                    pmm_free_pages(pd[pd_idx] & ~0x1FFFFFULL, 512);
+                    pmm_free_pages(pd[pd_idx] & VMM_PTE_PHYS_MASK & ~0x1FFFFFULL, 512);
                     continue;
                 }
                 uint64_t pt_phys = pd[pd_idx] & ~0xFFFULL;
                 page_entry_t* pt = (page_entry_t*)PHYS_TO_VIRT(pt_phys);
                 for (int pt_idx = 0; pt_idx < 512; pt_idx++) {
                     if (!(pt[pt_idx] & PAGE_PRESENT)) continue;
-                    uint64_t page_phys = pt[pt_idx] & ~0xFFFULL;
-                    pmm_free_page(page_phys);
+                    uint64_t page_phys = pt[pt_idx] & VMM_PTE_PHYS_MASK;
+                    if (!(pt[pt_idx] & PAGE_FILE_OWNED)) pmm_free_page(page_phys);
                 }
                 pmm_free_page(pt_phys);
             }
@@ -318,10 +333,7 @@ void vmm_split_identity_map(void) {
     /* Full TLB flush: reload CR3 to discard any cached 2MB superpage entries */
     asm volatile("mov %0, %%cr3" : : "r"(kernel_pml4) : "memory");
 
-    /* Re-apply kernel text/rodata read-only protection — the split created
-     * writable PTEs; vmm_protect_kernel_text() was already called once before
-     * the split on the original 2MB superpage entries, but the split replaced
-     * those entries with 4KB page tables that have PAGE_WRITE set. */
+    /* Protect kernel text/rodata once the ranges have 4KB entries. */
     vmm_protect_kernel_text();
 }
 
@@ -332,7 +344,8 @@ void vmm_protect_kernel_text(void) {
     end = (end + 0xFFF) & ~0xFFFULL;
 
     for (uint64_t addr = start; addr < end; addr += 0x1000) {
-        page_entry_t* pte = vmm_walk_pagetable(kernel_pml4, addr);
+        /* Never protect an entire 2MB mapping as a side effect. */
+        page_entry_t* pte = vmm_peek_pte(kernel_pml4, addr);
         if (pte && (*pte & PAGE_PRESENT)) {
             *pte &= ~PAGE_WRITE;
             asm volatile("invlpg (%0)" : : "r"(addr) : "memory");

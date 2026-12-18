@@ -32,6 +32,7 @@ uint64_t hal_timer_get_ns(void);
 uint32_t hal_timer_get_hz(void);
 char hal_uart_getchar(void);
 int  hal_uart_data_available(void);
+void hal_uart_poll_into_tty(void);
 err_t hal_uart_rx_init(void);
 
 void hal_poweroff(void);

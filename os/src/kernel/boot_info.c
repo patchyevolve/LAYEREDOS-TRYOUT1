@@ -3,8 +3,15 @@
 
 #define MB2_INFO_MAX (1024 * 1024)
 #define MB2_MMAP_TAG 6
+#define MB2_FRAMEBUFFER_TAG 8
 #define MB2_MODULE_TAG 3
 #define MB2_CMDLINE_TAG 1
+#define MB2_EFI64_TAG 12
+#define MB2_ACPI_OLD_TAG 14
+#define MB2_ACPI_NEW_TAG 15
+#define MB2_EFI_BOOT_SERVICES_TAG 18
+#define ACPI_V1_RSDP_SIZE 20
+#define ACPI_V2_RSDP_SIZE 36
 
 typedef struct {
     uint32_t type, size;
@@ -19,6 +26,60 @@ static hal_mmap_entry_t entries[MAX_MMAP_ENTRIES];
 static int count;
 static enum boot_mode mode;
 static uint64_t module_start, module_end;
+static int efi64, native_secure;
+static boot_fb_t fb;
+
+/* Multiboot2 type 8: fixed 32-byte prefix, then six direct RGB bytes.
+ * Unsupported modes are not boot errors; COM1 remains available. */
+static void copy_framebuffer(const mb2_tag_t* tag) {
+    const uint8_t* p = (const uint8_t*)tag;
+    if (tag->size < 38 || p[29] != 1 || p[28] != 32 ||
+        p[33] != 8 || p[35] != 8 || p[37] != 8 ||
+        p[32] > 24 || p[34] > 24 || p[36] > 24) return;
+    uint32_t r = 0xffU << p[32], g = 0xffU << p[34], b = 0xffU << p[36];
+    if ((r & g) || (r & b) || (g & b)) return;
+    kmemcpy(&fb.addr, p + 8, sizeof(fb.addr));
+    kmemcpy(&fb.pitch, p + 16, sizeof(fb.pitch));
+    kmemcpy(&fb.width, p + 20, sizeof(fb.width));
+    kmemcpy(&fb.height, p + 24, sizeof(fb.height));
+    fb.bpp = p[28]; fb.red = p[32]; fb.green = p[34]; fb.blue = p[36];
+}
+
+const boot_fb_t* boot_info_framebuffer(void) { return fb.addr ? &fb : NULL; }
+static uint8_t rsdp[ACPI_V2_RSDP_SIZE];
+static uint32_t rsdp_size;
+
+static int checksum_ok(const uint8_t* data, uint32_t n) {
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) sum += data[i];
+    return sum == 0;
+}
+
+/* GRUB's tag storage is reclaimable after parsing. Preserve the ACPI
+ * pointer structure itself, rather than retaining a live tag pointer. */
+static void copy_rsdp(const mb2_tag_t* tag) {
+    int extended = tag->type == MB2_ACPI_NEW_TAG;
+    uint32_t n = extended ? ACPI_V2_RSDP_SIZE : ACPI_V1_RSDP_SIZE;
+    const uint8_t* data = (const uint8_t*)(tag + 1);
+    if (rsdp_size >= n || tag->size < 8 + n || kmemcmp(data, "RSD PTR ", 8) ||
+        !checksum_ok(data, ACPI_V1_RSDP_SIZE))
+        return;
+    if (extended) {
+        uint32_t length;
+        kmemcpy(&length, data + 20, sizeof(length));
+        if (data[15] < 2 || length != n || !checksum_ok(data, n)) return;
+    } else if (data[15] >= 2) {
+        /* Keep an ACPI 1.0 copy usable even if firmware's RSDP has a
+         * newer revision but GRUB also supplies its legacy prefix. */
+        kmemcpy(rsdp, data, n);
+        rsdp[15] = 0;
+        rsdp[8] += data[15];
+        rsdp_size = n;
+        return;
+    }
+    kmemcpy(rsdp, data, n);
+    rsdp_size = n;
+}
 
 static int bounded_string_eq(const char* s, uint32_t n, const char* word) {
     size_t len = kstrlen(word);
@@ -37,8 +98,15 @@ err_t boot_info_parse(uint64_t address) {
         const mb2_tag_t* tag = (const mb2_tag_t*)p;
         if (tag->size < 8 || tag->size > end - p) return ERR_INVAL;
         if (tag->type == 0) {
+            int diag = mode == BOOT_DIAG_LIVE || mode == BOOT_DIAG_PANIC;
+            if (diag != !!opertur_diag_build || (diag && !efi64)) return ERR_INVAL;
+            int uefi_install = mode == BOOT_UEFI_INSTALL || mode == BOOT_UEFI_NVME_INSTALL;
             if (tag->size != 8 || p + 8 != end || !count ||
-                (mode == BOOT_INSTALL) != (module_start != 0))
+                ((mode == BOOT_INSTALL || uefi_install) != (module_start != 0)))
+                return ERR_INVAL;
+            if (efi64 ? (mode != BOOT_LIVE && !diag && !uefi_install &&
+                         mode != BOOT_UEFI_DISK)
+                      : (uefi_install || mode == BOOT_UEFI_DISK))
                 return ERR_INVAL;
             if (module_start && !boot_info_range_is_ram(module_start, module_end))
                 return ERR_INVAL;
@@ -50,6 +118,26 @@ err_t boot_info_parse(uint64_t address) {
             uint32_t n = tag->size - 8;
             if (bounded_string_eq(text, n, "opertur.live")) mode = BOOT_LIVE;
             if (bounded_string_eq(text, n, "opertur.install")) mode = BOOT_INSTALL;
+            if (bounded_string_eq(text, n, "opertur.uefi-install")) mode = BOOT_UEFI_INSTALL;
+            if (bounded_string_eq(text, n, "opertur.uefi-nvme-install"))
+                mode = BOOT_UEFI_NVME_INSTALL;
+            if (bounded_string_eq(text, n, "opertur.uefi-disk")) mode = BOOT_UEFI_DISK;
+            if (bounded_string_eq(text, n, "opertur.diag-live")) mode = BOOT_DIAG_LIVE;
+            if (bounded_string_eq(text, n, "opertur.diag-secure")) {
+                mode = BOOT_DIAG_LIVE;
+                native_secure = 1;
+            }
+            if (bounded_string_eq(text, n, "opertur.diag-panic")) mode = BOOT_DIAG_PANIC;
+        } else if (tag->type == MB2_FRAMEBUFFER_TAG) {
+            copy_framebuffer(tag);
+        } else if (tag->type == MB2_EFI64_TAG) {
+            if (tag->size != 16) return ERR_INVAL;
+            efi64 = 1;
+        } else if (tag->type == MB2_EFI_BOOT_SERVICES_TAG) {
+            /* The kernel owns the machine only after ExitBootServices. */
+            return ERR_INVAL;
+        } else if (tag->type == MB2_ACPI_NEW_TAG || tag->type == MB2_ACPI_OLD_TAG) {
+            copy_rsdp(tag);
         } else if (tag->type == MB2_MODULE_TAG) {
             if (module_start || tag->size < 17) return ERR_INVAL;
             const uint32_t* words = (const uint32_t*)(tag + 1);
@@ -81,6 +169,9 @@ err_t boot_info_parse(uint64_t address) {
 }
 
 int boot_info_has_mmap(void) { return count != 0; }
+int boot_info_is_efi(void) { return efi64; }
+int boot_info_native_secure(void) { return native_secure; }
+const void* boot_info_acpi_rsdp(void) { return rsdp_size ? rsdp : NULL; }
 
 int boot_info_mmap(hal_mmap_entry_t* out, int max) {
     int n = count < max ? count : max;

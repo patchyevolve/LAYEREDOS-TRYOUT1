@@ -1,5 +1,7 @@
 #include "kernel.h"
 #include "dhcp.h"
+#include "dns.h"
+#include "random.h"
 #include "udp.h"
 #include "ipv4.h"
 #include "route.h"
@@ -36,7 +38,8 @@
 #define DHCP_MAGIC_COOKIE 0x63825363
 
 #define DHCP_TIMEOUT_MS 1500
-#define DHCP_RETRIES    1
+/* Startup can lose the first reply; bound retries before static fallback. */
+#define DHCP_RETRIES    3
 
 typedef struct __attribute__((packed)) {
     uint8_t  op;
@@ -72,9 +75,9 @@ static uint8_t* dhcp_put_byte(uint8_t* p, uint8_t type, uint8_t val) {
 
 static int dhcp_parse_options(const uint8_t* options, uint32_t len,
                               uint8_t* out_msg_type,
-                              uint8_t* out_yiaddr,
                               uint8_t* out_subnet,
                               uint8_t* out_router,
+                              uint8_t* out_dns,
                               uint8_t* out_server_id,
                               uint32_t* out_lease) {
     uint32_t off = 0;
@@ -82,12 +85,12 @@ static int dhcp_parse_options(const uint8_t* options, uint32_t len,
 
     while (off < len) {
         uint8_t type = options[off++];
-        if (type == DHCP_OPT_END) break;
+        if (type == DHCP_OPT_END) return 1;
         if (type == DHCP_OPT_PAD) continue;
-        if (off >= len) break;
+        if (off >= len) return 0;
 
         uint8_t opt_len = options[off++];
-        if (off + opt_len > len) break;
+        if (off + opt_len > len) return 0;
 
         switch (type) {
         case DHCP_OPT_MSG_TYPE:
@@ -98,6 +101,9 @@ static int dhcp_parse_options(const uint8_t* options, uint32_t len,
             break;
         case DHCP_OPT_ROUTER:
             if (opt_len >= 4) kmemcpy(out_router, options + off, 4);
+            break;
+        case DHCP_OPT_DNS:
+            if (opt_len >= 4 && !(opt_len % 4)) kmemcpy(out_dns, options + off, 4);
             break;
         case DHCP_OPT_SERVER_ID:
             if (opt_len >= 4) kmemcpy(out_server_id, options + off, 4);
@@ -113,7 +119,7 @@ static int dhcp_parse_options(const uint8_t* options, uint32_t len,
         }
         off += opt_len;
     }
-    return 1;
+    return 0;
 }
 
 static int dhcp_build(uint8_t* buf, uint32_t* out_len,
@@ -128,10 +134,6 @@ static int dhcp_build(uint8_t* buf, uint32_t* out_len,
     pkt->xid = __builtin_bswap32(xid);
     pkt->flags = __builtin_bswap16(0x8000);
     kmemcpy(pkt->chaddr, nic.mac, 6);
-
-    if (req_ip && msg_type == DHCP_REQUEST) {
-        kmemcpy(pkt->ciaddr, req_ip, 4);
-    }
 
     uint8_t* opt = pkt->options;
 
@@ -164,9 +166,9 @@ static int dhcp_build(uint8_t* buf, uint32_t* out_len,
 
 static int dhcp_recv(udp_endpoint_t* ep, uint32_t xid,
                      uint8_t* out_msg_type, uint8_t* out_yiaddr,
-                     uint8_t* out_subnet, uint8_t* out_router,
+                     uint8_t* out_subnet, uint8_t* out_router, uint8_t* out_dns,
                      uint8_t* out_server_id, uint32_t* out_lease,
-                     int timeout_ms) {
+                     int timeout_ms, uint8_t expected_type) {
     uint8_t buf[548];
     uint8_t src_ip[16];
     int src_af;
@@ -179,10 +181,12 @@ static int dhcp_recv(udp_endpoint_t* ep, uint32_t xid,
         int n = udp_endpoint_dequeue(ep, buf, sizeof(buf),
                                      &src_af, src_ip, &src_port, step);
         if (n <= 0) continue;
-        if ((uint32_t)n < sizeof(dhcp_pkt_t)) continue;
+        if (src_af != AF_INET || src_port != DHCP_SERVER_PORT || (uint32_t)n < sizeof(dhcp_pkt_t)) continue;
 
         const dhcp_pkt_t* pkt = (const dhcp_pkt_t*)buf;
-        if (pkt->op != DHCP_BOOTREPLY) continue;
+        if (pkt->op != DHCP_BOOTREPLY || pkt->htype != DHCP_HTYPE_ETH ||
+            pkt->hlen != DHCP_HLEN_ETH || kmemcmp(pkt->chaddr, nic.mac, 6))
+            continue;
 
         uint32_t rx_xid = __builtin_bswap32(pkt->xid);
         if (rx_xid != xid) continue;
@@ -199,17 +203,20 @@ static int dhcp_recv(udp_endpoint_t* ep, uint32_t xid,
         uint8_t router[4] = {0};
         uint8_t server_id[4] = {0};
 
-        uint8_t yiaddr_tmp[4];
-        kmemcpy(yiaddr_tmp, pkt->yiaddr, 4);
-        dhcp_parse_options(options + 4, options_len - 4,
-                           &msg_type, yiaddr_tmp, subnet, router, server_id, out_lease);
+        uint8_t dns[4] = {0};
+        if (!dhcp_parse_options(options + 4, options_len - 4,
+                                &msg_type, subnet, router, dns, server_id, out_lease)) continue;
 
-        if (msg_type == 0) continue;
+        /* A duplicate OFFER may still be queued after a retransmission.
+         * It cannot satisfy the REQUEST phase or consume one of its tries. */
+        if (msg_type != expected_type &&
+            !(expected_type == DHCP_ACK && msg_type == DHCP_NAK)) continue;
 
         *out_msg_type = msg_type;
         kmemcpy(out_yiaddr, pkt->yiaddr, 4);
         kmemcpy(out_subnet, subnet, 4);
         kmemcpy(out_router, router, 4);
+        kmemcpy(out_dns, dns, 4);
         kmemcpy(out_server_id, server_id, 4);
         return ERR_OK;
     }
@@ -224,10 +231,11 @@ err_t dhcp_configure(void) {
         return ERR_IO;
     }
 
-    uint32_t xid = (uint32_t)nic.mac[0] |
-                  ((uint32_t)nic.mac[1] << 8) |
-                  ((uint32_t)nic.mac[2] << 16) |
-                  ((uint32_t)nic.mac[3] << 24);
+    uint32_t xid;
+    random_get_bytes((uint8_t*)&xid, sizeof xid);
+    const uint8_t no_resolver[4] = {0};
+    dns_set_resolver_v4(no_resolver);
+    ipv4_set_addr_prefix(ipv4_from_bytes(0, 0, 0, 0), 0);
 
     int e = udp_bind_endpoint(AF_INET, NULL, DHCP_CLIENT_PORT, 0, 0, 1);
     if (e != ERR_OK) {
@@ -242,6 +250,7 @@ err_t dhcp_configure(void) {
     uint8_t local_yiaddr[4] = {0};
     uint8_t local_subnet[4] = {0};
     uint8_t local_router[4] = {0};
+    uint8_t local_dns[4] = {0};
     uint8_t local_server_id[4] = {0};
     int got_offer = 0;
 
@@ -259,16 +268,17 @@ err_t dhcp_configure(void) {
         uint8_t subnet[4] = {0};
         uint8_t router[4] = {0};
         uint8_t server_id[4] = {0};
+        uint8_t dns[4] = {0};
         uint32_t rx_lease = 0;
 
-        e = dhcp_recv(ep, xid, &msg_type, yiaddr, subnet, router, server_id, &rx_lease,
-                      DHCP_TIMEOUT_MS);
+        e = dhcp_recv(ep, xid, &msg_type, yiaddr, subnet, router, dns, server_id, &rx_lease,
+                      DHCP_TIMEOUT_MS, DHCP_OFFER);
         if (e != ERR_OK) {
             kprintf("[DHCP] No OFFER on retry %d\n", retry);
             continue;
         }
 
-        if (msg_type == DHCP_OFFER) {
+        if (msg_type == DHCP_OFFER && yiaddr[0] && yiaddr[0] < 224 && server_id[0]) {
             kprintf("[DHCP] Got OFFER: IP=%d.%d.%d.%d router=%d.%d.%d.%d "
                     "mask=%d.%d.%d.%d server=%d.%d.%d.%d lease=%u\n",
                     yiaddr[0], yiaddr[1], yiaddr[2], yiaddr[3],
@@ -306,18 +316,20 @@ err_t dhcp_configure(void) {
         uint8_t subnet[4] = {0};
         uint8_t router[4] = {0};
         uint8_t server_id[4] = {0};
+        uint8_t dns[4] = {0};
         uint32_t rx_lease = 0;
 
-        e = dhcp_recv(ep, xid, &msg_type, yiaddr, subnet, router, server_id, &rx_lease,
-                      DHCP_TIMEOUT_MS);
+        e = dhcp_recv(ep, xid, &msg_type, yiaddr, subnet, router, dns, server_id, &rx_lease,
+                      DHCP_TIMEOUT_MS, DHCP_ACK);
         if (e != ERR_OK) {
             kprintf("[DHCP] No ACK on retry %d\n", retry);
             continue;
         }
 
-        if (msg_type == DHCP_ACK) {
+        if (kmemcmp(server_id, local_server_id, 4)) continue;
+        if (msg_type == DHCP_ACK && !kmemcmp(yiaddr, local_yiaddr, 4)) {
             kprintf("[DHCP] Got ACK: IP=%d.%d.%d.%d router=%d.%d.%d.%d "
-                    "mask=%d.%d.%d.%d lease=%u\n",
+                    "mask=%d.%d.%d.%d server=%d.%d.%d.%d lease=%u\n",
                     yiaddr[0], yiaddr[1], yiaddr[2], yiaddr[3],
                     router[0], router[1], router[2], router[3],
                     subnet[0], subnet[1], subnet[2], subnet[3],
@@ -326,6 +338,7 @@ err_t dhcp_configure(void) {
             kmemcpy(local_yiaddr, yiaddr, 4);
             kmemcpy(local_subnet, subnet, 4);
             kmemcpy(local_router, router, 4);
+            kmemcpy(local_dns, dns, 4);
             goto configured;
         } else if (msg_type == DHCP_NAK) {
             kprintf("[DHCP] Got NAK\n");
@@ -338,16 +351,18 @@ err_t dhcp_configure(void) {
     udp_unbind_endpoint(ep);
     return ERR_TIMEOUT;
 
-configured:
-    ipv4_set_addr(ipv4_from_bytes(local_yiaddr[0], local_yiaddr[1],
-                                   local_yiaddr[2], local_yiaddr[3]));
-
+configured:;
     /* Calculate prefix length from subnet mask */
     int prefix_len = 0;
     uint32_t mask_raw = (uint32_t)local_subnet[0] << 24 |
                         (uint32_t)local_subnet[1] << 16 |
                         (uint32_t)local_subnet[2] << 8 |
                         (uint32_t)local_subnet[3];
+    uint32_t hostmask = ~mask_raw;
+    if (!mask_raw || (hostmask & (hostmask + 1))) {
+        udp_unbind_endpoint(ep);
+        return ERR_INVAL;
+    }
     for (int i = 31; i >= 0; i--) {
         if (mask_raw & (1U << i)) prefix_len++;
     }
@@ -368,6 +383,10 @@ configured:
                                      local_router[2], local_router[3]));
     }
 
+    ipv4_set_addr_prefix(ipv4_from_bytes(local_yiaddr[0], local_yiaddr[1],
+                                         local_yiaddr[2], local_yiaddr[3]), prefix_len);
+    if (local_dns[0] && local_dns[0] < 224)
+        dns_set_resolver_v4(local_dns);
     kprintf("[DHCP] Configuration complete\n");
     udp_unbind_endpoint(ep);
     return ERR_OK;

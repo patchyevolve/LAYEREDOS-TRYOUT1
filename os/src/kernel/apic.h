@@ -118,4 +118,6 @@ void apic_send_nmi_allbutself(void);
 }
 #endif
 
+err_t apic_ioapic_route_isa(uint8_t irq, uint8_t vector);
+
 #endif /* APIC_H */

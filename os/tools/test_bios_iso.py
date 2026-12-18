@@ -14,16 +14,50 @@ import time
 
 
 class Guest:
-    def __init__(self, log, qemu, disk, iso=None, monitor=None):
+    def __init__(self, log, qemu, disk, iso=None, monitor=None, firmware=None,
+                 machine=None, nvme=False, nvme_serial="opertur-test",
+                 extra_nvme=None, extra_namespace=None, qmp=None, memory=512,
+                 stay_on_shutdown=True, accel="tcg", kernel=None):
         cmd = [
-            qemu, "-accel", "tcg", "-machine", "pc", "-smp", "1", "-m", "512M",
+            qemu, "-accel", accel, "-machine", machine or ("q35" if firmware else "pc"),
+            "-smp", "1", "-m", str(memory),
             "-display", "none", "-serial", "stdio", "-monitor",
             f"unix:{monitor},server=on,wait=off" if monitor else "none",
-            "-nic", "none", "-no-reboot", "-no-shutdown", "-boot", "d" if iso else "c",
-            "-drive", f"file={disk},format=raw,if=ide",
+            "-nic", "none", "-no-reboot", "-boot", "d" if iso else "c",
         ]
+        if stay_on_shutdown:
+            cmd += ["-no-shutdown"]
+        if qmp:
+            cmd += ["-qmp", f"unix:{qmp},server=on,wait=off"]
+        if nvme:
+            cmd += ["-drive", f"file={disk},format=raw,if=none,id=nvme_test"]
+            opts = f"nvme,id=nvme_ctrl,serial={nvme_serial},mqes=7"
+            if extra_namespace:
+                cmd += [
+                    "-device", opts,
+                    "-device", "nvme-ns,drive=nvme_test,nsid=1,bus=nvme_ctrl",
+                    "-drive", f"file={extra_namespace},format=raw,if=none,id=ns_extra",
+                    "-device", "nvme-ns,drive=ns_extra,nsid=2,bus=nvme_ctrl",
+                ]
+            else:
+                cmd += ["-device", opts + ",drive=nvme_test"]
+            if extra_nvme:
+                cmd += [
+                    "-drive", f"file={extra_nvme},format=raw,if=none,id=nvme_extra",
+                    "-device", f"nvme,drive=nvme_extra,serial={nvme_serial}",
+                ]
+        else:
+            cmd += ["-drive", f"file={disk},format=raw,if=ide"]
+        if firmware:
+            code, variables = firmware
+            cmd += [
+                "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,unit=1,format=raw,file={variables}",
+            ]
         if iso:
             cmd += ["-cdrom", str(iso)]
+        if kernel:
+            cmd += ["-kernel", str(kernel)]
         self.log = log
         self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, bufsize=0)

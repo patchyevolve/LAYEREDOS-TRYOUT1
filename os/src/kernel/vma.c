@@ -59,7 +59,7 @@ static void vma_free_entry(process_t* proc, vma_t* target) {
         if (*pp == target) {
             *pp = target->next;
             if (target->node)
-                __sync_fetch_and_sub(&target->node->refcount, 1);
+                vfs_put_node(target->node);
             kfree(target);
             return;
         }
@@ -77,7 +77,7 @@ static void vma_unmap_range(process_t* proc, uint64_t start, uint64_t end) {
             continue;
         }
         uint64_t phys = *pte & ~0xFFFULL;
-        pmm_free_page(phys);
+        if (!(*pte & PAGE_FILE_OWNED)) pmm_free_page(phys);
         vmm_unmap_page(proc->cr3, p);
         spinlock_release(&proc->pt_lock, _ptf);
     }
@@ -87,7 +87,7 @@ static void vma_unmap_range_shared(process_t* proc, uint64_t start, uint64_t end
                                    vfs_node_t* node, uint64_t base_file_off) {
     for (uint64_t p = start; p < end; p += PAGE_SIZE) {
         uint64_t phys = 0;
-        int dirty = 0;
+        int dirty = 0, shm_page = 0;
         uint64_t file_off = 0;
         {
             cpu_flags_t _ptf;
@@ -99,6 +99,7 @@ static void vma_unmap_range_shared(process_t* proc, uint64_t start, uint64_t end
             }
             phys = *pte & ~0xFFFULL;
             dirty = (*pte & PAGE_DIRTY) ? 1 : 0;
+            shm_page = (*pte & PAGE_FILE_OWNED) != 0;
             file_off = base_file_off + (p - start);
             vmm_unmap_page(proc->cr3, p);
             spinlock_release(&proc->pt_lock, _ptf);
@@ -107,7 +108,6 @@ static void vma_unmap_range_shared(process_t* proc, uint64_t start, uint64_t end
         /* For get_page-backed objects (shm), pages belong to the object —
          * skip writeback (writes happen directly to shared pages) and
          * skip freeing (object owns the page). */
-        int shm_page = (node && node->fs->ops->get_page) ? 1 : 0;
 
         if (dirty && node && !shm_page) {
             node->fs->ops->write(node, (const void*)PHYS_TO_VIRT(phys),
@@ -262,14 +262,15 @@ int vma_handle_fault(process_t* proc, uint64_t fault_addr, uint64_t error_code) 
     int shm_page = 0;
     if (node && node->fs->ops->get_page && (flags & 0x01)) {
         phys = node->fs->ops->get_page(node, file_off);
-        if (phys) shm_page = 1;
+        if (!phys) { vfs_put_node(node); return 0; }
+        shm_page = 1;
     }
 
     /* Allocate a physical page if not a direct-mapped shm page */
     if (!phys) {
         phys = pmm_alloc_page();
         if (!phys) {
-            if (node) __sync_fetch_and_sub(&node->refcount, 1);
+            if (node) vfs_put_node(node);
             return 0;
         }
         kmemset((void*)PHYS_TO_VIRT(phys), 0, PAGE_SIZE);
@@ -280,10 +281,8 @@ int vma_handle_fault(process_t* proc, uint64_t fault_addr, uint64_t error_code) 
         node->fs->ops->read(node, (void*)PHYS_TO_VIRT(phys),
                             PAGE_SIZE, file_off);
     }
-    if (node) __sync_fetch_and_sub(&node->refcount, 1);
-
     /* Determine mapping flags */
-    uint64_t pgflags = PAGE_USER;
+    uint64_t pgflags = PAGE_USER | (shm_page ? PAGE_FILE_OWNED : 0);
     if (prot & 0x2) {
         if (flags & 0x01) {
             pgflags |= PAGE_WRITE;
@@ -300,13 +299,16 @@ int vma_handle_fault(process_t* proc, uint64_t fault_addr, uint64_t error_code) 
             break;
         v = v->next;
     }
-    if (!v) {
+    if (!v || v->node != node || v->prot != prot || v->flags != flags ||
+        (node && v->file_offset + page_start - v->start != file_off)) {
         /* VMA was removed while we were doing I/O — free the page */
-        pmm_free_page(phys);
+        if (!shm_page) pmm_free_page(phys);
         spinlock_release(&proc->vma_lock, _vf);
+        vfs_put_node(node);
         return 0;
     }
 
+    err_t mapped;
     {
         cpu_flags_t _ptf;
         spinlock_acquire(&proc->pt_lock, &_ptf);
@@ -316,15 +318,18 @@ int vma_handle_fault(process_t* proc, uint64_t fault_addr, uint64_t error_code) 
         if (pte && (*pte & PAGE_PRESENT)) {
             spinlock_release(&proc->pt_lock, _ptf);
             spinlock_release(&proc->vma_lock, _vf);
-            pmm_free_page(phys);
+            if (!shm_page) pmm_free_page(phys);
+            vfs_put_node(node);
             return 1;
         }
 
-        vmm_map_page(proc->cr3, page_start, phys, pgflags);
+        mapped = vmm_map_page(proc->cr3, page_start, phys, pgflags);
         spinlock_release(&proc->pt_lock, _ptf);
     }
     spinlock_release(&proc->vma_lock, _vf);
-    return 1;
+    vfs_put_node(node);
+    if (mapped != ERR_OK && !shm_page) pmm_free_page(phys);
+    return mapped == ERR_OK;
 }
 
 /* Duplicate VMA list for fork.  Shallow-copies vma_t structs,
@@ -344,6 +349,7 @@ err_t vma_duplicate(process_t* dst) {
         vma_t* n = (vma_t*)kmalloc(sizeof(vma_t));
         if (!n) {
             spinlock_release(&src->vma_lock, _vf);
+            dst->vmas = (void*)out;
             vma_cleanup(dst);
             return ERR_NOMEM;
         }
@@ -450,7 +456,7 @@ vma_t* vma_replace(process_t* proc, uint64_t addr, size_t len,
             vma_unmap_range(proc, r_start, r_end);
         }
         if (r->node)
-            __sync_fetch_and_sub(&r->node->refcount, 1);
+            vfs_put_node(r->node);
         kfree(r);
         r = next;
     }
@@ -466,7 +472,7 @@ void vma_cleanup(process_t* proc) {
     while (v) {
         vma_t* next = v->next;
         if (v->node)
-            __sync_fetch_and_sub(&v->node->refcount, 1);
+            vfs_put_node(v->node);
         kfree(v);
         v = next;
     }

@@ -245,7 +245,9 @@ $(KERNEL_ELF): $(LINK_OBJS) linker.ld
 # Build-time SFS root filesystem image
 ROOT_SFS = $(BUILD_DIR)/root.sfs
 
-$(ROOT_SFS): $(SECURE_BOOT_ELFS) tools/mksfs.py
+VERSION_HEADER := $(SRC_DIR)/include/opertur_version.h
+$(addprefix $(BUILD_DIR)/kernel/,main.o shell.o syscall.o procfs.o sysfs.o): $(VERSION_HEADER)
+$(ROOT_SFS): $(SECURE_BOOT_ELFS) tools/mksfs.py tools/version_info.py $(VERSION_HEADER)
 	@echo "[SFS] Building root filesystem image..."
 	@python3 tools/mksfs.py
 	@echo "[SFS] Root filesystem: $(ROOT_SFS)"
@@ -491,11 +493,37 @@ test-security:
 		-nic none -device e1000 > /tmp/qemu_test_security.txt 2>&1 || true
 	@grep -a 'syscall_bad_fd\|syscall_null_buf\|user_ptr_checks\|file_permissions\|process_memory_isolation\|stack_canary\|vfs_fd_mode_enforcement\|Results:' /tmp/qemu_test_security.txt || true
 
-.PHONY: rootfs iso
+.PHONY: rootfs iso iso-bios iso-diag
+
+$(BUILD_DIR)/kernel/diagnostic_console.o: $(SRC_DIR)/kernel/diagnostic_font.inc
+
+$(BUILD_DIR)/diag/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S
+	@mkdir -p $(@D)
+	$(AS) $(ASFLAGS) -DOPERTUR_DIAG_BOOT -c $< -o $@
+
+DIAG_LINK_OBJS = $(filter-out $(BUILD_DIR)/boot/multiboot_head.o,$(LINK_OBJS)) $(BUILD_DIR)/diag/multiboot_head.o
+
+$(BUILD_DIR)/kernel-diag.elf: $(DIAG_LINK_OBJS) linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(DIAG_LINK_OBJS) $(LIBGCC)
+
+iso-diag: $(BUILD_DIR)/kernel-diag.elf
+	python3 tools/mk_diag_iso.py $< opertur-uefi-diag.iso boot/grub-diag.cfg
 rootfs: $(ROOT_SFS)
 
-iso: $(KERNEL_ELF) $(ROOT_SFS)
-	python3 tools/mk_bios_iso.py $(KERNEL_ELF) $(ROOT_SFS) opertur.iso boot/grub.cfg
+$(BUILD_DIR)/uefi/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S
+	@mkdir -p $(@D)
+	$(AS) $(ASFLAGS) -DOPERTUR_UEFI_FB -c $< -o $@
+
+UEFI_LINK_OBJS = $(filter-out $(BUILD_DIR)/boot/multiboot_head.o,$(LINK_OBJS)) $(BUILD_DIR)/uefi/multiboot_head.o
+
+$(BUILD_DIR)/kernel-uefi.elf: $(UEFI_LINK_OBJS) linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(UEFI_LINK_OBJS) $(LIBGCC)
+
+iso: $(KERNEL_ELF) $(ROOT_SFS) $(BUILD_DIR)/kernel-uefi.elf
+	python3 tools/mk_bios_iso.py $(KERNEL_ELF) $(ROOT_SFS) opertur.iso boot/grub.cfg --uefi-kernel $(BUILD_DIR)/kernel-uefi.elf
+
+iso-bios: $(KERNEL_ELF) $(ROOT_SFS)
+	python3 tools/mk_bios_iso.py $(KERNEL_ELF) $(ROOT_SFS) opertur-bios.iso boot/grub.cfg --bios-only
 
 test-all:
 	$(MAKE) clean >/dev/null 2>&1
@@ -509,3 +537,18 @@ test-all:
 test-net-2qemu: all
 	@QEMU="$(QEMU)" chmod +x test-2qemu.sh; \
 	 QEMU="$(QEMU)" ./test-2qemu.sh
+
+.PHONY: efi-diag
+EFI_CC ?= clang
+efi-diag: $(BUILD_DIR)/opertur-diag-unsigned.efi
+
+$(BUILD_DIR)/opertur-diag-unsigned.efi: $(BUILD_DIR)/kernel-diag.elf $(SRC_DIR)/efi/diag_efi.c $(SRC_DIR)/efi/diag_efi.h
+	printf '.section .rdata,"dr"\n.globl payload_begin,payload_end\npayload_begin:\n.incbin "$<"\npayload_end:\n' > $(BUILD_DIR)/efi-payload.S
+	$(EFI_CC) -target x86_64-w64-windows-gnu -c $(BUILD_DIR)/efi-payload.S -o $(BUILD_DIR)/efi-payload.obj
+	$(EFI_CC) -target x86_64-w64-windows-gnu -Os -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -fshort-wchar -Wall -Wextra -Werror -DEFI_BRIDGE=0x$$(nm $< | awk '$$3=="opertur_efi_entry" {print $$1}')ULL -c $(SRC_DIR)/efi/diag_efi.c -o $(BUILD_DIR)/efi-loader.obj
+	$(LD) -mi386pep --subsystem 10 --enable-reloc-section --image-base 0 -e efi_main -o $@ $(BUILD_DIR)/efi-loader.obj $(BUILD_DIR)/efi-payload.obj
+
+.PHONY: iso-diag-secure
+iso-diag-secure: $(BUILD_DIR)/opertur-diag-unsigned.efi
+	@test -n "$(SIGN_CERT)" && test -n "$(SIGN_KEY)" || { echo "Set SIGN_CERT and SIGN_KEY to the owner-controlled PEM signing credentials"; exit 1; }
+	python3 tools/mk_secure_diag_iso.py $< opertur-uefi-diag-secure.iso --certificate "$(SIGN_CERT)" --key "$(SIGN_KEY)"

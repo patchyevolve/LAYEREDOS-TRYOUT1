@@ -82,9 +82,10 @@ int udp_sendto(int af, const void* dst_ip, uint16_t dst_port,
         e = ipv4_send(dst, 17, buf, total);
     } else {
         uint8_t my_ip[16];
-        ndp_make_lladdr(nic.mac, my_ip);
+        ipv6_pick_source((const uint8_t*)dst_ip, my_ip);
         hdr->checksum = udp_checksum_v6(buf, total, my_ip,
                                          (const uint8_t*)dst_ip);
+        if (!hdr->checksum) hdr->checksum = 0xffff;
         e = ipv6_send((const uint8_t*)dst_ip, 17, buf, total);
     }
 

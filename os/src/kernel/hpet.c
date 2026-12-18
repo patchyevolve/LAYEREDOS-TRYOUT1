@@ -1,4 +1,5 @@
 #include "hpet.h"
+#include "acpi.h"
 #include "hal.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -11,28 +12,13 @@ static volatile uint64_t* hpet_regs = NULL;
 static uint64_t hpet_period_fs = 0; /* period in femtoseconds */
 
 /* Map a physical address into the kernel's virtual address space */
-#define HPET_VADDR 0xFFFFFFFFFFFFF000ULL
+#define HPET_VADDR 0xFFFFFF1000002000ULL
 
-static volatile uint64_t* hpet_map_mmio(uint64_t phys, size_t size) {
-    if (hal_is_qemu_tcg()) {
-        kprintf("[HPET] QEMU TCG detected — skipping MMIO mapping (softmmu cache workaround), using PIT\n");
+static volatile uint64_t* hpet_map_mmio(uint64_t phys) {
+    uint64_t flags = PAGE_PRESENT | PAGE_WRITE | PAGE_NX | (1ULL << 3) | (1ULL << 4);
+    if (vmm_map_page(vmm_get_kernel_pml4(), HPET_VADDR, phys, flags) != ERR_OK)
         return NULL;
-    }
-
-    uint64_t va = HPET_VADDR;
-    size_t num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-
-    for (size_t i = 0; i < num_pages; i++) {
-        uint64_t pa = phys + i * PAGE_SIZE;
-        uint64_t vaddr = va + i * PAGE_SIZE;
-        err_t err = vmm_map_page(vmm_get_kernel_pml4(), vaddr, pa,
-                                 PAGE_PRESENT | PAGE_WRITE | PAGE_NX);
-        if (err != ERR_OK) {
-            kprintf("[HPET] Failed to map MMIO at %llx\n", pa);
-            return NULL;
-        }
-    }
-    return (volatile uint64_t*)va;
+    return (volatile uint64_t*)HPET_VADDR;
 }
 
 static inline uint64_t hpet_read(unsigned off) {
@@ -48,45 +34,45 @@ static inline uint32_t hpet_read32(unsigned off) {
 }
 
 err_t hpet_init(void) {
-    /* Map the HPET MMIO region */
-    hpet_regs = hpet_map_mmio(HPET_MMIO_BASE, HPET_MMIO_SIZE);
-    if (!hpet_regs) {
-        return ERR_FAULT;
-    }
+    uint64_t address = acpi_hpet_address();
+    if (!address) return ERR_NOENT;
+    hpet_regs = hpet_map_mmio(address);
+    if (!hpet_regs) return ERR_FAULT;
 
-    /* Read capabilities */
     uint64_t cap = hpet_read(HPET_GEN_CAP);
-    if (cap == 0 || cap == 0xFFFFFFFFFFFFFFFFULL) {
-        kprintf("[HPET] No HPET found at %llx (cap=%llx)\n",
-                (uint64_t)HPET_MMIO_BASE, cap);
-        hpet_regs = NULL;
-        return ERR_NOENT;
+    uint64_t period = HPET_CAP_GET_PERIOD(cap);
+    /* A 32-bit counter needs wrap extension before it can be monotonic. */
+    if (cap == ~0ULL || !(cap & HPET_CAP_WIDTH) || !period || period > 100000000ULL)
+        goto unavailable;
+
+    uint64_t conf = hpet_read(HPET_GEN_CONF);
+    hpet_write(HPET_GEN_CONF, conf & ~(HPET_CONF_ENABLE | HPET_CONF_LEG_RT));
+    unsigned timers = ((cap & HPET_CAP_NUM_TIMERS) >> 8) + 1;
+    for (unsigned n = 0; n < timers; ++n) {
+        unsigned offset = HPET_T0_CONF + 0x20 * n;
+        /* Own the main counter only. No timer comparator may inject IRQs. */
+        hpet_write(offset, hpet_read(offset) & ~((1ULL << 2) | (1ULL << 14)));
     }
-
-    hpet_is_64bit = (cap & HPET_CAP_WIDTH) ? 1 : 0;
-
-    /* Get period in femtoseconds */
-    hpet_period_fs = HPET_CAP_GET_PERIOD(cap);
-    if (hpet_period_fs == 0) {
-        kprintf("[HPET] Invalid period (0)\n");
-        return ERR_FAULT;
-    }
-
-    /* Calculate frequency: 1e15 fs/sec / period_fs = Hz */
-    hpet_hz = 1000000000000000ULL / hpet_period_fs;
-
-    /* Number of timers */
-    int num_timers = ((cap & HPET_CAP_NUM_TIMERS) >> 8) + 1;
-    int legacy_route = (cap & HPET_CAP_LEG_ROUTE) ? 1 : 0;
-
-    kprintf("[HPET] Detected: %d timers, %d-bit, period=%llu fs (%llu Hz), leg_route=%d\n",
-            num_timers, hpet_is_64bit ? 64 : 32, hpet_period_fs, hpet_hz, legacy_route);
-
-    /* Reset counter */
     hpet_write(HPET_MAIN_CNT, 0);
-
-    hpet_present = 1;
-    return ERR_OK;
+    hpet_write(HPET_GEN_CONF, (conf & ~HPET_CONF_LEG_RT) | HPET_CONF_ENABLE);
+    uint64_t start = hpet_read(HPET_MAIN_CNT);
+    for (unsigned polls = 0; polls < 100000; ++polls) {
+        if (hpet_read(HPET_MAIN_CNT) > start) {
+            hpet_is_64bit = 1;
+            hpet_period_fs = period;
+            hpet_hz = 1000000000000000ULL / period;
+            hpet_present = 1;
+            kprintf("[HPET] ACPI MMIO %llx: 64-bit counter advancing at %llu Hz; interrupt routes unchanged\n",
+                    address, hpet_hz);
+            return ERR_OK;
+        }
+        asm volatile("pause");
+    }
+    hpet_write(HPET_GEN_CONF, conf & ~(HPET_CONF_ENABLE | HPET_CONF_LEG_RT));
+unavailable:
+    vmm_unmap_page(vmm_get_kernel_pml4(), HPET_VADDR);
+    hpet_regs = NULL;
+    return ERR_IO;
 }
 
 void hpet_enable(void) {
@@ -128,36 +114,8 @@ uint64_t hpet_ns(void) {
     return (uint64_t)ns;
 }
 
+/* Older boot callers split probe and activation. The probe has confirmed
+ * the counter runs; this is idempotent and never enables comparator IRQs. */
 void hpet_timer_init(void) {
-    if (!hpet_present) return;
-
-    kprintf("[HPET] Configuring timer 0 for periodic mode\n");
-
-    /* Disable HPET while configuring */
-    hpet_disable();
-
-    /* Configure timer 0:
-     * - Periodic mode (bit 0 = 1)
-     * - Interrupt enable (bit 2, but we'll use polling for now)
-     * - 32-bit mode (clear bit 8 to use 32-bit comparator) */
-    uint64_t t0conf = HPET_TN_TYPE; /* periodic */
-
-    /* Route to IRQ 2 (PIT's IRQ, legacy replacement) */
-    if (hpet_read(HPET_GEN_CAP) & HPET_CAP_LEG_ROUTE) {
-        t0conf |= HPET_TN_INT_ENB;
-    }
-
-    hpet_write(HPET_T0_CONF, t0conf);
-
-    /* Set comparator for ~1ms interval (hz/1000 ticks) */
-    uint64_t cmp = hpet_hz / 1000;
-    if (!(hpet_read(HPET_T0_CONF) & HPET_TN_SIZE_CAP)) cmp &= 0xFFFFFFFFULL;
-    hpet_write(HPET_T0_COMP, cmp);
-    hpet_write(HPET_T0_CONF, t0conf | HPET_TN_VAL_SET);
-
-    /* Reset and enable counter */
-    hpet_write(HPET_MAIN_CNT, 0);
     hpet_enable();
-
-    kprintf("[HPET] Timer initialized at %llu Hz, comparator=%llu\n", hpet_hz, cmp);
 }

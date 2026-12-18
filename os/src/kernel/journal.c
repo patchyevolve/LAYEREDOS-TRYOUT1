@@ -195,8 +195,10 @@ err_t journal_log(block_dev_t* bdev, uint32_t start, uint32_t seq, uint32_t bloc
     if (e) return e;
 
     /* Barrier: flush both journal entry slots before updating JSB */
-    block_flush(bdev, JENT_BLOCK(start, slot), 1);
-    block_flush(bdev, JENT_BLOCK(start, jent_next(slot)), 1);
+    e = block_flush(bdev, JENT_BLOCK(start, slot), 1);
+    if (e) return e;
+    e = block_flush(bdev, JENT_BLOCK(start, jent_next(slot)), 1);
+    if (e) return e;
 
     jsb.tail = (uint32_t)jent_next(jent_next((int)jsb.tail));
     jsb.checksum = 0;
@@ -224,7 +226,8 @@ err_t journal_commit(block_dev_t* bdev, uint32_t start, uint32_t seq) {
     if (e) return e;
 
     /* Barrier: ensure commit entry is on storage before JSB update */
-    block_flush(bdev, JENT_BLOCK(start, slot), 1);
+    e = block_flush(bdev, JENT_BLOCK(start, slot), 1);
+    if (e) return e;
 
     jsb.tail = (uint32_t)jent_next((int)jsb.tail);
     jsb.seq = seq + 1;
@@ -281,7 +284,8 @@ err_t journal_checkpoint(block_dev_t* bdev, uint32_t start) {
             if (e) return e;
             e = bdev->write(bdev, de->block, 1, dblk);
             if (e) return e;
-            block_flush(bdev, de->block, 1);
+            e = block_flush(bdev, de->block, 1);
+            if (e) return e;
             scan = (uint32_t)jent_next(jent_next((int)scan));
         } else {
             scan = (uint32_t)jent_next((int)scan);

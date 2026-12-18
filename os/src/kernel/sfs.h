@@ -6,7 +6,9 @@
 #include "block.h"
 #include "sync.h"
 
-#define SFS_MAGIC        0x53465301
+#define SFS_MAGIC_V1     0x53465301
+#define SFS_MAGIC        0x53465302
+#define SFS_VALID_MAGIC(m) ((m) == SFS_MAGIC || (m) == SFS_MAGIC_V1)
 #define SFS_BLOCK_SIZE   512
 #define SFS_MAX_INODES   1024
 #define SFS_NAME_MAX     64
@@ -27,6 +29,8 @@
 #define SFS_INDIRECT_START    SFS_DIRECT_BLOCKS
 #define SFS_DINDIRECT_START   (SFS_INDIRECT_START + SFS_INDIRECT_PTRS)
 #define SFS_TINDIRECT_START   (SFS_DINDIRECT_START + SFS_DINDIRECT_PTRS)
+
+#define SFS_MAX_BLOCKS(m) (SFS_TINDIRECT_START + ((m) == SFS_MAGIC ? SFS_TINDIRECT_PTRS : 0))
 
 typedef struct sfs_superblock {
     uint32_t magic;
@@ -67,12 +71,14 @@ typedef struct sfs_fs {
     vfs_fs_t      vfs_fs;
     vfs_node_t    root_node;
     mutex_t       bmap_lock;
+    mutex_t       append_lock;
+    uint32_t      data_alloc_hint; /* All earlier data bits were full or allocated. */
     spinlock_t    fs_lock;
     uint32_t      journal_start;
     int           journal_seq;
     int           journal_active;
     int           journal_nest;
-    uint8_t*      block_owner;      // runtime block tracker (idx=block-data_start, 0=free, 1=claimed)
+    uint8_t*      block_owner;      /* runtime bitmap, indexed from data_start */
     uint32_t      block_owner_count;
 } sfs_fs_t;
 

@@ -38,7 +38,7 @@
 - [ ] **`tcp_sock_close` + `sock_unregister` before `socket_release`**: Otherwise `net_sockets[fd]` is a dangling pointer and a subsequent `sys_sendto` to the same fd crashes.
 
 ## APIC / SMP Invariants
-- [ ] **APIC MMIO mapped before any APIC register write**: `apic_init()` maps `apic_mmio` at `0xFFFFFFFFFFFFE000`. Without this, `apic_write()` and `apic_read()` are no-ops.
+- [ ] **APIC MMIO mapped before any APIC register write**: `apic_init()` maps `apic_mmio` at `0xFFFFFF1000000000`. Without this, `apic_write()` and `apic_read()` are no-ops.
 - [ ] **x2APIC vs xAPIC path**: On TCG, x2APIC is NOT enabled (MSR bit 10=0), so all accesses go through MMIO. On bare metal/KVM, x2APIC may be enabled and uses MSRs. `smp_cpu_id()` handles both.
 - [ ] **IPI delivery requires APIC enabled on target**: If the target CPU's APIC is disabled (SVR not written), IPIs are lost. `apic_enable()` must be called on every CPU.
 - [ ] **`smp_cpu_id()` must return unique values**: The APIC ID → CPU index mapping in `cpu_info[]` must be one-to-one. Two CPUs with the same ID alias onto one `per_cpu_data[]` entry, corrupting the scheduler.

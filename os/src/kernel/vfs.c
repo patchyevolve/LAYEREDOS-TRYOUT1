@@ -3,6 +3,8 @@
 #include "security.h"
 #include "hal.h"
 #include "process.h"
+#include "eventbus.h"
+#include "service_event.h"
 #include "sched.h"
 #include "sync.h"
 #include "kmalloc.h"
@@ -23,6 +25,8 @@ static dentry_entry_t dentry_cache[DENTRY_CACHE_SIZE];
 static int dentry_cache_age = 0;
 static int dentry_cache_count = 0;
 spinlock_t vfs_global_lock;
+static mutex_t vfs_create_lock;
+static spinlock_t dentry_lock;
 
 vfs_fd_t* vfs_get_fd_table(void) {
     if (current_thread && current_thread->proc)
@@ -63,6 +67,8 @@ static vfs_fs_t* vfs_fs_for_path(const char* path) {
 
 err_t vfs_init(void) {
     spinlock_init(&vfs_global_lock, "vfs_global_lock");
+    mutex_init(&vfs_create_lock);
+    spinlock_init(&dentry_lock, "vfs_dentry");
     kmemset(&root_node, 0, sizeof(root_node));
     kstrncpy(root_node.name, "/", VFS_MAX_NAME - 1);
     root_node.flags = 1;
@@ -117,22 +123,44 @@ static uint32_t dentry_hash(const char* name, int len) {
     return h;
 }
 
+static void discard_dirent(vfs_node_t* dir, vfs_node_t* child) {
+    if (!child || dir->fs->ops->readdir_borrowed) return;
+    if (child->destructor) child->destructor(child->private_data);
+    kfree(child);
+}
+
+static void dentry_clear(void) {
+    cpu_flags_t flags;
+    spinlock_acquire(&dentry_lock, &flags);
+    kmemset(dentry_cache, 0, sizeof(dentry_cache));
+    dentry_cache_count = 0;
+    dentry_cache_age = 0;
+    spinlock_release(&dentry_lock, flags);
+}
+
 static vfs_node_t* dentry_lookup(vfs_node_t* parent, const char* name, int len) {
     uint32_t h = dentry_hash(name, len);
+    cpu_flags_t flags;
+    spinlock_acquire(&dentry_lock, &flags);
     for (int i = 0; i < DENTRY_CACHE_SIZE; i++) {
         dentry_entry_t* e = &dentry_cache[i];
         if (e->child && e->parent == parent && e->name_hash == h) {
             if (kstrncmp(e->child->name, name, (size_t)len) == 0 &&
                 e->child->name[len] == '\0') {
                 e->age = ++dentry_cache_age;
-                return e->child;
+                vfs_node_t* hit = e->child;
+                spinlock_release(&dentry_lock, flags);
+                return hit;
             }
         }
     }
+    spinlock_release(&dentry_lock, flags);
     return NULL;
 }
 
 static void dentry_add(vfs_node_t* parent, vfs_node_t* child) {
+    cpu_flags_t flags;
+    spinlock_acquire(&dentry_lock, &flags);
     int slot = dentry_cache_count < DENTRY_CACHE_SIZE
                ? dentry_cache_count++
                : 0;
@@ -149,6 +177,7 @@ static void dentry_add(vfs_node_t* parent, vfs_node_t* child) {
     dentry_cache[slot].name_hash = dentry_hash(child->name, kstrlen(child->name));
     dentry_cache[slot].child     = child;
     dentry_cache[slot].age       = ++dentry_cache_age;
+    spinlock_release(&dentry_lock, flags);
 }
 
 
@@ -218,6 +247,7 @@ static vfs_node_t* vfs_find_flags(const char* path, int follow) {
                             dentry_add(cur, child);
                             break;
                         }
+                        discard_dirent(cur, child);
                         idx++;
                     }
                 }
@@ -402,8 +432,12 @@ int vfs_access_check(vfs_node_t* node, int want_write) {
 }
 
 int vfs_open(const char* path, int flags) {
-    /* Handle O_CREAT: create file if it doesn't exist */
-    if (flags & O_CREAT) {
+    /* Exclusive create rejects an existing leaf, even if it is a symlink. */
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        if (vfs_find_nofollow(path)) return ERR_EXIST;
+        if (vfs_create(path, 0) < 0)
+            return vfs_find_nofollow(path) ? ERR_EXIST : ERR_NOENT;
+    } else if (flags & O_CREAT) {
         vfs_stat_t st;
         if (vfs_stat(path, &st) != 0) {
             int cr = vfs_create(path, 0);
@@ -474,23 +508,53 @@ int vfs_close(int fd) {
     vfs_get_fd_table()[fd].used = 0;
     spinlock_release(&vfs_global_lock, _sf);
 
-    /* Notify the file system that the fd is being closed (signals EOF etc.).
-     * This is called on EVERY close, not just the last reference, so pipe
-     * can set write_closed/read_closed even when a child process drops
-     * its inherited copy.  The node itself is only freed on last ref.
-     */
+    /* Optional per-descriptor close; shared endpoint lifetime belongs
+     * to the last-reference destructor. */
     if (node->fs && node->fs->ops && node->fs->ops->close)
         node->fs->ops->close(node);
 
-    if (__sync_fetch_and_sub(&node->refcount, 1) == 1) {
-        if (node->dynamic) {
-            if (node->destructor)
-                node->destructor(node->private_data);
-            kfree(node);
+    vfs_put_node(node);
+    return 0;
+}
+
+void vfs_put_node(vfs_node_t* node) {
+    if (node && __sync_fetch_and_sub(&node->refcount, 1) == 1 && node->dynamic) {
+        if (node->destructor) node->destructor(node->private_data);
+        kfree(node);
+    }
+}
+
+int vfs_dir_name_at(int fd, uint32_t index, char name[OP_DIR_NAME_CAP]) {
+    cpu_flags_t flags;
+    spinlock_acquire(&vfs_global_lock, &flags);
+    vfs_fd_t* table = vfs_get_fd_table();
+    if (fd < 0 || fd >= VFS_MAX_FDS || !table[fd].used ||
+        (table[fd].flags & 3) == O_WRONLY || !table[fd].node) {
+        spinlock_release(&vfs_global_lock, flags);
+        return ERR_BADFD;
+    }
+    vfs_node_t* dir = table[fd].node;
+    __sync_fetch_and_add(&dir->refcount, 1);
+    spinlock_release(&vfs_global_lock, flags);
+    int ret = ERR_NOSYS;
+    if (!(dir->flags & OP_FILE_DIRECTORY)) {
+        ret = ERR_INVAL;
+    } else if (dir->fs && dir->fs->ops && dir->fs->ops->readdir) {
+        vfs_node_t* entry = NULL;
+        ret = dir->fs->ops->readdir(dir, index, &entry);
+        if (ret == ERR_NOENT) {
+            ret = 0;
+        } else if (!ret && entry) {
+            kstrncpy(name, entry->name, OP_DIR_NAME_CAP - 1);
+            name[OP_DIR_NAME_CAP - 1] = 0;
+            discard_dirent(dir, entry);
+            ret = 1;
+        } else if (!ret) {
+            ret = ERR_IO;
         }
     }
-
-    return 0;
+    vfs_put_node(dir);
+    return ret;
 }
 
 int64_t vfs_read(int fd, void* buf, uint64_t count) {
@@ -541,14 +605,17 @@ int64_t vfs_write(int fd, const void* buf, uint64_t count) {
 
     vfs_node_t* node = f->node;
     uint64_t cur_offset = f->offset;
-    if (f->flags & O_APPEND) {
+    int append = f->flags & O_APPEND;
+    if (append) {
         cur_offset = node->size;
         f->offset = cur_offset;
     }
     spinlock_release(&vfs_global_lock, _sf);
 
     if (node->fs && node->fs->ops && node->fs->ops->write) {
-        int64_t ret = node->fs->ops->write(node, buf, count, cur_offset);
+        int64_t ret = append && node->fs->ops->append ?
+            node->fs->ops->append(node, buf, count, &cur_offset) :
+            node->fs->ops->write(node, buf, count, cur_offset);
         if (ret > 0) {
             spinlock_acquire(&vfs_global_lock, &_sf);
             f->offset = cur_offset + ret;
@@ -582,6 +649,21 @@ int64_t vfs_lseek(int fd, int64_t offset, int whence) {
     return result;
 }
 
+static uint64_t path_fingerprint(const char* path) {
+    if (!path) return 0;
+    uint64_t value = 14695981039346656037ULL;
+    while (*path) {
+        value ^= (unsigned char)*path++;
+        value *= 1099511628211ULL;
+    }
+    return value;
+}
+
+static void publish_name_change(unsigned action, const char* source, const char* destination) {
+    eventbus_publish_activity(OP_EVENT_FS_NAME, action, process_get_current_pid(),
+                              path_fingerprint(source), path_fingerprint(destination));
+}
+
 int vfs_create(const char* path, int is_dir) {
     if (!path) return -1;
 
@@ -611,10 +693,15 @@ int vfs_create(const char* path, int is_dir) {
         name = path;
     }
 
-    if (!parent) return -1;
+    if (!parent || vfs_access_check(parent, 1) != 0) return -1;
     if (kstrlen(name) >= VFS_MAX_NAME) return -1;
-    if (parent->fs && parent->fs->ops && parent->fs->ops->create)
-        return parent->fs->ops->create(parent, name, is_dir);
+    if (parent->fs && parent->fs->ops && parent->fs->ops->create) {
+        if (mutex_lock(&vfs_create_lock, (uint64_t)-1) != ERR_OK) return -1;
+        int ret = parent->fs->ops->create(parent, name, is_dir);
+        mutex_unlock(&vfs_create_lock);
+        if (ret >= 0) publish_name_change(is_dir ? OP_FS_MKDIR : OP_FS_CREATE, path, NULL);
+        return ret;
+    }
     return -1;
 }
 
@@ -643,6 +730,10 @@ int vfs_ftruncate(int fd, uint64_t size) {
     if (fd < 0 || fd >= VFS_MAX_FDS || !vfs_get_fd_table()[fd].used) {
         spinlock_release(&vfs_global_lock, _sf);
         return -1;
+    }
+    if ((vfs_get_fd_table()[fd].flags & 3) == O_RDONLY) {
+        spinlock_release(&vfs_global_lock, _sf);
+        return ERR_PERM;
     }
     vfs_node_t* node = vfs_get_fd_table()[fd].node;
     spinlock_release(&vfs_global_lock, _sf);
@@ -674,6 +765,13 @@ int vfs_chmod(const char* path, uint32_t mode) {
     if (!path) return -1;
     vfs_node_t* node = vfs_find(path);
     if (!node) return -1;
+    process_t* proc = current_thread ? current_thread->proc : NULL;
+    if (proc && proc->euid != 0) {
+        vfs_stat_t st;
+        if (!node->fs || !node->fs->ops || !node->fs->ops->stat ||
+            node->fs->ops->stat(node, &st) || proc->euid != st.uid)
+            return ERR_PERM;
+    }
     if (node->fs && node->fs->ops && node->fs->ops->chmod)
         return node->fs->ops->chmod(node, mode);
     return -1;
@@ -726,9 +824,15 @@ int vfs_unlink(const char* path) {
         name = path;
     }
 
-    if (!parent) return -1;
-    if (parent->fs && parent->fs->ops && parent->fs->ops->unlink)
-        return parent->fs->ops->unlink(parent, name);
+    if (!parent || vfs_access_check(parent, 1) != 0) return -1;
+    if (parent->fs && parent->fs->ops && parent->fs->ops->unlink) {
+        if (mutex_lock(&vfs_create_lock, (uint64_t)-1) != ERR_OK) return -1;
+        int ret = parent->fs->ops->unlink(parent, name);
+        if (ret >= 0) dentry_clear();
+        mutex_unlock(&vfs_create_lock);
+        if (ret >= 0) publish_name_change(OP_FS_REMOVE, path, NULL);
+        return ret;
+    }
     return -1;
 }
 
@@ -765,20 +869,37 @@ int vfs_rename(const char* oldpath, const char* newpath) {
     const char* new_name;
     if (split_path(oldpath, &old_parent, &old_name) < 0) return -1;
     if (split_path(newpath, &new_parent, &new_name) < 0) return -1;
-    if (old_parent->fs && old_parent->fs->ops && old_parent->fs->ops->rename)
-        return old_parent->fs->ops->rename(old_parent, old_name, new_parent, new_name);
+    if (old_parent->fs != new_parent->fs || vfs_access_check(old_parent, 1) ||
+        vfs_access_check(new_parent, 1))
+        return ERR_PERM;
+    if (old_parent->fs && old_parent->fs->ops && old_parent->fs->ops->rename) {
+        if (mutex_lock(&vfs_create_lock, (uint64_t)-1) != ERR_OK) return ERR_BUSY;
+        int ret = old_parent->fs->ops->rename(old_parent, old_name, new_parent, new_name);
+        if (ret >= 0) dentry_clear();
+        mutex_unlock(&vfs_create_lock);
+        if (ret >= 0) publish_name_change(OP_FS_RENAME, oldpath, newpath);
+        return ret;
+    }
     return -1;
 }
 
 int vfs_link(const char* target, const char* linkpath) {
     if (!target || !linkpath) return -1;
     vfs_node_t* target_node = vfs_find(target);
-    if (!target_node) return -1;
+    if (!target_node || (target_node->flags & 1)) return -1;
     vfs_node_t* parent;
     const char* name;
     if (split_path(linkpath, &parent, &name) < 0) return -1;
-    if (parent->fs && parent->fs->ops && parent->fs->ops->link)
-        return parent->fs->ops->link(parent, name, target_node);
+    if (parent->fs != target_node->fs || vfs_access_check(parent, 1) != 0)
+        return ERR_PERM;
+    if (parent->fs && parent->fs->ops && parent->fs->ops->link) {
+        if (mutex_lock(&vfs_create_lock, (uint64_t)-1) != ERR_OK) return ERR_BUSY;
+        int ret = parent->fs->ops->link(parent, name, target_node);
+        if (ret >= 0) dentry_clear();
+        mutex_unlock(&vfs_create_lock);
+        if (ret >= 0) publish_name_change(OP_FS_LINK, target, linkpath);
+        return ret;
+    }
     return -1;
 }
 
@@ -787,8 +908,12 @@ int vfs_symlink(const char* target, const char* linkpath) {
     vfs_node_t* parent;
     const char* name;
     if (split_path(linkpath, &parent, &name) < 0) return -1;
-    if (parent->fs && parent->fs->ops && parent->fs->ops->symlink)
-        return parent->fs->ops->symlink(parent, name, target);
+    if (vfs_access_check(parent, 1) != 0) return ERR_PERM;
+    if (parent->fs && parent->fs->ops && parent->fs->ops->symlink) {
+        int ret = parent->fs->ops->symlink(parent, name, target);
+        if (ret >= 0) publish_name_change(OP_FS_SYMLINK, NULL, linkpath);
+        return ret;
+    }
     return -1;
 }
 

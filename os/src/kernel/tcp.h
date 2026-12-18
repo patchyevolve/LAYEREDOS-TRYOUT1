@@ -6,8 +6,11 @@
 
 #define TCP_HDR_LEN  20
 #define TCP_MSS      1460
-#define TCP_MAX_CONN 16
+/* Retain normal TIME_WAIT while a fetch-heavy client completes multiple
+ * short TLS connections. A namespace still has a bounded connection table. */
+#define TCP_MAX_CONN 64
 #define TCP_WINDOW   65535
+#define TCP_RECV_CAP (4 * TCP_MSS)
 
 /* TCP queue lengths for accept */
 #define TCP_BACKLOG  8
@@ -68,7 +71,7 @@ typedef struct tcp_conn {
 
     /* Blocking recv support (recv_buf holds a copy to avoid use-after-return) */
     volatile int recv_done;
-    uint8_t recv_buf[TCP_MSS];
+    uint8_t recv_buf[TCP_RECV_CAP];
     uint32_t recv_len;
 
     /* Accept queue for listening sockets */

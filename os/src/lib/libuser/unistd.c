@@ -1,3 +1,9 @@
+#include <timerfd.h>
+#include <eventfd.h>
+#include <file_info.h>
+#include <child_event.h>
+#include <service_event.h>
+#include <service_group.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/socket.h>
@@ -34,6 +40,18 @@ pid_t fork(void) {
     return (pid_t)ret;
 }
 
+pid_t service_fork(void) {
+    long ret = __syscall0(SYS_SERVICE_FORK);
+    if (ret < 0) { errno = (int)-ret; return -1; }
+    return (pid_t)ret;
+}
+
+int service_group(pid_t leader, unsigned operation) {
+    long ret = __syscall2(SYS_SERVICE_GROUP, leader, operation);
+    if (ret < 0) { errno = (int)-ret; return -1; }
+    return (int)ret;
+}
+
 pid_t getpid(void) {
     return (pid_t)__syscall0(SYS_GETPID);
 }
@@ -43,8 +61,7 @@ pid_t getppid(void) {
 }
 
 int execve(const char* path, char* const argv[], char* const envp[]) {
-    (void)argv; (void)envp;
-    long ret = __syscall1(SYS_EXECVE, (long)path);
+    long ret = __syscall3(SYS_EXECVE_ARGS, (long)path, (long)argv, (long)envp);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return 0;
 }
@@ -263,25 +280,6 @@ int fcntl(int fd, int cmd, long arg) {
     return (int)ret;
 }
 
-/* ---- Signal handling ---- */
-
-int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact) {
-    long ret = __syscall3(SYS_SIGACTION, sig, (long)act, (long)oldact);
-    if (ret < 0) { errno = (int)(-ret); return -1; }
-    return 0;
-}
-
-void (*signal(int sig, void (*handler)(int)))(int) {
-    struct sigaction new_act;
-    struct sigaction old_act;
-    new_act.sa_handler = handler;
-    new_act.sa_flags = 0;
-    new_act.sa_restorer = 0;
-    if (sigaction(sig, &new_act, &old_act) < 0)
-        return SIG_ERR;
-    return old_act.sa_handler;
-}
-
 /* ---- Threading ---- */
 
 pid_t clone(int (*fn)(void*), void* stack, int flags, void* arg) {
@@ -458,6 +456,12 @@ int uname(struct utsname* buf) {
     return (int)ret;
 }
 
+int fsync(int fd) {
+    long ret = __syscall1(SYS_FSYNC, fd);
+    if (ret < 0) { errno = (int)-ret; return -1; }
+    return 0;
+}
+
 void sync(void) {
     __syscall0(SYS_SYNC);
 }
@@ -512,5 +516,78 @@ int shm_open(const char* name, int oflag, mode_t mode) {
 int shm_unlink(const char* name) {
     long ret = __syscall1(SYS_SHM_UNLINK, (long)name);
     if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int child_event_next(uint64_t after, struct child_event *out) {
+    long ret = __syscall2(SYS_CHILD_EVENT_NEXT, (long)after, (long)out);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int console_claim(void) {
+    long ret = __syscall0(SYS_CONSOLE_CLAIM);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return 0;
+}
+
+int service_event_open(unsigned mask, unsigned flags) {
+    long ret = __syscall2(SYS_SERVICE_EVENT_OPEN, mask, flags);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int system_exit_next(uint64_t after, struct child_event *out) {
+    long ret = __syscall2(SYS_SYSTEM_EXIT_NEXT, (long)after, (long)out);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int unlink(const char* path) {
+    long ret = __syscall1(SYS_UNLINK, (long)path);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+
+int file_lstat(const char* path, vfs_stat_t* out) {
+    long ret = __syscall2(SYS_LSTAT, (long)path, (long)out);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int eventfd(unsigned int initial, int flags) {
+    long ret = __syscall2(SYS_EVENTFD, initial, flags);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int timerfd_create(int clockid, int flags) {
+    long ret = __syscall2(SYS_TIMERFD_CREATE, clockid, flags);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int timerfd_settime(int fd, int flags, const struct itimerspec* value, struct itimerspec* old) {
+    long ret = __syscall5(SYS_TIMERFD_SETTIME, fd, flags, (long)value, (long)old, 0);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int timerfd_gettime(int fd, struct itimerspec* value) {
+    long ret = __syscall2(SYS_TIMERFD_GETTIME, fd, (long)value);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int dir_name_at(int fd, unsigned index, char name[OP_DIR_NAME_CAP]) {
+    long ret = __syscall3(SYS_DIR_NAME_AT, fd, index, (long)name);
+    if (ret < 0) { errno = (int)-ret; return -1; }
+    return (int)ret;
+}
+
+int console_foreground(int pid) {
+    long ret = __syscall1(SYS_CONSOLE_FOREGROUND, pid);
+    if (ret < 0) { errno = (int)-ret; return -1; }
     return (int)ret;
 }

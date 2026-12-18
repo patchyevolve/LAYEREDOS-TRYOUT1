@@ -16,6 +16,10 @@ switch_context:
     movq (%rsi), %rsi
     movq (%rsi), %rsp
 
+    /* Publish only after saving the old RSP and leaving the old stack.
+     * Aligned x86 stores publish in order; queue takers load with acquire. */
+    movl $0, 8(%rdi)
+
     popq %rbp
     popq %rbx
     popq %r12
@@ -27,6 +31,8 @@ switch_context:
 .global thread_trampoline
 .type thread_trampoline, @function
 thread_trampoline:
+    /* RSP already belongs to this thread, not the AP bootstrap stack. */
+    sti
     /* r14 = arg, r15 = func — set by thread_create stack layout */
     testq %r15, %r15
     jz .Lnull_func_panic

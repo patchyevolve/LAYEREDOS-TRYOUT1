@@ -89,7 +89,20 @@ every switch.
 ## `process_find(pid)`
 
 Linear scan of `process_table[]` under lock.  O(256) worst case.  Returns
-a pointer to the live `process_t` or NULL.
+a pointer to the matching unreaped `process_t` or NULL. PID allocation starts
+at 1; zero marks a free slot and literal `process_find(0)` always returns
+NULL. Each CPU's idle context is a scheduler thread without a
+`process_t`, not a PID 0 process.
+
+Do not infer syscall argument semantics from the literal lookup:
+- `getpid()` returns the caller's process PID (or zero in a processless
+  kernel context).
+- `waitpid(0, ...)` is unsupported and returns invalid-argument;
+  `waitpid(-1, ...)` selects any child and positive values select an
+  exact child PID in the supported range.
+- `getpgid(0)` and `setpgid(0, pgid)` target the caller's process.
+  Separately, a zero `pgid` argument in `setpgid` selects the target
+  process's own PID as its group ID.
 
 ---
 

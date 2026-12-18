@@ -34,7 +34,10 @@
 #define ATA_STATUS_RDY    0x40
 #define ATA_STATUS_BSY    0x80
 
-#define ATA_IRQ_TIMEOUT_MS 5000
+#define ATA_IO_TIMEOUT_MS 5000
+#define ATA_TCG_MIN_POLLS 16384U
+#define ATA_TCG_CLOCK_GAP_MS 20
+#define ATA_MAX_POLLS 2000000U
 
 static ata_drive_t drives[4];
 static mutex_t   ata_global_lock;
@@ -152,18 +155,40 @@ err_t ata_init(void) {
     return ERR_OK;
 }
 
-/* Wait for DRQ or error by polling status (no IRQ dependency).
-   Returns 0 on DRQ ready, -1 on error, -2 on timeout. */
-static int ata_poll_drq(uint16_t base, uint64_t timeout_ms) {
-    uint64_t deadline = hal_timer_get_ticks()
-              + timeout_ms * hal_timer_get_hz() / 1000;
-    for (;;) {
-        uint8_t s = inb(base + ATA_REG_STATUS);
-        if (s & ATA_STATUS_DRQ)   return 0;
-        if (s & ATA_STATUS_ERR)   return -1;
-        if (hal_timer_get_ticks() > deadline) return -2;
-        for (volatile int _ = 0; _ < 100; _++) asm volatile("pause");
+/* Poll the controller, not PIT ticks: journal flushes can run with
+ * interrupts masked. Before declaring a wall-time timeout in TCG, allow
+ * the guest to actually observe the device after a long vCPU pause.
+ * Never resend an in-flight ATA command. */
+static int ata_wait_status(uint16_t base, int want_drq, int tcg) {
+    uint64_t khz = tsc_khz ? tsc_khz : 1000000ULL;
+    uint64_t budget = khz * ATA_IO_TIMEOUT_MS;
+    uint64_t last = rdtsc(), observed = 0;
+    int expired = 0;
+    for (unsigned polls = 0; polls < ATA_MAX_POLLS; ++polls) {
+        uint8_t status = inb(base + ATA_REG_STATUS);
+        if (status == 0 || status == 0xff) return -1;
+        if (!(status & ATA_STATUS_BSY)) {
+            if (status & (ATA_STATUS_ERR | ATA_STATUS_DF)) return -1;
+            if (!!(status & ATA_STATUS_DRQ) == want_drq) return 0;
+        }
+        /* Sample status again after expiry so a completion at the
+         * deadline can still be observed. */
+        if (expired) return -1;
+        uint64_t now = rdtsc();
+        if (now >= last) {
+            uint64_t delta = now - last;
+            /* TCG can advance guest TSC by seconds across one port read.
+             * Such gaps do not measure time actively observing the device.
+             * The independent poll cap also bounds non-advancing clocks. */
+            if (!tcg || delta <= khz * ATA_TCG_CLOCK_GAP_MS)
+                observed += delta;
+        }
+        expired = observed >= budget && (!tcg || polls >= ATA_TCG_MIN_POLLS);
+        last = now;
+        if (tcg) asm volatile("pause");
+        else hal_udelay(2);
     }
+    return -1;
 }
 
 /* PIO transfer using pure polling — no IRQ or scheduler dependency.
@@ -171,15 +196,16 @@ static int ata_poll_drq(uint16_t base, uint64_t timeout_ms) {
 static int ata_pio_poll(uint16_t base, uint8_t drive, uint64_t lba,
                         uint8_t count, void* buf, int write) {
     uint16_t* word_buf = (uint16_t*)buf;
+    int tcg = hal_is_qemu_tcg();
     int sector_words = ATA_SECTOR_SIZE / 2;
 
-    /* Select drive with LBA mode enabled (bit 6) and drive select (bit 4) */
-    outb(base + ATA_REG_DRIVE, 0xE0 | (drive & 1));
-
-    /* Wait for BSY=0 before issuing command */
-    for (int w = 0; w < 100000; w++) {
-        if (!(inb(base + ATA_REG_STATUS) & ATA_STATUS_BSY)) break;
-    }
+    /* LBA28 stores the high four LBA bits in the device register and
+     * selects the slave with bit 4, not bit 0. Never wrap an address. */
+    if (!count || lba >= (1ULL << 28) || count > (1ULL << 28) - lba)
+        return -1;
+    outb(base + ATA_REG_DRIVE, 0xE0 | ((drive & 1) << 4) | ((lba >> 24) & 0x0f));
+    for (int i = 0; i < 4; i++) (void)inb(base + ATA_REG_STATUS);
+    if (ata_wait_bsy(base, 100000)) return -1;
 
     /* Set sector count and LBA bits (LBA28) */
     outb(base + ATA_REG_SECCOUNT, count);
@@ -191,25 +217,28 @@ static int ata_pio_poll(uint16_t base, uint8_t drive, uint64_t lba,
     outb(base + ATA_REG_CMD, write ? ATA_CMD_WRITE_PIO : ATA_CMD_READ_PIO);
 
     for (int s = 0; s < count; s++) {
-        if (ata_poll_drq(base, ATA_IRQ_TIMEOUT_MS) != 0)
+        if (ata_wait_status(base, 1, tcg) != 0)
             return -1;
 
-        for (int i = 0; i < sector_words; i++) {
-            if (write)
-                outw(base + ATA_REG_DATA, word_buf[s * sector_words + i]);
-            else
-                word_buf[s * sector_words + i] = inw(base + ATA_REG_DATA);
-        }
+        /* Batch a sector in one string-I/O instruction instead of doing
+         * 256 separate virtual-machine port exits under KVM. */
+        uint16_t* ptr = word_buf + s * sector_words;
+        size_t words = (size_t)sector_words;
+        uint16_t port = base + ATA_REG_DATA;
+        if (write)
+            asm volatile("cld; rep outsw" : "+S"(ptr), "+c"(words) : "d"(port) : "memory");
+        else
+            asm volatile("cld; rep insw" : "+D"(ptr), "+c"(words) : "d"(port) : "memory");
     }
 
+    /* Data-out completion is asynchronous on some image backends.
+     * Do not issue FLUSH while the write is still busy, or return before
+     * FLUSH has completed. */
+    if (ata_wait_status(base, 0, tcg)) return -1;
     if (write) {
-        /* Flush write cache */
         outb(base + ATA_REG_CMD, ATA_CMD_FLUSH);
+        if (ata_wait_status(base, 0, tcg)) return -1;
     }
-
-    /* Final status check */
-    uint8_t status = inb(base + ATA_REG_STATUS);
-    if (status & ATA_STATUS_ERR) return -1;
     return count * ATA_SECTOR_SIZE;
 }
 

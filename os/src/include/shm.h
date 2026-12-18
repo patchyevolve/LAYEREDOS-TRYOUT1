@@ -15,6 +15,9 @@ typedef struct shm_object {
     uintptr_t* pages;
     int       refcount;
     int       deleted;
+    int       mapped;
+    uint32_t  owner, mode;
+    int       sys_id, sys_key;
     spinlock_t lock;
 } shm_object_t;
 

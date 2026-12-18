@@ -22,6 +22,9 @@ typedef struct process_t {
     pid_t pid;
     pid_t ppid;
     pid_t pgid;
+    pid_t service_owner;
+    pid_t service_group;
+    int service_force_exit;
     char name[PROCESS_NAME_MAX];
 
     // Memory management
@@ -39,7 +42,9 @@ typedef struct process_t {
 
     // Exit status
     int exit_code;
-    int exited;
+    int exited;       /* teardown started */
+    int exit_ready;   /* teardown completed; wait may collect status */
+    int reaped;       /* keep slot until all retired TCBs unlink */
     wait_queue_t exit_waiters;
 
     // Signals
@@ -78,18 +83,40 @@ typedef struct process_t {
 
 err_t process_init(void);
 process_t* process_create(const char* name, pid_t ppid);
+process_t* process_create_service(const char* name, pid_t owner);
+int process_service_group(process_t* owner, pid_t group, unsigned operation);
+int process_service_forced(process_t* proc);
+void process_exit_current_thread(int exit_code);
+typedef struct {
+    uint64_t rsp, argv, envp, stack_page;
+} process_image_start_t;
+err_t process_prepare_image(process_t* image, const void* elf_data, size_t elf_len,
+                            int argc, char* const argv[], int envc, char* const envp[],
+                            process_image_start_t* start);
 err_t process_exec(process_t* proc, const void* elf_data, size_t elf_len);
+err_t process_exec_argv(process_t* proc, const void* elf_data, size_t elf_len,
+                        int argc, char* const argv[]);
 err_t process_exit(process_t* proc, int exit_code);
 void process_reap(process_t* proc);
+int process_exit_ready(const process_t* proc);
+void process_link_thread(process_t* proc, thread_t* thread);
+void process_detach_thread(thread_t* thread);
+int64_t process_wait_peek(pid_t parent, pid_t wanted, int options, int* status, int* exited);
+int process_reap_child(pid_t parent, pid_t pid);
 process_t* process_find(pid_t pid);
 pid_t process_get_current_pid(void);
 uint64_t aslr_rand(void);
+int signal_from_user(int signo);
+int signal_to_user(int signo);
 void signal_send(pid_t pid, int sig);
 void signal_process(process_t* proc);
 void signal_send_pgid(pid_t pgid, int sig);
+void* process_map_signal_trampoline(uint64_t cr3);
 void signal_deliver_custom(process_t* proc, struct int_frame* frame);
 void process_iterate(void (*cb)(process_t* proc, void* arg), void* arg);
 int  process_count(void);
+int process_init_running(void);
+int process_services_live(void);
 
 /* waitpid options */
 #define WNOHANG   1

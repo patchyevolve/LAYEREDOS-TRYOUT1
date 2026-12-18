@@ -53,6 +53,7 @@ static vfs_file_ops_t ramdisk_ops = {
     .read    = ramdisk_read,
     .write   = ramdisk_write,
     .readdir = ramdisk_readdir,
+    .readdir_borrowed = 1,
     .create  = NULL,
     .unlink  = NULL,
 };

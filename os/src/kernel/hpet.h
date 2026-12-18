@@ -22,10 +22,10 @@
 #define HPET_T2_FSB     0x150
 
 /* Capability register fields */
-#define HPET_CAP_REV        0xFF000000ULL
+#define HPET_CAP_REV        0x000000FFULL
 #define HPET_CAP_NUM_TIMERS 0x00001F00ULL
-#define HPET_CAP_WIDTH      0x00000004ULL /* 1 = 64-bit, 0 = 32-bit */
-#define HPET_CAP_LEG_ROUTE  0x00000008ULL
+#define HPET_CAP_WIDTH      0x00002000ULL /* 1 = 64-bit, 0 = 32-bit */
+#define HPET_CAP_LEG_ROUTE  0x00008000ULL
 #define HPET_CAP_PERIOD     0xFFFFFFFF00000000ULL
 #define HPET_CAP_GET_PERIOD(cap) ((cap) >> 32)
 #define HPET_CAP_GET_FS_CLK(cap) (((cap) >> 32) & 0xFFFFFFFFULL)

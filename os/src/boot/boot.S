@@ -132,7 +132,7 @@ start:
 
     movl $PD_ADDR, %edi
     movl $0x00000083, %eax
-    movl $256, %ecx
+    movl $512, %ecx           /* first GiB, identity + higher half */
 1:
     movl %eax, (%edi)
     movl $0, 4(%edi)
@@ -200,15 +200,23 @@ start:
 .code32
 uart_putb:
     push %edx
+    push %ecx
     push %ax
-    movw $0x3F8 + 5, %dx  /* UART_LSR */
+    movw $0x3F8 + 5, %dx
+    movl $8192, %ecx
 1:
     inb %dx, %al
-    testb $0x20, %al        /* Check TX Empty */
-    jz 1b
+    testb $0x20, %al
+    jnz 3f
+    loop 1b
+    pop %ax
+    jmp 4f
+3:
     pop %ax
     movw $0x3F8, %dx
     outb %al, %dx
+4:
+    pop %ecx
     pop %edx
     ret
 
@@ -229,3 +237,67 @@ uart_putb:
     movw $0x4F, %ax
     outb %al, %dx
     jmp 2b
+
+/* Native EFI loader entry, SysV x86-64: RDI = physical boot-info address.
+ * The signed stage has loaded/zeroed the ELF and exited boot services. */
+.section .boot.text, "ax", @progbits
+.code64
+.globl opertur_efi_entry
+opertur_efi_entry:
+    cli
+    cld
+    mov %rdi, %rsi
+
+    /* Put page tables in the already reserved kernel image, not in
+     * firmware-owned low memory. Firmware initially identity maps them. */
+    lea pml4_table(%rip), %rdi
+    xor %eax, %eax
+    mov $1536, %ecx
+    rep stosq
+    lea pml4_table(%rip), %r8
+    lea pdpt_table(%rip), %r9
+    lea pd_table(%rip), %r10
+    lea 3(%r9), %rax
+    mov %rax, (%r8)
+    mov %rax, 4088(%r8)
+    lea 3(%r10), %rax
+    mov %rax, (%r9)
+    mov %rax, 4088(%r9)
+    mov %r10, %rdi
+    mov $256, %ecx
+    mov $0x83, %eax
+.Lefi_fill_pd:
+    stosq
+    add $0x200000, %rax
+    loop .Lefi_fill_pd
+
+    mov $0xc0000080, %ecx
+    rdmsr
+    or $0x800, %eax
+    wrmsr
+    mov %cr4, %rax
+    and $~((1 << 17) | (1 << 7)), %rax  /* drop PCID and global translations */
+    mov %rax, %cr4
+    mov %r8, %cr3
+    lgdt .Lefi_gdt(%rip)
+    movabsq $stack_top, %rsp
+    pushq $8
+    lea .Lefi_kernel(%rip), %rax
+    pushq %rax
+    lretq
+.Lefi_kernel:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov $0x3653424f, %edi  /* native EFI diagnostics magic */
+    movabsq $kmain, %rax
+    call *%rax
+.Lefi_halt:
+    cli
+    hlt
+    jmp .Lefi_halt
+.balign 8
+.Lefi_gdt:
+.word gdt_end - gdt_table - 1
+.quad gdt_table

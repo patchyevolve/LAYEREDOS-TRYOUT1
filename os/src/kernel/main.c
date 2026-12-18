@@ -1,5 +1,8 @@
+#include "opertur_version.h"
 #include "kernel.h"
 #include "boot_info.h"
+#include "diagnostic_console.h"
+#include "kmsg.h"
 #include "install.h"
 #include "hal.h"
 #include "pmm.h"
@@ -75,7 +78,12 @@ volatile int boot_complete = 0;
 
 static void boot_report(const char* desc) {
     boot_step++;
-    kprintf("[BOOT] Step %d/%d: %s\n", boot_step, BOOT_TOTAL_STEPS, desc);
+    if (boot_info_is_efi()) diag_console_stage((unsigned)boot_step, desc);
+    if (opertur_diag_build) {
+        kprintf("[BOOT] Step %d: %s\n", boot_step, desc);
+    } else {
+        kprintf("[BOOT] Step %d/%d: %s\n", boot_step, BOOT_TOTAL_STEPS, desc);
+    }
 }
 
 static void on_tcp_echo_recv(tcp_conn_t* c, const uint8_t* d, uint32_t l) {
@@ -143,14 +151,25 @@ static void udp_echo_server(void* arg) {
 void kmain(uint64_t magic, uint64_t mb_info) {
     mb_info_phys = magic == MULTIBOOT1_MAGIC ? mb_info : 0;
     err_t boot_info_status = ERR_OK;
-    if (magic == MULTIBOOT2_MAGIC) boot_info_status = boot_info_parse(mb_info);
+    if (magic == MULTIBOOT2_MAGIC || magic == NATIVE_EFI_DIAG_MAGIC)
+        boot_info_status = boot_info_parse(mb_info);
 
+    if (boot_info_is_efi() || opertur_diag_build) kconsole_set_serial_only();
     hal_init(mb_info_phys);
-    if (boot_info_status != ERR_OK) kpanic("Invalid GRUB Multiboot2 information");
+    if (boot_info_status != ERR_OK ||
+        (opertur_diag_build && magic != MULTIBOOT2_MAGIC && magic != NATIVE_EFI_DIAG_MAGIC) ||
+        (boot_info_native_secure() != (magic == NATIVE_EFI_DIAG_MAGIC)))
+        kpanic("Invalid diagnostic or Multiboot2 handoff");
     uint64_t mem_size = hal_get_mem_size(mb_info_phys);
     if (mem_size < 32ULL * 1024 * 1024) kpanic("Insufficient mapped boot memory");
-    kprintf("[BOOT] Loader: %s\n", magic == MULTIBOOT2_MAGIC ? "GRUB Multiboot2" :
+    kprintf("[BOOT] Loader: %s\n", boot_info_native_secure() ? "native UEFI (Secure Boot enforced by loader)" :
+            magic == MULTIBOOT2_MAGIC ? "GRUB Multiboot2" :
             magic == MULTIBOOT1_MAGIC ? "Multiboot1" : "direct/PVH");
+    enum boot_mode mode = boot_info_mode();
+    if (boot_info_is_efi())
+        kprintf("[BOOT] Firmware: UEFI (serial %s mode)\n",
+                opertur_diag_build ? "diagnostic" :
+                mode == BOOT_LIVE ? "live" : mode == BOOT_UEFI_DISK ? "disk" : "installer");
 
     boot_report("Layer 1 (HAL) - GDT, IDT, UART, Timer, PIC");
     kprintf("[BOOT] Detected memory: %llu MB\n", mem_size / (1024 * 1024));
@@ -161,7 +180,26 @@ void kmain(uint64_t magic, uint64_t mb_info) {
 
     boot_report("Layer 4 (VMM) - Virtual Memory Manager");
     vmm_init();
-    vmm_protect_kernel_text();
+    if (boot_info_is_efi()) {
+        const boot_fb_t* fb = boot_info_framebuffer();
+        if (diag_console_init(fb) == ERR_OK) {
+            kmsg_replay(diag_console_put);
+            kprintf("[FB] UEFI framebuffer active: %u x %u, 32-bit RGB\n", fb->width, fb->height);
+        } else {
+            kputs("[FB] No usable direct RGB framebuffer; continuing on COM1 only.\n");
+        }
+    }
+    if (opertur_diag_build) {
+        if (mode == BOOT_DIAG_PANIC) {
+            diag_console_stage((unsigned)boot_step, "Intentional page fault self-test");
+            asm volatile("mov (%0), %%rax" :: "r"(0x0000600000001000ULL) : "rax", "memory");
+            kpanic("Intentional fault test: expected a page fault");
+        }
+        kputs("[DIAG] Live only: physical storage drivers disabled.\n");
+    }
+    /* Text is protected after splitting the boot identity map into 4K
+     * pages. With firmware's CR0.WP set, protecting a huge page here also
+     * protects the early page tables and VGA memory and faults immediately. */
 
     boot_report("Kernel Heap - Slab Allocator");
     kmalloc_init();
@@ -235,8 +273,8 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     rcu_init();
 
     boot_report("I/O Subsystem - Keyboard, ATA, PCI, VFS, Ramdisk");
-    keyboard_init();
-    ata_init();
+    if (!boot_info_is_efi() || inb(0x64) != 0xff) keyboard_init();
+    if (!opertur_diag_build) ata_init();
     pci_init();
     vfs_init();
     futex_init();
@@ -245,7 +283,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     pty_init();
     ramdisk_init();
 
-    ramdisk_add_file("version.txt", "OPERtur/TRY1 OS v0.2.0\nLayered x86-64 Kernel\n", 48);
+    ramdisk_add_file("version.txt", OPERTUR_VERSION_FILE, sizeof(OPERTUR_VERSION_FILE) - 1);
     ramdisk_add_file("welcome.txt", "Welcome to OPERtur!\n", 20);
     ramdisk_add_file("readme.txt",  "This is a ramdisk test file.\n", 29);
 
@@ -300,14 +338,16 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     /* Initialize block device layer and writable SFS filesystem */
     boot_report("Block Device Layer & SFS Filesystem");
     ramdisk_blk_init();
-    ata_blk_init();
-    ahci_init();
-    nvme_init();
-    if (boot_info_mode() == BOOT_INSTALL) install_run();
-    if (boot_info_mode() == BOOT_NORMAL) {
-        gpt_scan();
-        mbr_scan_opertur();
+    if (!opertur_diag_build) {
+        ata_blk_init();
+        ahci_init();
     }
+    if (mode == BOOT_NORMAL || mode == BOOT_UEFI_DISK) nvme_init();
+    if (mode == BOOT_UEFI_NVME_INSTALL) nvme_init_install();
+    if (mode == BOOT_INSTALL || mode == BOOT_UEFI_INSTALL ||
+        mode == BOOT_UEFI_NVME_INSTALL) install_run();
+    if (mode == BOOT_NORMAL || mode == BOOT_UEFI_DISK) gpt_scan();
+    if (mode == BOOT_NORMAL) mbr_scan_opertur();
     nic_init();
     net_ns_init();
     eth_init();
@@ -361,15 +401,21 @@ void kmain(uint64_t magic, uint64_t mb_info) {
         int count = block_count();
         for (int i = 0; i < count; i++) {
             block_dev_t* d = block_get(i);
-            if (boot_info_mode() != BOOT_NORMAL) break;
+            if (mode == BOOT_UEFI_DISK && kstrcmp(d->name, "ata0p2") != 0 &&
+                kstrcmp(d->name, "nvme0p2") != 0) continue;
+            if (mode != BOOT_NORMAL && mode != BOOT_UEFI_DISK) break;
             if (kstrcmp(d->name, "ramdisk") == 0) continue;
-            if (sfs_probe(d)) { root_dev = d; break; }
+            if (!sfs_probe(d)) continue;
+            if (root_dev) kpanic("Ambiguous installed SFS: both IDE and NVMe roots are present");
+            root_dev = d;
+            if (mode != BOOT_UEFI_DISK) break;
         }
         if (root_dev) {
             kprintf("[BOOT] Found SFS on '%s', mounting...\n", root_dev->name);
             booted_from_disk = sfs_mount(root_dev) == ERR_OK;
         }
         if (!booted_from_disk) {
+            if (mode == BOOT_UEFI_DISK) kpanic("Missing or unreadable installed SFS on IDE or NVMe");
             kprintf("[BOOT] No SFS found on any block device, formatting ramdisk...\n");
             sfs_format(block_find("ramdisk"));
             sfs_mount(block_find("ramdisk"));
@@ -529,9 +575,9 @@ void kmain(uint64_t magic, uint64_t mb_info) {
 
     {
         vfs_create("/version.txt", 0);
-        int fd = vfs_open("/version.txt", O_WRONLY);
+        int fd = vfs_open("/version.txt", O_WRONLY | O_TRUNC);
         if (fd >= 0) {
-            vfs_write(fd, "OPERtur/TRY1 OS v0.2.0\nLayered x86-64 Kernel\n", 48);
+            vfs_write(fd, OPERTUR_VERSION_FILE, sizeof(OPERTUR_VERSION_FILE) - 1);
             vfs_close(fd);
         }
     }
@@ -551,9 +597,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     if (!vfs_find("/etc/rc")) {
     vfs_mkdir("/etc");
     {
-        const char* rc_content =
-            "echo Loading services...\n"
-            "echo Service launcher initialized\n";
+        const char* rc_content = "# Local shell startup commands\n";
         vfs_create("/etc/rc", 0);
         int rc_fd = vfs_open("/etc/rc", O_WRONLY);
         if (rc_fd >= 0) {
@@ -574,6 +618,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     shell_init();
 
     kprintf("[BOOT] Boot Complete - All Layers Initialized.\n");
+    if (boot_info_is_efi()) diag_console_stage((unsigned)boot_step, "Shell ready; try version or help");
 
     boot_complete = 1;
     hal_enable_irqs();
@@ -666,6 +711,8 @@ void kmain(uint64_t magic, uint64_t mb_info) {
                (status & 0x80) ? "1000M" : (status & 0x40) ? "100M" : "10M",
                tpt, gprc);
 
+#ifdef NET_SELF_TEST
+        /* Only the legacy two-guest fixture overrides neighbor discovery. */
         uint8_t default_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
         int is_default = (kmemcmp(nic.mac, default_mac, 6) == 0);
         if (is_default) {
@@ -691,6 +738,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
             uint8_t peer_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
             ndp_cache_update(peer_ip, peer_mac);
         }
+#endif
     } else {
         kprintf("[NET] SKIP: NIC not present\n");
     }

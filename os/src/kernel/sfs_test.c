@@ -2,6 +2,7 @@
 #include "test_framework.h"
 #include "vfs.h"
 #include "block.h"
+#include "kmalloc.h"
 
 #ifdef SFS_SELF_TEST
 
@@ -249,6 +250,43 @@ static int test_sfs_error_paths(void) {
     return TEST_PASS;
 }
 
+/* Entry 7 crosses a 512-byte sector (7 * 68 = 476). */
+static int test_sfs_readdir_cross_block(void) {
+    const char* dir_path = "/__test_list";
+    char path[] = "/__test_list/file0";
+    ASSERT_TRUE(vfs_mkdir(dir_path) >= 0, "create listing directory");
+    for (unsigned i = 0; i < 9; i++) {
+        path[sizeof(path) - 2] = '0' + i;
+        ASSERT_TRUE(vfs_create(path, 0) >= 0, "create listing entry");
+        int fd = vfs_open(path, O_WRONLY);
+        ASSERT_TRUE(fd >= 0, "open listing entry");
+        ASSERT_EQ(vfs_write(fd, "123456789", i + 1), i + 1, "write listing entry");
+        vfs_close(fd);
+    }
+    vfs_node_t* dir = vfs_find(dir_path);
+    ASSERT_TRUE(dir && dir->fs && dir->fs->ops && dir->fs->ops->readdir, "find listing directory");
+    for (unsigned i = 0; i < 9; i++) {
+        vfs_node_t* child = NULL;
+        ASSERT_EQ(dir->fs->ops->readdir(dir, i, &child), 0, "read entry");
+        ASSERT_TRUE(child != NULL, "listing child exists");
+        char expected[] = "file0";
+        expected[4] = '0' + i;
+        ASSERT_EQ(kstrcmp(child->name, expected), 0, "listing name");
+        ASSERT_EQ(child->size, i + 1, "listing size");
+        if (child->destructor) child->destructor(child->private_data);
+        kfree(child);
+    }
+    vfs_node_t* child = NULL;
+    ASSERT_NE(dir->fs->ops->readdir(dir, 9, &child), 0, "listing end");
+    for (unsigned i = 0; i < 9; i++) {
+        path[sizeof(path) - 2] = '0' + i;
+        ASSERT_EQ(vfs_unlink(path), 0, "remove listing entry");
+    }
+    ASSERT_EQ(vfs_rmdir(dir_path), 0, "remove listing directory");
+    kprintf("[TEST] sfs_readdir_cross_block: PASS\n");
+    return TEST_PASS;
+}
+
 void sfs_self_test(void) {
     kprintf("[TEST] === SFS self-tests ===\n");
 
@@ -259,6 +297,8 @@ void sfs_self_test(void) {
     if (test_sfs_links() == TEST_PASS) pass++; else fail++;
     if (test_sfs_stat() == TEST_PASS) pass++; else fail++;
     if (test_sfs_error_paths() == TEST_PASS) pass++; else fail++;
+
+    if (test_sfs_readdir_cross_block() == TEST_PASS) pass++; else fail++;
 
     kprintf("[TEST] === Results: %d pass, %d fail ===\n", pass, fail);
 }

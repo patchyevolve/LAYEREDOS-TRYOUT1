@@ -21,10 +21,15 @@ extern ssize_t read(int fd, void* buf, size_t count);
 extern ssize_t write(int fd, const void* buf, size_t count);
 extern int open(const char* path, int flags, ...);
 extern int close(int fd);
+extern int unlink(const char* path);
 extern pid_t fork(void);
 extern pid_t getpid(void);
 extern pid_t getppid(void);
 extern int execve(const char* path, char* const argv[], char* const envp[]);
+/* Positive child PID only; status is the native raw exit code. */
+#ifndef WNOHANG
+#define WNOHANG 1
+#endif
 extern pid_t waitpid(pid_t pid, int* status, int options);
 extern void _exit(int status);
 extern int kill(pid_t pid, int sig);
@@ -185,6 +190,7 @@ struct utsname {
 };
 extern int uname(struct utsname* buf);
 extern void sync(void);
+extern int fsync(int fd);
 
 /* ---- futex ---- */
 #define FUTEX_WAIT      0

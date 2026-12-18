@@ -2,6 +2,11 @@
 #include "keyboard.h"
 #include "hal.h"
 
+extern void tty_input_push(char c);
+static int diagnostic_tty;
+
+void keyboard_diagnostic_tty(void) { diagnostic_tty = 1; }
+
 #define PS2_DATA   0x60
 #define PS2_CMD    0x64
 #define PS2_STATUS 0x64
@@ -40,6 +45,7 @@ void keyboard_irq_handler(int_frame_t* frame, void* data) {
     (void)frame;
     (void)data;
 
+    if (diagnostic_tty && (inb(PS2_STATUS) & 0x21) != 0x01) return;
     uint8_t scancode = inb(PS2_DATA);
     int released = scancode & 0x80;
     uint8_t key = scancode & 0x7F;
@@ -65,6 +71,12 @@ void keyboard_irq_handler(int_frame_t* frame, void* data) {
     else
         c = kc_map[key];
 
+    /* Route each PS/2 key just once. Serial and USB can share the TTY
+     * without the shell also consuming a duplicate from the legacy ring. */
+    if (diagnostic_tty && c) {
+        if (c != 0x1b) tty_input_push(c);
+        return;
+    }
     if (c) {
         int next = (keybuf_head + 1) % KEYBUF_SIZE;
         if (next != keybuf_tail) {

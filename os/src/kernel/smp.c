@@ -23,6 +23,18 @@ uint64_t __per_cpu_offset[MAX_CPUS];
 per_cpu_data_t* per_cpu_data[MAX_CPUS];
 volatile int ap_ready_count = 0;
 cpu_state_t cpu_state[MAX_CPUS];
+enum { AP_UNARMED, AP_ARMED, AP_INITIALIZING, AP_READY, AP_CANCELLED };
+static int ap_startup[MAX_CPUS];
+typedef struct {
+    uint64_t apic_id, stack, percpu;
+} ap_boot_slot_t;
+_Static_assert(sizeof(ap_boot_slot_t) == 24 && MAX_CPUS == 64, "trampoline descriptor ABI");
+_Static_assert(0x4400 + sizeof(ap_boot_slot_t) * MAX_CPUS <= 0x5000, "trampoline descriptor space");
+
+static void ap_halt(void) __attribute__((noreturn));
+static void ap_halt(void) {
+    for (;;) asm volatile("cli; hlt" ::: "memory");
+}
 
 int smp_cpu_id(void) {
     if (!smp_enabled) return 0;
@@ -158,16 +170,11 @@ static uint8_t ap_stacks[MAX_CPUS][AP_STACK_SIZE] __attribute__((aligned(4096)))
 void ap_entry(per_cpu_data_t* pcp) {
     int cpu = pcp->cpu_id;
 
-    /* Late-boot guard: if nr_cpus was reduced because other higher-numbered
-     * CPUs failed to come online, this CPU is not expected — self-halt. */
-    if (cpu >= nr_cpus) {
-        kprintf("[AP] CPU %d: late boot after nr_cpus reduced to %d, halting\n",
-                cpu, nr_cpus);
-        for (;;) asm volatile("hlt");
-    }
-
-    /* Force fresh read of nr_cpus for subsequent checks */
-    mb();
+    int armed = AP_ARMED;
+    if (cpu <= 0 || cpu >= MAX_CPUS ||
+        !__atomic_compare_exchange_n(&ap_startup[cpu], &armed, AP_INITIALIZING,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        ap_halt();
 
     kprintf("[AP] CPU %d started (APIC ID %d)\n", cpu, cpu_info[cpu].apic_id);
 
@@ -189,29 +196,12 @@ void ap_entry(per_cpu_data_t* pcp) {
      * because the BSP's thread_sleep(200) depends on APIC timer working. */
     apic_enable();
 
-    /* Signal BSP that this AP is ready */
-    mb();
-    __sync_fetch_and_add(&ap_ready_count, 1);
-
-    /* Mark this CPU online (hotplug-aware) */
-    cpu_state[cpu] = CPU_STATE_ONLINE;
-    mb();  /* Ensure write is visible to other CPUs */
-
-    /* Late-boot guard (phase 2): recheck nr_cpus before entering the
-     * scheduler.  The BSP may have reduced nr_cpus since our first
-     * check — if so, self-halt rather than creating scheduler state
-     * that the system doesn't expect. */
-    if (cpu >= nr_cpus) {
-        kprintf("[AP] CPU %d: late boot (phase 2) after nr_cpus reduced, halting\n",
-                cpu);
-        for (;;) asm volatile("hlt");
-    }
-
-    /* Initialize per-CPU scheduler (creates idle thread for this CPU) */
-    err_t err = sched_init_ap();
-    if (err) {
-        kprintf("[AP] CPU %d: sched_init_ap failed (%d), halting\n", cpu, err);
-        for (;;) asm("hlt");
+    /* BSP prepared this stack before any SIPI. Do not run a full PMM
+     * allocation on the AP's temporary stack against its startup deadline. */
+    if (!pcp->idle_thread) {
+        kprintf("[AP] CPU %d: no prepared scheduler stack\n", cpu);
+        __atomic_store_n(&ap_startup[cpu], AP_CANCELLED, __ATOMIC_RELEASE);
+        ap_halt();
     }
     set_current_thread((thread_t*)per_cpu_data[cpu]->idle_thread);
 
@@ -247,7 +237,13 @@ void ap_entry(per_cpu_data_t* pcp) {
         uint64_t kstack_top = (uint64_t)idle->kernel_stack + idle->kernel_stack_size;
         hal_set_kernel_stack(kstack_top);
 
-        asm volatile("sti");
+        int starting = AP_INITIALIZING;
+        if (!__atomic_compare_exchange_n(&ap_startup[cpu], &starting, AP_READY,
+                                         0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ap_halt();
+
+        /* Keep IRQs masked until idle_thread is on its dedicated stack.
+         * AP_READY only allows the BSP to send a pending interrupt. */
         switch_context(&trampoline_ptr, &idle);
     }
 
@@ -333,6 +329,17 @@ void smp_test_cross_cpu_ipi(void) {
                 elapsed_us);
 }
 
+/* Retry only an AP that has not entered C yet. Do not arm an abort before
+ * sending the retry: the old shared flag raced the AP's trampoline. */
+static int ap_wait_startup(int cpu, unsigned quanta) {
+    for (unsigned n = 0; n < quanta; n++) {
+        int state = __atomic_load_n(&ap_startup[cpu], __ATOMIC_ACQUIRE);
+        if (state == AP_READY || state == AP_CANCELLED) return state;
+        thread_sleep(10);
+    }
+    return __atomic_load_n(&ap_startup[cpu], __ATOMIC_ACQUIRE);
+}
+
 void smp_init_aps(void) {
     if (nr_cpus <= 1) {
         kprintf("[SMP] Single CPU, skipping AP bring-up\n");
@@ -357,73 +364,58 @@ void smp_init_aps(void) {
     uint64_t kernel_cr3_val;
     asm volatile("mov %%cr3, %0" : "=r"(kernel_cr3_val));
 
-    /* Bring up each AP */
-    for (int cpu = 1; cpu < nr_cpus; cpu++) {
-        if (!(cpu_info[cpu].flags & 1)) continue;
-
-        uint32_t apic_id = cpu_info[cpu].apic_id;
-        uint64_t ap_stack = (uint64_t)&ap_stacks[cpu][AP_STACK_SIZE - 8];
-
-        /* Initialize trampoline data fields */
-        volatile uint64_t* tp_stack = (volatile uint64_t*)PHYS_TO_VIRT(0x4200);
-        volatile uint64_t* tp_percpu = (volatile uint64_t*)PHYS_TO_VIRT(0x4208);
-        volatile uint64_t* tp_cr3 = (volatile uint64_t*)PHYS_TO_VIRT(0x4210);
-        volatile uint64_t* tp_abort = (volatile uint64_t*)PHYS_TO_VIRT(0x4218);
-
-        /* Clear abort flag — if this AP fails, we set it to catch late boots */
-        *tp_abort = 0;
-        *tp_stack = ap_stack;
-        *tp_percpu = (uint64_t)per_cpu_data[cpu];
-        *tp_cr3 = kernel_cr3_val;
-        mb();
-
-        kprintf("[SMP] Starting AP %d (APIC ID %d, stack %lx, percpu %p)\n",
-                cpu, apic_id, ap_stack, per_cpu_data[cpu]);
-
-        /* Send INIT IPI to this AP */
-        apic_send_init_ipi(apic_id);
-        thread_sleep(10);  /* wait 10ms per MP spec */
-
-        /* Send SIPI (vector 0x04 = page at phys 0x4000) */
-        apic_send_sipi_ipi(apic_id, 0x04);
-
-        thread_sleep(200);  /* wait 200ms for AP to respond */
-
-        if (ap_ready_count >= cpu) {
-            kprintf("[SMP] AP %d is online\n", cpu);
-        } else {
-            kprintf("[SMP] WARNING: AP %d not responding after SIPI (ready=%d)\n",
-                    cpu, ap_ready_count);
-            /* Retry SIPI once */
-            apic_send_sipi_ipi(apic_id, 0x04);
-
-            /* Set abort flag BEFORE the 200ms wait — closes the race where
-             * the AP boots from this SIPI after we've given up.  On TCG,
-             * the AP doesn't start until the BSP sleeps, so writing the
-             * abort flag now ensures the AP sees it before entering
-             * ap_entry. */
-            *tp_abort = 1;
-            mb();
-            thread_sleep(200);
-
-            if (ap_ready_count >= cpu) {
-                kprintf("[SMP] AP %d responded after retry\n", cpu);
-                /* Clear abort — the AP booted successfully */
-                *tp_abort = 0;
-                mb();
-            } else {
-                kprintf("[SMP] FAILED to bring up AP %d\n", cpu);
-                /* Reduce nr_cpus so code never accesses this CPU's
-                 * per-CPU data (which lacks idle thread, GDT/TSS, etc.)
-                 * or tries to pin threads to a non-existent CPU. */
-                nr_cpus = cpu;
-                mb();
-                kprintf("[SMP] Reduced nr_cpus to %d\n", nr_cpus);
-            }
+    const int discovered = nr_cpus;
+    volatile ap_boot_slot_t* slots = (volatile ap_boot_slot_t*)PHYS_TO_VIRT(0x4400);
+    *(volatile uint64_t*)PHYS_TO_VIRT(0x4210) = kernel_cr3_val;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        int enabled = cpu > 0 && cpu < discovered &&
+                      (cpu_info[cpu].flags & 1) && per_cpu_data[cpu];
+        if (enabled && sched_prepare_ap(cpu) != ERR_OK) {
+            kprintf("[SMP] AP %d idle-stack allocation failed\n", cpu);
+            enabled = 0;
         }
+        slots[cpu].apic_id = enabled ? cpu_info[cpu].apic_id : ~0ULL;
+        slots[cpu].stack = enabled ? (uint64_t)ap_stacks[cpu] + AP_STACK_SIZE : 0;
+        slots[cpu].percpu = enabled ? (uint64_t)per_cpu_data[cpu] : 0;
+    }
+    mb();
+
+    ap_ready_count = 0;
+    for (int cpu = 1; cpu < discovered; cpu++) {
+        int state = AP_CANCELLED;
+        if (slots[cpu].percpu) {
+            uint32_t apic_id = cpu_info[cpu].apic_id;
+            __atomic_store_n(&ap_startup[cpu], AP_ARMED, __ATOMIC_RELEASE);
+            kprintf("[SMP] Starting AP %d (APIC ID %d)\n", cpu, apic_id);
+            apic_send_init_ipi(apic_id);
+            thread_sleep(10);
+            apic_send_sipi_ipi(apic_id, 0x04);
+            state = ap_wait_startup(cpu, 25);
+            if (state == AP_ARMED) {
+                kprintf("[SMP] AP %d startup delayed, retrying SIPI\n", cpu);
+                apic_send_sipi_ipi(apic_id, 0x04);
+            }
+            if (state != AP_READY && state != AP_CANCELLED)
+                state = ap_wait_startup(cpu, hal_is_qemu_tcg() ? 200 : 50);
+            while (state != AP_READY && state != AP_CANCELLED &&
+                   !__atomic_compare_exchange_n(&ap_startup[cpu], &state, AP_CANCELLED,
+                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ;
+        }
+        if (state != AP_READY) {
+            /* Existing scheduler assumes dense indices. Once an AP fails,
+             * leave later slots unarmed and retain only the online prefix. */
+            nr_cpus = cpu;
+            mb();
+            kprintf("[SMP] FAILED to bring up AP %d; reduced online CPUs to %d\n", cpu, nr_cpus);
+            break;
+        }
+        cpu_state[cpu] = CPU_STATE_ONLINE;
+        ap_ready_count++;
+        kprintf("[SMP] AP %d is online\n", cpu);
     }
 
-    kprintf("[SMP] %d/%d AP(s) online\n", ap_ready_count, nr_cpus - 1);
+    kprintf("[SMP] %d/%d AP(s) online\n", ap_ready_count, discovered - 1);
 
     /* Run IPI self-test */
     smp_test_ipi();

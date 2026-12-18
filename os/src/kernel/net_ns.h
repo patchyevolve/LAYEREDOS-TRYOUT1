@@ -42,6 +42,7 @@ typedef struct net_ns {
 
     /* IPv4 */
     ipv4_addr_t our_ipv4;
+    uint8_t resolver_ipv4[4];
     int ipv4_prefix_len;
     int ipv4_initialized;
     uint16_t ipv4_next_id;

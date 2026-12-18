@@ -29,8 +29,15 @@ tls_ctx_t* tls_new(int sockfd) {
 }
 
 int tls_connect(struct tls_ctx* ctx) {
-    if (!ctx) return -1;
-    return tls_handshake(ctx);
+    if (!ctx) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* Do not expose an application channel until both the peer identity and
+     * CertificateVerify are authenticated. The experimental parser currently
+     * only includes those messages in the transcript. */
+    errno = EOPNOTSUPP;
+    return -1;
 }
 
 ssize_t tls_send(struct tls_ctx* ctx, const void* buf, size_t len) {
@@ -59,11 +66,13 @@ ssize_t tls_recv(struct tls_ctx* ctx, void* buf, size_t len) {
 
 int tls_close(struct tls_ctx* ctx) {
     if (!ctx) return -1;
-    /* Send close_notify alert */
-    uint8_t alert[2] = {1, 0}; /* warning, close_notify */
-    int ret = tls_send_record(ctx, TLS_CONTENT_ALERT, alert, 2);
-    close(ctx->sockfd);
-    return ret;
+    int ret = 0;
+    if (ctx->handshake_done) {
+        uint8_t alert[2] = {1, 0}; /* warning, close_notify */
+        ret = tls_send_record(ctx, TLS_CONTENT_ALERT, alert, 2);
+    }
+    int ended = close(ctx->sockfd);
+    return ret < 0 ? ret : ended;
 }
 
 void tls_free(struct tls_ctx* ctx) {

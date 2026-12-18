@@ -53,6 +53,7 @@ void seqlock_write_release(seqlock_t* sql, cpu_flags_t flags);
  * Mutex / Condvar
  * ============================================================ */
 typedef struct mutex {
+    spinlock_t        state_lock;
     volatile int      locked;
     uint64_t          owner_tid;
     wait_queue_t      wait_queue;
@@ -60,6 +61,7 @@ typedef struct mutex {
 } mutex_t;
 
 typedef struct condvar {
+    spinlock_t        publication_lock;
     wait_queue_t      wait_queue;
 } condvar_t;
 
@@ -68,6 +70,7 @@ err_t mutex_lock(mutex_t* m, uint64_t timeout_ms);
 err_t mutex_unlock(mutex_t* m);
 
 void condvar_init(condvar_t* cv);
+/* Hold m and check your predicate in a loop; returns with m held. */
 void condvar_wait(condvar_t* cv, mutex_t* m);
 void condvar_signal(condvar_t* cv);
 void condvar_broadcast(condvar_t* cv);

@@ -112,6 +112,18 @@ struct sigaction {
     void (*sa_restorer)(void);
 };
 
+/* Native signal-only event registration. */
+#define SIGEV_SIGNAL 0
+struct sigevent { int sigev_notify; int sigev_signo; };
+
+typedef unsigned long long sigset_t;
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+int sigemptyset(sigset_t* mask);
+int sigaddset(sigset_t* mask, int signal);
+int sigprocmask(int how, const sigset_t* mask, sigset_t* old);
+
 extern __sighandler_t signal(int sig, __sighandler_t handler);
 extern int sigaction(int sig, const struct sigaction* act, struct sigaction* oldact);
 

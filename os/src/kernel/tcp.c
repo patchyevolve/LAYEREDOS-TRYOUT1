@@ -96,19 +96,19 @@ static tcp_conn_t* tcp_find_listener(uint16_t port, int af) {
     return NULL;
 }
 
-static int tcp_send_pkt(tcp_conn_t* conn, uint8_t flags,
-                         const uint8_t* data, uint32_t len) {
+static int tcp_send_at(tcp_conn_t* conn, uint8_t flags,
+                       const uint8_t* data, uint32_t len, uint32_t seq) {
     uint32_t total = TCP_HDR_LEN + len;
     uint8_t buf[total];
     tcp_hdr_t* hdr = (tcp_hdr_t*)buf;
 
     hdr->src_port = tcp_htons(conn->local_port);
     hdr->dst_port = tcp_htons(conn->remote_port);
-    hdr->seq = tcp_htonl(conn->snd_nxt);
+    hdr->seq = tcp_htonl(seq);
     hdr->ack = tcp_htonl(conn->rcv_nxt);
     hdr->offset = 0x50;
     hdr->flags = flags;
-    hdr->window = tcp_htons(TCP_WINDOW);
+    hdr->window = tcp_htons(conn->on_recv ? TCP_RECV_CAP : TCP_RECV_CAP - conn->recv_len);
     hdr->checksum = 0;
     hdr->urgent = 0;
 
@@ -118,7 +118,7 @@ static int tcp_send_pkt(tcp_conn_t* conn, uint8_t flags,
         hdr->checksum = tcp_checksum_pseudo(buf, total, &conn->local_ip.v4,
                                               &conn->remote_ip.v4, AF_INET);
         KDEBUG("[TCP] TX flags=0x%02x seq=%u ack=%u csum=0x%04x data=%u\n",
-                flags, conn->snd_nxt, conn->rcv_nxt, hdr->checksum, len);
+                flags, seq, conn->rcv_nxt, hdr->checksum, len);
         return ipv4_send(conn->remote_ip.v4, IPV4_PROTO_TCP, buf, total);
     } else {
         hdr->checksum = tcp_checksum_pseudo(buf, total, conn->local_ip.v6,
@@ -126,6 +126,12 @@ static int tcp_send_pkt(tcp_conn_t* conn, uint8_t flags,
         return ipv6_send(conn->remote_ip.v6, IPV6_NEXT_TCP, buf, total);
     }
 }
+
+static int tcp_send_pkt(tcp_conn_t* conn, uint8_t flags,
+                        const uint8_t* data, uint32_t len) {
+    return tcp_send_at(conn, flags, data, len, conn->snd_nxt);
+}
+
 
 static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
                                const uint8_t* data, uint32_t len) {
@@ -194,23 +200,24 @@ static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
 
             uint32_t iss;
             __asm__ volatile("rdtsc" : "=a"(iss) : : "edx");
-            child->snd_nxt = iss;
+            child->snd_nxt = iss + 1;
             child->iss = iss;
 
-            kprintf("[TCP] SYN+ACK: rcv_nxt=%u snd_nxt=%u\n",
-                    child->rcv_nxt, child->snd_nxt);
-            tcp_send_pkt(child, TCP_SYN | TCP_ACK, NULL, 0);
-            child->snd_nxt++;
-            kprintf("[TCP] SYN+ACK sent for incoming connection to port %u\n",
-                    dst_port);
-
-            /* Enqueue on listener's accept queue */
+            /* Queue before sending so any final ACK is visible to accept. */
             if (listener->accept_count < TCP_BACKLOG) {
                 listener->accept_queue[listener->accept_tail] = child;
                 listener->accept_tail = (listener->accept_tail + 1) % TCP_BACKLOG;
                 listener->accept_count++;
+            } else {
+                child->state = TCP_CLOSED;
+                child->used = 0;
+                spinlock_release(&tcp_lock, flags);
+                return;
             }
+            /* IPv4/IPv6 neighbor resolution may poll RX, which can reenter
+             * this handler. Never hold the transport lock across it. */
             spinlock_release(&tcp_lock, flags);
+            tcp_send_at(child, TCP_SYN | TCP_ACK, NULL, 0, iss);
             return;
         }
 
@@ -235,7 +242,7 @@ static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
                            rst_buf, TCP_HDR_LEN);
             } else {
                 uint8_t my_ip6[16];
-                ipv6_get_lladdr(my_ip6);
+                ipv6_pick_source(src_ip, my_ip6);
                 rst->checksum = tcp_checksum_pseudo(rst_buf, TCP_HDR_LEN,
                                                      my_ip6, src_ip, AF_INET6);
                 ipv6_send(src_ip, IPV6_NEXT_TCP, rst_buf, TCP_HDR_LEN);
@@ -287,7 +294,7 @@ static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
         break;
 
     case TCP_SYN_RECEIVED:
-        if (tcp_flags & TCP_ACK) {
+        if ((tcp_flags & TCP_ACK) && ack == conn->snd_nxt) {
             conn->state = TCP_ESTABLISHED;
             kprintf("[TCP] Incoming connection established (%s)\n",
                     af == AF_INET ? "IPv4" : "IPv6");
@@ -309,29 +316,29 @@ static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
         break;
 
     case TCP_ESTABLISHED:
-        if (tcp_flags & TCP_FIN) {
-            conn->rcv_nxt = seq + 1;
-            conn->state = TCP_CLOSE_WAIT;
-            tcp_send_pkt(conn, TCP_ACK, NULL, 0);
-            kprintf("[TCP] FIN received, entering CLOSE_WAIT\n");
-            on_close_cb = conn->on_close;
-            break;
-        }
         if (payload_len > 0) {
-            if (seq == conn->rcv_nxt && !conn->recv_done) {
-                conn->rcv_nxt = seq + payload_len;
-                tcp_send_pkt(conn, TCP_ACK, NULL, 0);
-                on_recv_cb = conn->on_recv;
-                recv_data_len = payload_len;
-                uint32_t copy = payload_len < TCP_MSS ? payload_len : TCP_MSS;
-                kmemcpy(recv_copy, payload, copy);
-                kmemcpy(conn->recv_buf, recv_copy, copy);
-                conn->recv_len = copy;
-                conn->recv_done = 1;
-            } else if (seq != conn->rcv_nxt) {
-                tcp_send_pkt(conn, TCP_ACK, NULL, 0);
+            if (seq == conn->rcv_nxt) {
+                if (conn->on_recv && payload_len <= sizeof recv_copy) {
+                    on_recv_cb = conn->on_recv;
+                    recv_data_len = payload_len;
+                    kmemcpy(recv_copy, payload, payload_len);
+                    conn->rcv_nxt += payload_len;
+                } else if (!conn->on_recv &&
+                           payload_len <= sizeof conn->recv_buf - conn->recv_len) {
+                    kmemcpy(conn->recv_buf + conn->recv_len, payload, payload_len);
+                    conn->recv_len += payload_len;
+                    conn->recv_done = 1;
+                    conn->rcv_nxt += payload_len;
+                }
             }
         }
+        if ((tcp_flags & TCP_FIN) && seq + payload_len == conn->rcv_nxt) {
+            conn->rcv_nxt++;
+            conn->state = TCP_CLOSE_WAIT;
+            kprintf("[TCP] FIN received, entering CLOSE_WAIT\n");
+            on_close_cb = conn->on_close;
+        }
+        if (payload_len || (tcp_flags & TCP_FIN)) tcp_send_pkt(conn, TCP_ACK, NULL, 0);
         /* ACK processing: track peer's advertised window, update snd_una,
            and clear retransmission buffer when data is acknowledged */
         if (tcp_flags & TCP_ACK) {
@@ -349,50 +356,55 @@ static void tcp_handle_common(int af, const void* src_ip, const void* dst_ip,
         break;
 
     case TCP_FIN_WAIT1:
-        if ((tcp_flags & TCP_FIN) && (tcp_flags & TCP_ACK)) {
-            conn->rcv_nxt = seq + 1;
-            conn->state = TCP_TIME_WAIT;
-            conn->timewait_ms = 60000;
+    case TCP_FIN_WAIT2: {
+        int fin_acked = (tcp_flags & TCP_ACK) && ack == conn->snd_nxt;
+        int fin_received = (tcp_flags & TCP_FIN) && seq + payload_len == conn->rcv_nxt;
+        if (fin_acked) conn->fin_rto_remaining = 0;
+        if (fin_received) {
+            conn->rcv_nxt++;
+            if (conn->state == TCP_FIN_WAIT2 || fin_acked) {
+                conn->state = TCP_TIME_WAIT;
+                conn->timewait_ms = 60000;
+            } else {
+                conn->state = TCP_CLOSING;
+            }
             tcp_send_pkt(conn, TCP_ACK, NULL, 0);
-            conn->fin_rto_remaining = 0;
-        } else if (tcp_flags & TCP_FIN) {
-            conn->rcv_nxt = seq + 1;
-            conn->state = TCP_CLOSING;
-            tcp_send_pkt(conn, TCP_ACK, NULL, 0);
-        } else if (tcp_flags & TCP_ACK) {
+        } else if (conn->state == TCP_FIN_WAIT1 && fin_acked) {
             conn->state = TCP_FIN_WAIT2;
-            conn->fin_rto_remaining = 0;
-        }
-        break;
-
-    case TCP_FIN_WAIT2:
-        if (tcp_flags & TCP_FIN) {
-            conn->rcv_nxt = seq + 1;
-            conn->state = TCP_TIME_WAIT;
             conn->timewait_ms = 60000;
-            tcp_send_pkt(conn, TCP_ACK, NULL, 0);
         }
         break;
+    }
 
     case TCP_CLOSE_WAIT:
+        if (tcp_flags & TCP_FIN) tcp_send_pkt(conn, TCP_ACK, NULL, 0);
         break;
 
     case TCP_CLOSING:
-        if (tcp_flags & TCP_ACK) conn->state = TCP_TIME_WAIT;
+        if ((tcp_flags & TCP_ACK) && ack == conn->snd_nxt) {
+            conn->state = TCP_TIME_WAIT;
+            conn->timewait_ms = 60000;
+            conn->fin_rto_remaining = 0;
+        }
+        if (tcp_flags & TCP_FIN) tcp_send_pkt(conn, TCP_ACK, NULL, 0);
         break;
 
     case TCP_LAST_ACK:
-        if (tcp_flags & TCP_ACK) {
+        if ((tcp_flags & TCP_ACK) && ack == conn->snd_nxt) {
             conn->state = TCP_CLOSED;
             conn->used = 0;
             conn->fin_rto_remaining = 0;
             kprintf("[TCP] Connection closed\n");
+        } else if (tcp_flags & TCP_FIN) {
+            tcp_send_pkt(conn, TCP_ACK, NULL, 0);
         }
         break;
 
     case TCP_TIME_WAIT:
-        /* Start 2MSL timer (60s). tcp_tick() frees when it expires. */
-        conn->timewait_ms = 60000;
+        if ((tcp_flags & TCP_FIN) && seq + payload_len + 1 == conn->rcv_nxt) {
+            conn->timewait_ms = 60000;
+            tcp_send_pkt(conn, TCP_ACK, NULL, 0);
+        }
         break;
 
     default:
@@ -446,6 +458,8 @@ tcp_conn_t* tcp_listen(int af, uint16_t port,
     conn->on_connect = on_connect;
     conn->on_recv = NULL;
     conn->on_close = NULL;
+    conn->recv_done = 0;
+    conn->recv_len = 0;
 
     spinlock_release(&tcp_lock, flags);
     kprintf("[TCP] Listening on port %u\n", port);
@@ -477,6 +491,8 @@ tcp_conn_t* tcp_connect(int af, const void* dst_ip, uint16_t dst_port,
     conn->closed = 0;
     conn->on_recv = NULL;
     conn->on_close = NULL;
+    conn->recv_done = 0;
+    conn->recv_len = 0;
     conn->on_connect = NULL;
 
     uint32_t iss;
@@ -598,10 +614,10 @@ int tcp_close(tcp_conn_t* conn) {
     if (conn->state == TCP_ESTABLISHED || conn->state == TCP_CLOSE_WAIT) {
         conn->state = conn->state == TCP_ESTABLISHED ?
                       TCP_FIN_WAIT1 : TCP_LAST_ACK;
-        conn->snd_nxt++;
+        uint32_t fin_seq = conn->snd_nxt++;
         conn->fin_rto_remaining = 1000;
         spinlock_release(&tcp_lock, flags);
-        tcp_send_pkt(conn, TCP_FIN | TCP_ACK, NULL, 0);
+        tcp_send_at(conn, TCP_FIN | TCP_ACK, NULL, 0, fin_seq);
         return ERR_OK;
     }
 
@@ -619,7 +635,7 @@ void tcp_tick(void) {
         if (!c->used) continue;
 
         /* TIME_WAIT 2MSL timer */
-        if (c->state == TCP_TIME_WAIT) {
+        if (c->state == TCP_TIME_WAIT || c->state == TCP_FIN_WAIT2) {
             if (c->timewait_ms <= 10) {
                 c->state = TCP_CLOSED;
                 c->used = 0;
@@ -653,21 +669,16 @@ void tcp_tick(void) {
         }
 
         /* FIN retransmission */
-        if ((c->state == TCP_FIN_WAIT1 || c->state == TCP_LAST_ACK) &&
+        if ((c->state == TCP_FIN_WAIT1 || c->state == TCP_LAST_ACK || c->state == TCP_CLOSING) &&
             c->fin_rto_remaining > 0) {
             if (c->fin_rto_remaining <= 10) {
                 c->fin_rto_ms = (c->fin_rto_ms * 2 > 60000) ? 60000 : (c->fin_rto_ms ? c->fin_rto_ms * 2 : 2000);
                 c->fin_rto_remaining = c->fin_rto_ms;
 
+                uint32_t fin_seq = c->snd_nxt - 1;
                 spinlock_release(&tcp_lock, flags);
-                tcp_send_pkt(c, TCP_FIN | TCP_ACK, NULL, 0);
+                tcp_send_at(c, TCP_FIN | TCP_ACK, NULL, 0, fin_seq);
                 spinlock_acquire(&tcp_lock, &flags);
-
-                /* Re-check connection after lock re-acquire */
-                if (!c->used ||
-                    (c->state != TCP_FIN_WAIT1 && c->state != TCP_LAST_ACK))
-                    continue;
-                c->snd_nxt++;
             } else {
                 c->fin_rto_remaining -= 10;
             }
@@ -782,7 +793,7 @@ int tcp_conn_connect(tcp_conn_t* c, const void* dst_ip,
         c->local_ip.v4 = ipv4_get_addr();
     } else {
         kmemcpy(c->remote_ip.v6, dst_ip, 16);
-        ipv6_get_lladdr(c->local_ip.v6);
+        ipv6_pick_source(c->remote_ip.v6, c->local_ip.v6);
     }
 
     uint32_t iss;
@@ -873,10 +884,16 @@ tcp_conn_t* tcp_conn_accept(tcp_conn_t* c, int timeout_ms) {
         spinlock_acquire(&tcp_lock, &flags);
         if (c->accept_count > 0) {
             tcp_conn_t* child = c->accept_queue[c->accept_head];
-            c->accept_head = (c->accept_head + 1) % TCP_BACKLOG;
-            c->accept_count--;
-            spinlock_release(&tcp_lock, flags);
-            return child;
+            if (child && (child->state == TCP_ESTABLISHED || child->state == TCP_CLOSE_WAIT)) {
+                c->accept_head = (c->accept_head + 1) % TCP_BACKLOG;
+                c->accept_count--;
+                spinlock_release(&tcp_lock, flags);
+                return child;
+            }
+            if (!child || child->state == TCP_CLOSED) {
+                c->accept_head = (c->accept_head + 1) % TCP_BACKLOG;
+                c->accept_count--;
+            }
         }
         spinlock_release(&tcp_lock, flags);
         thread_sleep((uint64_t)step);
@@ -893,6 +910,7 @@ int tcp_conn_recv(tcp_conn_t* c, uint8_t* buf, uint32_t size, int timeout_ms) {
     if (c->state != TCP_ESTABLISHED && c->state != TCP_CLOSE_WAIT)
         return ERR_AGAIN;
 
+    if (!size) return 0;
     int step = 50;
     int steps = timeout_ms / step;
     for (int i = 0; i < steps; i++) {
@@ -902,12 +920,18 @@ int tcp_conn_recv(tcp_conn_t* c, uint8_t* buf, uint32_t size, int timeout_ms) {
         if (c->recv_done) {
             uint32_t copy = c->recv_len < size ? c->recv_len : size;
             kmemcpy(buf, c->recv_buf, copy);
-            c->recv_done = 0;
-            c->recv_len = 0;
+            uint32_t pending = c->recv_len - copy;
+            for (uint32_t j = 0; j < pending; ++j) c->recv_buf[j] = c->recv_buf[j + copy];
+            c->recv_len = pending;
+            c->recv_done = (pending != 0);
+            if (copy && c->state == TCP_ESTABLISHED) tcp_send_pkt(c, TCP_ACK, NULL, 0);
             spinlock_release(&tcp_lock, flags);
             return (int)copy;
         }
-        if (c->state == TCP_CLOSED) { spinlock_release(&tcp_lock, flags); return 0; }
+        if (c->state == TCP_CLOSED || c->state == TCP_CLOSE_WAIT) {
+            spinlock_release(&tcp_lock, flags);
+            return 0;
+        }
         spinlock_release(&tcp_lock, flags);
         thread_sleep((uint64_t)step);
     }

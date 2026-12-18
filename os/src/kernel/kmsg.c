@@ -18,6 +18,11 @@ void kmsg_putchar(char c) {
     kmsg_head = next;
 }
 
+void kmsg_replay(void (*put)(char)) {
+    uint32_t i = kmsg_tail, end = kmsg_head;
+    for (; i != end; i = (i + 1) & KMSG_MASK) put(kmsg_buf[i]);
+}
+
 void kmsg_dump(void) {
     kprintf("\n====== KMSG DUMP ======\n");
     uint32_t t = kmsg_tail;

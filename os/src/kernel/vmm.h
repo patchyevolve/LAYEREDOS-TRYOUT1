@@ -7,6 +7,7 @@
 #define PAGE_WRITE      (1ULL << 1)
 #define PAGE_USER       (1ULL << 2)
 #define PAGE_HUGE       (1ULL << 7)
+#define PAGE_FILE_OWNED (1ULL << 10) /* release through the backing object */
 #define PAGE_NX         (1ULL << 63)
 
 typedef uint64_t page_entry_t;

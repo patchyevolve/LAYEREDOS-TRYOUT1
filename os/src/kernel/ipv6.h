@@ -31,6 +31,7 @@ int  ipv6_register_handler(uint8_t next_header, ipv6_handler_t handler);
 void ipv6_set_addr(const uint8_t* addr);
 int  ipv6_has_global_addr(void);
 void ipv6_get_lladdr(uint8_t* addr_out);
+void ipv6_pick_source(const uint8_t* dst, uint8_t* out);
 
 /* Multicast group membership */
 #define IPV6_MAX_MCAST_GROUPS 8

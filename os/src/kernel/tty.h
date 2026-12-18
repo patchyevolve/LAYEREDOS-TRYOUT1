@@ -74,6 +74,7 @@ typedef struct tty {
 
     /* ISR -> process-context signal delivery */
     volatile int sig_pending;
+    uint64_t sig_pgid;
     work_item_t sig_work;
 
     /* VFS node */
@@ -95,5 +96,6 @@ int64_t tty_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_
 /* Job control */
 uint64_t tty_get_fg_pgid(void);
 void  tty_set_fg_pgid(uint64_t pgid);
+void  tty_dispatch_signals(void);
 
 #endif
