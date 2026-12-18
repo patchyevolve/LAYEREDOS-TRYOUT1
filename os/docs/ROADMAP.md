@@ -865,7 +865,9 @@ for SMP.
 
 ---
 
-## STAGE 8 — Service Layer `0%`
+## STAGE 8 — Service Layer (open)
+
+See [Stage 8 closeout](STAGE8_CLOSEOUT.md) for the release gate and remaining work.
 
 The service layer is the **userspace runtime infrastructure** that turns a kernel
 into a usable operating system. It is built in five phases, each depending on

@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "vfs.h"
 #include "tcp.h"
 #include "ndp.h"
 #include "icmpv6.h"
@@ -176,7 +177,7 @@ static int test_socket_refcount(void) {
 
     /* Register, lookup, unregister cycle */
     int fd = sock_register(s);
-    if (fd < 0 || fd >= 32) {
+    if (fd<3 || fd>=VFS_MAX_FDS) {
         kprintf("[TEST] socket_refcount: FAIL — sock_register returned %d\n", fd);
         return TEST_FAIL;
     }
@@ -194,9 +195,7 @@ static int test_socket_refcount(void) {
         return TEST_FAIL;
     }
 
-    /* Final release should free (refcount 1 -> 0) */
-    socket_release(s);
-    /* Can't touch s after this — just verify no crash above */
+    /* Unregister dropped the descriptor-owned reference. */
 
     kprintf("[TEST] socket_refcount: PASS\n");
     return TEST_PASS;
@@ -333,6 +332,13 @@ void net_self_test(void) {
     if (test_icmpv6_ns_parse() == TEST_PASS) pass++; else fail++;
     if (test_socket_refcount() == TEST_PASS) pass++; else fail++;
     if (test_udp_queue_roundtrip() == TEST_PASS) pass++; else fail++;
+    if (udp_test_wire_checksums()) {
+        pass++;
+        kprintf("[TEST] udp_standard_wire_checksums: PASS\n");
+    } else {
+        fail++;
+        kprintf("[TEST] udp_standard_wire_checksums: FAIL\n");
+    }
     if (test_e1000_model_table() == TEST_PASS) pass++; else fail++;
 
     kprintf("[TEST] === Results: %d pass, %d fail ===\n", pass, fail);

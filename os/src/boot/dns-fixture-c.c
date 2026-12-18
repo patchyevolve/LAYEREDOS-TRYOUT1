@@ -53,6 +53,13 @@ int main(int argc, char** argv) {
         return 7;
     }
     puts("DNS-GATE TCP fallback PASS");
+    ret=lease?dns_lookup4("retry.test",found,6000)
+             :dns_lookup4_at("retry.test",resolver,found,6000);
+    if (ret || memcmp(want,found,4)) {
+        printf("DNS-GATE lost first query failed errno=%d\n",errno);
+        return 8;
+    }
+    puts("DNS-GATE dropped first UDP query PASS");
     puts("DNS-GATE PASS");
     return 0;
 }

@@ -28,9 +28,12 @@
 #include "procfs.h"
 #include "futex.h"
 #include "epoll.h"
+#include "eventfd.h"
 #include "pipe.h"
 #include "shm.h"
 #include "fcntl.h"
+#include "work.h"
+#include "hal.h"
 
 #ifdef KERNEL_SELF_TEST
 
@@ -207,7 +210,6 @@ static int test_socket_lifecycle_extended(void) {
     found = sock_lookup(fd);
     ASSERT_NULL(found, "sock_lookup after unregister");
 
-    socket_release(tcp_s);  /* refcount 1 -> 0, should free */
 
     /* UDP socket */
     socket_t* udp_s = socket_alloc(AF_INET6, SOCK_DGRAM, 0);
@@ -250,6 +252,13 @@ static int test_tcp_retransmission(void) {
 
     /* Manually set up as ESTABLISHED with pending retransmission */
     c->state = TCP_ESTABLISHED;
+    /* A timer fixture needs no ARP and no network peer. Sending onto the
+     * local receive queue advances no guest link or neighbor timers. */
+    c->local_ip.v4=ipv4_from_bytes(127,0,0,1);
+    c->remote_ip.v4=ipv4_from_bytes(127,0,0,2);
+    c->local_port=45100;
+    c->remote_port=45101;
+    c->snd_nxt=2000;
     c->retrans_len = 64;
     c->retrans_seq = 1000;
     c->rto_remaining = 0;   /* expired — will fire on next tcp_tick */
@@ -259,9 +268,10 @@ static int test_tcp_retransmission(void) {
     /* Call tcp_tick — should process this connection */
     tcp_tick();
 
-    /* After retransmit, rto_remaining should be reset to rto_ms (200) */
+    /* The timer re-arms, but retry does not rewrite snd_nxt. */
     ASSERT_NE(c->rto_remaining, 0, "rto_remaining should be reset after retransmit");
-    ASSERT_NE(c->retrans_len, 0, "retrans_len should remain set");
+    ASSERT_EQ(c->retrans_len,64,"retry should remain pending without a peer");
+    ASSERT_EQ(c->snd_nxt,2000,"retry must use the saved sequence without moving the frontier");
 
     tcp_conn_destroy(c);
     kprintf("[TEST] tcp_retransmission: PASS\n");
@@ -1442,6 +1452,31 @@ static int test_procfs_basic(void) {
     buf[n] = '\0';
     if (kstrstr(buf, "Name:") == NULL) { kprintf("  /proc/1/status no Name:\n"); pass = 0; goto done; }
 
+    /* Native shells lack setuid capability; exercise an actual low-UID
+     * reader using a disposable test process, not a privileged ELF. */
+    if (current_thread) {
+        process_t* reader = process_create("procfs-reader", 1);
+        if (!reader) { pass = 0; goto done; }
+        reader->uid = reader->euid = 51;
+        thread_t* thread = current_thread;
+        process_t* prior = thread->proc;
+        cpu_flags_t irq = hal_save_irq();
+        thread->proc = reader;
+        fd = vfs_open("/proc/1/maps", O_RDONLY);
+        n = fd < 0 ? fd : (int)vfs_read(fd, buf, sizeof(buf));
+        if (fd >= 0) vfs_close(fd);
+        char fd_name[OP_DIR_NAME_CAP];
+        fd=vfs_open("/proc/1/fd",O_RDONLY);
+        int dir_result=fd<0?fd:vfs_dir_name_at(fd,0,fd_name);
+        if (fd>=0) vfs_close(fd);
+        thread->proc = prior;
+        hal_restore_irq(irq);
+        process_exit(reader, 0);
+        process_reap(reader);
+        if (n != ERR_PERM) { kprintf("  /proc/1/maps unexpected result for unrelated UID: %d\n", n); pass = 0; }
+        if (dir_result!=ERR_PERM) { kprintf("  /proc/1/fd unexpected result: %d\n",dir_result); pass=0; }
+    }
+
 done:
     kprintf("[TEST] procfs_basic: %s\n", pass ? "PASS" : "FAIL");
     return pass ? TEST_PASS : TEST_FAIL;
@@ -1522,6 +1557,26 @@ static int test_epoll_basic(void) {
 
     /* Remove from epoll */
     ASSERT_ERR_OK(do_epoll_ctl(epfd, EPOLL_CTL_DEL, fds[0], NULL), "epoll_ctl DEL");
+
+    int watchers[24];
+    ev.events=EPOLLIN|EPOLLET;
+    for (unsigned i=0;i<24;i++) {
+        watchers[i]=kernel_eventfd(0,EFD_NONBLOCK);
+        ASSERT_TRUE(watchers[i]>=0,"allocate independent watched counter");
+        ev.data=i;
+        ASSERT_ERR_OK(do_epoll_ctl(epfd,EPOLL_CTL_ADD,watchers[i],&ev),"watch counter");
+    }
+    ASSERT_EQ(do_epoll_wait(epfd,out,4,0),0,"initial probes only");
+    uint64_t idle_before=epoll_test_poll_count(epfd);
+    ASSERT_EQ(do_epoll_wait(epfd,out,4,20),0,"idle timeout");
+    ASSERT_EQ(epoll_test_poll_count(epfd),idle_before,"no polling of idle notification sources");
+    uint64_t value=1;
+    ASSERT_EQ(vfs_write(watchers[19],&value,8),8,"one source raised");
+    ASSERT_EQ(do_epoll_wait(epfd,out,4,20),1,"only the marked source was ready");
+    ASSERT_EQ(out[0].data,19,"correct notification identity");
+    ASSERT_EQ(epoll_test_poll_count(epfd),idle_before+1,"only the ready fd was polled");
+    if (vfs_read(watchers[19],&value,8)!=8) return TEST_FAIL;
+    for (unsigned i=0;i<24;i++) vfs_close(watchers[i]);
 
     /* Close everything */
     vfs_close(epfd);
@@ -2028,60 +2083,67 @@ static int sched_verify(void) {
     return errors == 0 ? 0 : -1;
 }
 
-/* ============================================================
- * SMP Test: work stealing (sched_steal_thread)
- *
- * CPU0 creates N%run queue threads.  CPU1 (idle) should steal
- * some via sched_steal_thread().  Verifies:
- *   - CPU1 rq_total increases (stealing occurred)
- *   - all threads complete via thread_join
- *   - sched_verify() invariant passes
- * ============================================================ */
+/* Scheduler migration must run actual work on another CPU. A single
+ * rq_total sample misses a worker which that CPU already took out to run. */
 #define STEAL_NTHREADS 32
-static volatile int steal_running;
+static int steal_running;
+static uint64_t steal_cpus;
 
 static void steal_worker(void* arg) {
     (void)arg;
-    while (steal_running) thread_yield();
+    uint64_t observed=0;
+    while (__atomic_load_n(&steal_running,__ATOMIC_ACQUIRE)) {
+        uint64_t here=1ULL<<smp_cpu_id();
+        if (here!=observed) {
+            observed=here;
+            __atomic_fetch_or(&steal_cpus,here,__ATOMIC_RELEASE);
+        }
+        thread_yield();
+    }
     thread_exit(0);
 }
 
 static int test_sched_steal(void) {
-    if (!smp_enabled || smp_nr_cpus() < 2) {
+    if (!smp_enabled || smp_nr_cpus()<2) {
         kprintf("[TEST] test_sched_steal: SKIP (SMP < 2)\n");
         return TEST_PASS;
     }
 
+    const int origin=smp_cpu_id(),target=origin?0:1;
+    const uint64_t eligible=(1ULL<<origin)|(1ULL<<target);
     thread_t* threads[STEAL_NTHREADS];
-
-    steal_running = 1;
-    for (int i = 0; i < STEAL_NTHREADS; i++) {
-        threads[i] = thread_create(steal_worker, NULL, THREAD_DEF_PRIO, "steal-w");
-        ASSERT_NOT_NULL(threads[i], "thread_create");
-        sched_add_thread(threads[i]);
+    unsigned created=0;
+    __atomic_store_n(&steal_cpus,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&steal_running,1,__ATOMIC_RELEASE);
+    for (;created<STEAL_NTHREADS;created++) {
+        thread_t* t=thread_create(steal_worker,NULL,THREAD_DEF_PRIO,"steal-w");
+        if (!t) break;
+        threads[created]=t;
+        sched_set_thread_affinity(t,eligible);
+        sched_place_thread(t,origin); /* every worker starts on the origin */
     }
+    /* Ask the idle target to schedule without enqueueing work on it. */
+    smp_send_reschedule(target);
+    const uint64_t start=hal_timer_get_ns(),deadline=start+800000000ULL;
+    uint64_t observed;
+    do {
+        observed=__atomic_load_n(&steal_cpus,__ATOMIC_ACQUIRE);
+        if ((observed&eligible)==eligible || created!=STEAL_NTHREADS) break;
+        thread_sleep_monotonic(2000000ULL);
+    } while (!sched_deadline_reached(hal_timer_get_ns(),deadline));
+    int queue_ok=sched_verify();
+    int joined=1;
+    __atomic_store_n(&steal_running,0,__ATOMIC_RELEASE);
+    for (unsigned i=0;i<created;i++) if (thread_join(threads[i],NULL)) joined=0;
 
-    /* Wait for CPU1 to steal threads. BSP → AP reschedule IPI
-     * fires every ~10ms; 500ms gives ~50 steal opportunities. */
-    thread_sleep(500);
-
-    uint32_t cpu1_rq = per_cpu_data[1]->rq_total;
-    ASSERT_TRUE(cpu1_rq > 0, "CPU1 should have stolen >= 1 thread");
-
-    /* Every thread's cpu_queue must be valid */
-    for (int i = 0; i < STEAL_NTHREADS; i++) {
-        int cq = threads[i]->cpu_queue;
-        ASSERT_TRUE(cq >= 0 && cq < smp_nr_cpus(), "thread cpu_queue in range");
+    if (created!=STEAL_NTHREADS || observed!=eligible || queue_ok || !joined) {
+        kprintf("[FAIL] test_sched_steal: origin=%d target=%d expected=%llx ran=%llx workers=%u join=%d elapsed_ms=%llu\n",
+                origin,target,(unsigned long long)eligible,(unsigned long long)observed,
+                created,joined,(unsigned long long)((hal_timer_get_ns()-start)/1000000));
+        return TEST_FAIL;
     }
-
-    ASSERT_ERR_OK(sched_verify(), "sched_verify after steal");
-
-    steal_running = 0;
-    for (int i = 0; i < STEAL_NTHREADS; i++)
-        thread_join(threads[i], NULL);
-
-    kprintf("[TEST] test_sched_steal: %d threads, CPU1 rq=%u, PASS\n",
-            STEAL_NTHREADS, cpu1_rq);
+    kprintf("[TEST] test_sched_steal: work executed on CPU%d and CPU%d; %u workers reaped, PASS\n",
+            origin,target,created);
     return TEST_PASS;
 }
 
@@ -2169,8 +2231,8 @@ static volatile int aff_running;
 
 static void aff_worker(void* arg) {
     (void)arg;
-    aff_ran = 1;
-    while (aff_running) thread_yield();
+    __atomic_store_n(&aff_ran,1,__ATOMIC_RELEASE);
+    while (__atomic_load_n(&aff_running,__ATOMIC_ACQUIRE)) thread_yield();
     thread_exit(0);
 }
 
@@ -2195,12 +2257,22 @@ static int test_sched_affinity_pin(void) {
 
     sched_add_thread(t);
 
-    /* Wait for the worker to run */
-    thread_sleep(300);
-    ASSERT_TRUE(aff_ran, "worker ran");
-
-    aff_running = 0;
-    thread_join(t, NULL);
+    /* Keep the 300 ms budget, measured on the same monotonic clock as
+     * guest deadlines rather than an emulated TSC calibration. */
+    uint64_t start=hal_timer_get_ns(),deadline=start+300000000ULL;
+    while (!__atomic_load_n(&aff_ran,__ATOMIC_ACQUIRE) &&
+           !sched_deadline_reached(hal_timer_get_ns(),deadline))
+        thread_sleep_monotonic(2000000ULL);
+    int ran=__atomic_load_n(&aff_ran,__ATOMIC_ACQUIRE);
+    __atomic_store_n(&aff_running,0,__ATOMIC_RELEASE);
+    if (!ran) {
+        per_cpu_data_t* target=per_cpu_data[target_cpu];
+        kprintf("[TEST] affinity timeout cpu=%d state=%d queued_cpu=%d rq=%u pending=%d irq=%lu elapsed_ms=%lu\n",
+                target_cpu,t->state,t->cpu_queue,target->rq_total,target->need_reschedule,
+                target->irq_count,(hal_timer_get_ns()-start)/1000000ULL);
+        return TEST_FAIL;
+    }
+    thread_join(t,NULL);
 
     ASSERT_EQ(t->cpu_queue, target_cpu, "thread cpu_queue == target_cpu");
     ASSERT_ERR_OK(sched_verify(), "sched_verify after affinity pin");
@@ -2209,10 +2281,163 @@ static int test_sched_affinity_pin(void) {
     return TEST_PASS;
 }
 
+/* The host asserts every marker against the raw serial capture. The
+ * in-guest join alone cannot detect byte interleaving or dropped records. */
+#define CONSOLE_STRESS_ROUNDS 24
+static int console_gate_open;
+
+static void console_stress_worker(void* arg) {
+    int cpu = (int)(uintptr_t)arg;
+    while (!__atomic_load_n(&console_gate_open, __ATOMIC_ACQUIRE))
+        thread_yield();
+    for (int i = 0; i < CONSOLE_STRESS_ROUNDS; i++)
+        kprintf("[CONSOLE-RECORD] writer=%d cpu=%d round=%d payload=%s end=%d\n",
+                cpu, smp_cpu_id(), i,
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                i);
+    thread_exit(0);
+}
+
+static int test_console_record_smp(void) {
+    int n = smp_enabled ? smp_nr_cpus() : 1;
+    if (n > 16) n = 16;
+    thread_t* workers[16];
+    __atomic_store_n(&console_gate_open, 0, __ATOMIC_RELAXED);
+    int made = 0;
+    for (; made < n; made++) {
+        thread_t* t = thread_create(console_stress_worker, (void*)(uintptr_t)made,
+                                   THREAD_DEF_PRIO, "console-stress");
+        if (!t) break;
+        workers[made] = t;
+        sched_set_thread_affinity(t, 1ULL << made);
+        sched_add_thread(t);
+    }
+    __atomic_store_n(&console_gate_open, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < made; i++) thread_join(workers[i], NULL);
+    ASSERT_EQ(made, n, "console writer count");
+    char long_text[701];
+    for (size_t i = 0; i < sizeof(long_text) - 1; i++) long_text[i] = 'a' + i % 26;
+    long_text[sizeof(long_text) - 1] = '\0';
+    kprintf("[CONSOLE-LONG] %s end\n", long_text);
+    kprintf("[CONSOLE-RECORDS-DONE] %d x %d\n", n, CONSOLE_STRESS_ROUNDS);
+    return TEST_PASS;
+}
+
+static work_item_t work_gate_item;
+static unsigned work_gate_runs, work_gate_error, work_gate_order;
+static deferred_task_t work_gate_early, work_gate_late;
+static uint64_t work_gate_early_ns, work_gate_late_ns;
+
+static void work_gate_run(void* unused) {
+    (void)unused;
+    unsigned n=__atomic_add_fetch(&work_gate_runs,1,__ATOMIC_ACQ_REL);
+    if (n==1 && (work_queue_schedule(&system_wq,&work_gate_item) ||
+                work_queue_schedule(&system_wq,&work_gate_item)))
+        __atomic_store_n(&work_gate_error,1,__ATOMIC_RELEASE);
+}
+
+static void work_gate_record(void* arg) {
+    if ((uintptr_t)arg==1) {
+        work_gate_early_ns=hal_timer_get_ns();
+        if (!__sync_bool_compare_and_swap(&work_gate_order,0,1))
+            __atomic_store_n(&work_gate_error,2,__ATOMIC_RELEASE);
+    } else {
+        work_gate_late_ns=hal_timer_get_ns();
+        if (!__sync_bool_compare_and_swap(&work_gate_order,1,2))
+            __atomic_store_n(&work_gate_error,3,__ATOMIC_RELEASE);
+    }
+}
+
+static int test_work_queue_deadlines_run(void) {
+    ASSERT_NOT_NULL(system_wq.worker,"system worker never created");
+    work_gate_item.func=work_gate_run;
+    ASSERT_EQ(work_queue_schedule(&system_wq,&work_gate_item),ERR_OK,"queue immediate work");
+    ASSERT_EQ(work_flush(&work_gate_item),ERR_OK,"flush waits for original and coalesced rerun");
+    kprintf("[TEST] work_queue_deadlines: immediate work drained\n");
+    ASSERT_EQ(__atomic_load_n(&work_gate_runs,__ATOMIC_ACQUIRE),2,"duplicate scheduling ran more than once");
+    deferred_task_init(&work_gate_late,work_gate_record,(void*)2);
+    deferred_task_init(&work_gate_early,work_gate_record,(void*)1);
+    uint64_t start=hal_timer_get_ns();
+    ASSERT_EQ(deferred_task_schedule(&work_gate_late,120),ERR_OK,"queue later deadline");
+    ASSERT_EQ(deferred_task_schedule(&work_gate_early,45),ERR_OK,"earlier deadline wakes the worker");
+    uint64_t limit=start+1500000000ULL;
+    while (__atomic_load_n(&work_gate_order,__ATOMIC_ACQUIRE)!=2 &&
+           !sched_deadline_reached(hal_timer_get_ns(),limit))
+        thread_sleep_monotonic(5000000);
+    ASSERT_EQ(__atomic_load_n(&work_gate_order,__ATOMIC_ACQUIRE),2,"deferred tasks did not execute in deadline order");
+    ASSERT_EQ(__atomic_load_n(&work_gate_error,__ATOMIC_ACQUIRE),0,"work or deferred callback failed");
+    ASSERT_TRUE(work_gate_early_ns-start>=45000000 && work_gate_late_ns-start>=120000000,
+                "a deferred callback ran early");
+    kprintf("[TEST] work_queue_deadlines: PASS\n");
+    return TEST_PASS;
+}
+
+static int test_work_queue_deadlines(void) {
+    /* The kernel suite runs before final boot enables interrupts, but
+     * this test exercises a genuinely sleeping kworker and clock IRQs. */
+    cpu_flags_t flags=hal_save_irq();
+    hal_sti();
+    int result=test_work_queue_deadlines_run();
+    hal_restore_irq(flags);
+    return result;
+}
+
+typedef struct {int fd,new_fd,retired,early;} fd_lifetime_probe_t;
+static void fd_probe_destroy(void* arg) { ((fd_lifetime_probe_t*)arg)->retired=1; }
+static int64_t fd_probe_read(vfs_node_t* node,void* dst,uint64_t size,uint64_t offset) {
+    (void)offset;
+    if (!size) return 0;
+    fd_lifetime_probe_t* state=node->private_data;
+    if (vfs_close(state->fd)) return ERR_IO;
+    state->early=state->retired;
+    state->new_fd=kernel_eventfd(0,EFD_NONBLOCK);
+    *(char*)dst='R';
+    return 1;
+}
+static vfs_file_ops_t fd_probe_ops={.read=fd_probe_read};
+static vfs_fs_t fd_probe_fs={.name="fd-probe",.ops=&fd_probe_ops};
+
+static int test_inflight_descriptor(void) {
+    fd_lifetime_probe_t state={.fd=-1,.new_fd=-1};
+    vfs_node_t* node=kmalloc(sizeof *node);
+    ASSERT_NOT_NULL(node,"allocate temporary test node");
+    kmemset(node,0,sizeof *node);
+    node->fs=&fd_probe_fs;
+    node->private_data=&state;
+    node->dynamic=1;
+    node->refcount=1;
+    node->destructor=fd_probe_destroy;
+    cpu_flags_t flags;
+    spinlock_acquire(&vfs_global_lock,&flags);
+    vfs_fd_t* table=vfs_get_fd_table();
+    for (int i=3;i<VFS_MAX_FDS;i++)
+        if (!table[i].used) { state.fd=i; table[i]=(vfs_fd_t){.node=node,.used=1}; break; }
+    spinlock_release(&vfs_global_lock,flags);
+    if (state.fd<0) { vfs_put_node(node); return TEST_FAIL; }
+    char byte=0;
+    int rc=vfs_read(state.fd,&byte,1);
+    uint64_t offset=~0ULL;
+    if (state.new_fd>=0) {
+        spinlock_acquire(&vfs_global_lock,&flags);
+        offset=table[state.new_fd].offset;
+        spinlock_release(&vfs_global_lock,flags);
+        vfs_close(state.new_fd);
+    }
+    ASSERT_EQ(rc,1,"read should finish after close");
+    ASSERT_EQ(byte,'R',"read returned its original buffer contents");
+    ASSERT_EQ(state.early,0,"node must not retire during the read");
+    ASSERT_EQ(state.retired,1,"in-flight reference must be released");
+    ASSERT_EQ(state.new_fd,state.fd,"new object should reuse that slot");
+    ASSERT_EQ(offset,0,"old read may not advance the new object's offset");
+    return TEST_PASS;
+}
+
 void kernel_self_test(void) {
     kprintf("[TEST] === Kernel self-tests ===\n");
 
     int pass = 0, fail = 0;
+    if (test_work_queue_deadlines() == TEST_PASS) pass++; else fail++;
+    if (test_console_record_smp() == TEST_PASS) pass++; else fail++;
     if (test_kmalloc_free_roundtrip() == TEST_PASS) pass++; else fail++;
     if (test_kmalloc_edge_cases() == TEST_PASS) pass++; else fail++;
     if (test_vma_add_find_remove() == TEST_PASS) pass++; else fail++;
@@ -2257,6 +2482,7 @@ void kernel_self_test(void) {
     if (test_procfs_basic() == TEST_PASS) pass++; else fail++;
     if (test_futex_basic() == TEST_PASS) pass++; else fail++;
     if (test_epoll_basic() == TEST_PASS) pass++; else fail++;
+    if (test_inflight_descriptor() == TEST_PASS) pass++; else fail++;
     if (test_shm_basic() == TEST_PASS) pass++; else fail++;
     if (test_sysfs_basic() == TEST_PASS) pass++; else fail++;
     if (test_numa_basic() == TEST_PASS) pass++; else fail++;

@@ -10,6 +10,7 @@
 #include "unix.h"
 #include "kmalloc.h"
 #include "secure_boot.h"
+#include <sys/shm.h>
 
 #ifdef SECURITY_SELF_TEST
 
@@ -777,8 +778,8 @@ static int test_socketpair(void) {
     }
 
     /* Close sockets */
-    sock_close(s0);
-    sock_close(s1);
+    sock_unregister(sv[0]);
+    sock_unregister(sv[1]);
 
     kprintf("[TEST] socketpair: PASS\n");
     return TEST_PASS;
@@ -854,6 +855,41 @@ static int test_secure_boot(void) {
     return TEST_PASS;
 }
 
+/* The reference console is deliberately not allowed to grant itself
+ * arbitrary credentials. Run the DAC matrix in the test-only kernel,
+ * always restoring the boot thread's actual credentials and segment. */
+static int test_sysv_group_dac(void) {
+    ASSERT_TRUE(current_thread != NULL,"boot thread available");
+    static process_t fixture;
+    process_t* saved=current_thread->proc;
+    fixture.thread_count=1;
+    current_thread->proc=&fixture;
+    struct shm_permissions owner={1000,42,0640,0};
+    struct shmid_ds stat,change={4096,1001,0666};
+    int id=kernel_shmget(IPC_PRIVATE,PAGE_SIZE,0600);
+    int installed=id>0?kernel_shmctl(id,IPC_SET_PERMS,&owner):ERR_INVAL;
+    fixture.euid=1001; fixture.egid=42;
+    int member=kernel_shmctl(id,IPC_STAT,&stat);
+    int member_write=(int64_t)kernel_shmat(id,0,0);
+    int member_set=kernel_shmctl(id,IPC_SET,&change);
+    fixture.egid=43;
+    int outsider=kernel_shmctl(id,IPC_STAT,&stat);
+    fixture.euid=1000;
+    int self=kernel_shmctl(id,IPC_STAT,&stat);
+    int transfer=kernel_shmctl(id,IPC_SET,&change);
+    fixture.euid=fixture.egid=0;
+    int removed=id>0?kernel_shmctl(id,IPC_RMID,NULL):ERR_INVAL;
+    current_thread->proc=saved;
+    ASSERT_TRUE(installed==0 && self==0 && removed==0,"root and owner metadata");
+    ASSERT_EQ(member,0,"group read is allowed");
+    ASSERT_EQ(member_write,ERR_PERM,"group write mapping denied");
+    ASSERT_EQ(member_set,ERR_PERM,"group cannot edit metadata");
+    ASSERT_EQ(outsider,ERR_PERM,"unrelated credentials denied");
+    ASSERT_EQ(transfer,ERR_PERM,"owner cannot transfer uid");
+    kprintf("[TEST] sysv_group_dac: PASS\n");
+    return TEST_PASS;
+}
+
 void security_self_test(void) {
     kprintf("[TEST] === Security self-tests ===\n");
 
@@ -877,6 +913,7 @@ void security_self_test(void) {
     if (test_socketpair() == TEST_PASS) pass++; else fail++;
     if (test_no_new_privs() == TEST_PASS) pass++; else fail++;
     if (test_secure_boot() == TEST_PASS) pass++; else fail++;
+    if (test_sysv_group_dac() == TEST_PASS) pass++; else fail++;
 
     kprintf("[TEST] === Results: %d pass, %d fail ===\n", pass, fail);
 }

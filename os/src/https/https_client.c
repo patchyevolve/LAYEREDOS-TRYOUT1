@@ -46,14 +46,17 @@ static int case_name(const uint8_t *name, size_t n, const char *literal) {
 
 /* HTTP/1.x bounded framing: 1 complete, 2 close-framed, 0 incomplete.
  * Unsupported transfer encodings and ambiguous lengths fail closed. */
-static int frame(const uint8_t *p, size_t n, size_t cap, size_t *repo_body) {
+enum frame_mode { HTTP_TRANSPORT, HTTP_REPOSITORY, HTTP_DOWNLOAD };
+
+static int frame(const uint8_t *p, size_t n, size_t cap,
+                 enum frame_mode mode, size_t *body_offset) {
     size_t end = 0;
     while (end + 1 < n && (p[end] != '\r' || p[end+1] != '\n')) ++end;
     if (end + 1 >= n) return n >= 8192 ? -1 : 0;
     if (end < 12 || memcmp(p, "HTTP/1.", 7) || (p[7] != '0' && p[7] != '1') ||
         p[8] != ' ' || p[9] < '2' || p[9] > '5' ||
         p[10] < '0' || p[10] > '9' || p[11] < '0' || p[11] > '9') return -1;
-    if (repo_body && (memcmp(p + 9, "200", 3) || (end > 12 && p[12] != ' '))) return -1;
+    if (mode != HTTP_TRANSPORT && (memcmp(p + 9, "200", 3) || (end > 12 && p[12] != ' '))) return -1;
     int no_body = !memcmp(p + 9, "204", 3) || !memcmp(p + 9, "304", 3);
     size_t length = 0, pos = end + 2;
     int have_length = 0;
@@ -65,16 +68,16 @@ static int frame(const uint8_t *p, size_t n, size_t cap, size_t *repo_body) {
         if (end == pos) {
             size_t head = end + 2;
             if (no_body) { have_length = 1; length = 0; }
-            if (!have_length) return repo_body ? -1 : 2;
+            if (body_offset) *body_offset = head;
+            if (!have_length) return mode == HTTP_REPOSITORY ? -1 : 2;
             if (length > cap - head || n > head + length) return -1;
-            if (repo_body) *repo_body = head;
             return n == head + length;
         }
         size_t colon = pos;
         while (colon < end && p[colon] != ':') ++colon;
         if (colon == pos || colon == end || p[pos] <= ' ' || p[colon-1] <= ' ') return -1;
         if (case_name(p + pos, colon - pos, "transfer-encoding") ||
-            (repo_body && case_name(p + pos, colon - pos, "content-encoding"))) return -1;
+            (mode == HTTP_REPOSITORY && case_name(p + pos, colon - pos, "content-encoding"))) return -1;
         if (case_name(p + pos, colon - pos, "content-length")) {
             if (have_length) return -1;
             have_length = 1;
@@ -95,13 +98,24 @@ static int frame(const uint8_t *p, size_t n, size_t cap, size_t *repo_body) {
 
 int opertur_http_repo_body(const uint8_t *response, size_t len, size_t *body_offset) {
     if (!response || !body_offset || !len || len > OPERTUR_HTTP_CAP) return -1;
-    return frame(response, len, len, body_offset) == 1 ? 0 : -1;
+    return frame(response, len, len, HTTP_REPOSITORY, body_offset) == 1 ? 0 : -1;
+}
+
+int opertur_http_download_body(const uint8_t *response, size_t len, int authenticated_close,
+                               size_t *body_offset) {
+    if (!response || !body_offset || !len || len > OPERTUR_HTTP_CAP) return -1;
+    const int state = frame(response, len, len, HTTP_DOWNLOAD, body_offset);
+    /* Hash the bytes received, not a decoded representation. A
+     * close-delimited response needs TLS close_notify, never bare TCP EOF. */
+    return state == 1 || (state == 2 && authenticated_close) ? 0 : -1;
 }
 
 int opertur_https_fetch(int fd, const char *hostname, const uint8_t *anchors,
                         size_t anchors_len, const char *request, size_t request_len,
-                        uint8_t *response, size_t capacity, uint32_t *verify_flags) {
+                        uint8_t *response, size_t capacity, uint32_t *verify_flags,
+                        int *authenticated_close) {
     if (verify_flags) *verify_flags = 0;
+    if (authenticated_close) *authenticated_close = 0;
     struct timed_socket io = {.fd = fd};
     if (fd < 0 || !hostname || !*hostname || !anchors || !anchors_len ||
         !request || !request_len || request_len > 8192 || !response || !capacity ||
@@ -144,12 +158,13 @@ int opertur_https_fetch(int fd, const char *hostname, const uint8_t *anchors,
     while (used < capacity) {
         r = mbedtls_ssl_read(&ssl, response + used, capacity - used);
         if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY && state == 2) {
+            if (authenticated_close) *authenticated_close = 1;
             r = (int)used;
             goto finished;
         }
         if (r <= 0) { if (!r) r = MBEDTLS_ERR_SSL_INTERNAL_ERROR; goto done; }
         used += (size_t)r;
-        state = frame(response, used, capacity, NULL);
+        state = frame(response, used, capacity, HTTP_TRANSPORT, NULL);
         if (state == 1) { r = (int)used; goto finished; }
         if (state < 0) break;
     }

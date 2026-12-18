@@ -37,6 +37,8 @@ int  ipv4_register_handler(uint8_t protocol, ipv4_handler_t handler);
 void ipv4_set_addr(ipv4_addr_t addr);
 void ipv4_set_addr_prefix(ipv4_addr_t addr, int prefix_len);
 ipv4_addr_t ipv4_get_addr(void);
+int ipv4_is_loopback(ipv4_addr_t addr);
+ipv4_addr_t ipv4_pick_source(ipv4_addr_t dst);
 int  ipv4_get_prefix_len(void);
 
 #endif

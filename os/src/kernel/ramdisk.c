@@ -68,6 +68,7 @@ err_t ramdisk_init(void) {
     kstrncpy(ramdisk.fs.name, "ramdisk", 7);
     ramdisk.fs.root = &ramdisk.root;
     ramdisk.fs.ops = &ramdisk_ops;
+    ramdisk.fs.mappable=1;
 
     vfs_register_fs(&ramdisk.fs);
 

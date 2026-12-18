@@ -1,6 +1,7 @@
 #include "diag_efi.h"
+#include "../include/boot_limits.h"
 
-#define LIMIT (512ULL << 20)
+#define EFI_PLACEMENT_LIMIT (512ULL << 20)
 #define MAP_CAP (64U << 10)
 #define INFO_CAP 8192U
 #define PAGE 4096U
@@ -19,7 +20,25 @@ static const guid_t global = {0x8be4df61,0x93ca,0x11d2,{0xaa,0x0d,0x00,0xe0,0x98
 static const guid_t gop_id = {0x9042a9de,0x23dc,0x4a38,{0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
 static const guid_t acpi2 = {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
 static const guid_t acpi1 = {0xeb9d2d30,0x2d88,0x11d3,{0x9a,0x16,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
+#if defined(EFI_INSTALL)
+extern const u8 disk_begin[], disk_end[];
+static const char command[] = "opertur.secure-nvme-install";
+static const u16 ready[] = L"OPERtur: Secure Boot enforcement active; loading embedded installer.\r\n";
+#elif defined(EFI_DISK)
+static const char command[] = "opertur.secure-disk";
+static const char trial_a[] = "opertur.secure-trial-a";
+static const char trial_b[] = "opertur.secure-trial-b";
+static const u16 option_a[] = L"OPERTUR_TRIAL_A", option_b[] = L"OPERTUR_TRIAL_B";
+static const guid_t loaded_guid = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0x00,0xa0,0xc9,0x69,0x72,0x3b}};
+typedef struct {
+    u32 revision; handle parent; system_t* system; handle device;
+    void* path; void* reserved; u32 options_size; void* options;
+} loaded_t;
+static const u16 ready[] = L"OPERtur: Secure Boot enforcement active; loading embedded installed kernel.\r\n";
+#else
 static const char command[] = "opertur.diag-secure";
+static const u16 ready[] = L"OPERtur: Secure Boot enforcement active; loading embedded diagnostics.\r\n";
+#endif
 static u8* info;
 static u32 used;
 
@@ -89,8 +108,9 @@ static int add_map(const u8* map, usize bytes, usize stride) {
     for (usize i=0; i<bytes; i+=stride) {
         const desc_t* m=(const desc_t*)(map+i);
         const u64 start=m->start;
-        if (start>=LIMIT || !m->pages) continue;
-        const u64 len=m->pages>(LIMIT-start)/PAGE ? LIMIT-start : m->pages*PAGE;
+        if (start>=OPERTUR_BOOT_DIRECT_LIMIT || !m->pages) continue;
+        const u64 room=OPERTUR_BOOT_DIRECT_LIMIT-start;
+        const u64 len=m->pages>room/PAGE?room:m->pages*PAGE;
         const u32 type=(m->type==3 || m->type==4 || m->type==7) && !(m->attrs>>63) ? 1 : 2;
         if (count && ranges[count-1].type==type &&
             ranges[count-1].addr+ranges[count-1].len==start) {
@@ -116,12 +136,12 @@ static efi_status load_kernel(system_t* st) {
         e->phentsize!=sizeof(ph_t) || !e->phnum || e->phoff>n ||
         (u64)e->phnum*sizeof(ph_t)>n-e->phoff) return ERR(1);
     const ph_t* ph=(const ph_t*)(payload_begin+e->phoff);
-    u64 start=LIMIT, end=0;
+    u64 start=EFI_PLACEMENT_LIMIT, end=0;
     int bridge_ok=0;
     for (u16 i=0; i<e->phnum; i++) {
         const ph_t* p=&ph[i];
         if (p->type!=1 || !p->memsz) continue;
-        if (p->paddr<0x100000 || p->paddr>=LIMIT || p->memsz>LIMIT-p->paddr ||
+        if (p->paddr<0x100000 || p->paddr>=EFI_PLACEMENT_LIMIT || p->memsz>EFI_PLACEMENT_LIMIT-p->paddr ||
             p->off>n || p->filesz>n-p->off || p->filesz>p->memsz) return ERR(1);
         if (p->paddr<start) start=p->paddr;
         if (p->paddr+p->memsz>end) end=p->paddr+p->memsz;
@@ -151,23 +171,64 @@ efi_status efi_main(handle image, system_t* st) {
     if (GET_VAR(st)(L"SecureBoot",&global,0,&n,&sb) || n!=1 || sb!=1) goto untrusted;
     n=1;
     if (GET_VAR(st)(L"SetupMode",&global,0,&n,&setup) || n!=1 || setup!=0) goto untrusted;
-    say(st,L"OPERtur: Secure Boot enforcement active; loading embedded diagnostics.\r\n");
+    say(st,ready);
     u64 cr4;
     __asm__ volatile("mov %%cr4,%0":"=r"(cr4));
     if (cr4&(1U<<12)) goto unsupported;
     if (load_kernel(st)) goto unsupported;
 
-    u64 arena=LIMIT-1;
+    u64 arena=EFI_PLACEMENT_LIMIT-1;
     if (ALLOC_PAGES(st)(1,2,(INFO_CAP+MAP_CAP)/PAGE,&arena)) goto unsupported;
     info=(u8*)arena;
     u8* map=info+INFO_CAP;
     used=8;
-    u8* cmd=tag(1,8+sizeof(command));
+    const char* text=command;
+    usize len=sizeof(command);
+#if defined(EFI_DISK)
+    loaded_t* ld=0;
+    if (!((efi_status (*)(handle,const guid_t*,void**))st->boot->fn[16])
+            (image,&loaded_guid,(void**)&ld) && ld && ld->options &&
+            ld->options_size==sizeof(option_a)) {
+        if (same(ld->options,option_a,sizeof(option_a))) { text=trial_a; len=sizeof(trial_a); }
+        if (same(ld->options,option_b,sizeof(option_b))) { text=trial_b; len=sizeof(trial_b); }
+    }
+#endif
+    u8* cmd=tag(1,8+len);
     if (!cmd) goto unsupported;
-    copy(cmd+8,command,sizeof(command));
+    copy(cmd+8,text,len);
     u8* efi=tag(12,16);
     if (!efi) goto unsupported;
     ((u64*)efi)[1]=(u64)st;
+#if defined(EFI_INSTALL)
+    /* Expand the signed sparse 64 MiB disk template into reclaimed
+     * BootServicesData. The kernel PMM reserves it as a boot module. */
+    static const char module_name[] = "opertur.install-image";
+    const usize disk_size = 64U << 20;
+    u64 disk = EFI_PLACEMENT_LIMIT - 1;
+    if (ALLOC_PAGES(st)(1,4,disk_size/PAGE,&disk)) goto unsupported;
+    clear((void*)disk,disk_size);
+    const u8 *run = disk_begin;
+    usize prev_end = 0;
+    while (run != disk_end) {
+        u32 offset, length;
+        if ((usize)(disk_end-run) < 8) goto unsupported;
+        copy(&offset,run,4);
+        copy(&length,run+4,4);
+        run += 8;
+        if (!length || offset < prev_end || offset >= disk_size ||
+            length > disk_size-offset || length > (usize)(disk_end-run) ||
+            (offset|length) % PAGE) goto unsupported;
+        copy((void*)(disk+offset),run,length);
+        prev_end=(usize)offset+length;
+        run+=length;
+    }
+    if (!prev_end) goto unsupported;
+    u8* module = tag(3,16+sizeof(module_name));
+    if (!module) goto unsupported;
+    ((u32*)module)[2] = (u32)disk;
+    ((u32*)module)[3] = (u32)(disk+disk_size);
+    copy(module+16,module_name,sizeof(module_name));
+#endif
     add_gop(st);
     add_acpi(st);
 
@@ -195,6 +256,6 @@ untrusted:
     say(st,L"OPERtur: refusing to boot without Secure Boot in User Mode.\r\n");
     return ERR(26);
 unsupported:
-    say(st,L"OPERtur: cannot prepare diagnostic kernel on this firmware.\r\n");
+    say(st,L"OPERtur: cannot prepare embedded boot payload on this firmware.\r\n");
     return ERR(3);
 }

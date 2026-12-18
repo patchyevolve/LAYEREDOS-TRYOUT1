@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "pipe.h"
+#include "epoll.h"
 #include "pmm.h"
 #include "kmalloc.h"
 #include "sched.h"
@@ -24,6 +25,7 @@ static void pipe_end_drop(pipe_t* p, int reader) {
         p->write_closed = 1;
         sched_wake(&p->readers);
     }
+    epoll_signal_source(p);
     spinlock_release(&p->lock, flags);
     if (__sync_fetch_and_sub(&p->refcount, 1) == 1) kfree(p);
 }
@@ -44,7 +46,10 @@ static int64_t pipe_read(vfs_node_t* node, void* buf, uint64_t count, uint64_t o
                 ((uint8_t*)buf)[done++] = p->buf[p->read_pos];
                 p->read_pos = (p->read_pos + 1) % PIPE_BUF_SIZE;
             }
-            p->count -= chunk;
+            int became_writable=p->count==PIPE_BUF_SIZE;
+            if (became_writable) ++p->write_epoch;
+            p->count-=chunk;
+            if (became_writable) epoll_signal_source(p);
             if (p->writers.waiters) sched_wake(&p->writers);
             spinlock_release(&p->lock, _sflags);
         } else {
@@ -74,7 +79,10 @@ static int64_t pipe_write(vfs_node_t* node, const void* buf, uint64_t count, uin
                 p->buf[p->write_pos] = ((const uint8_t*)buf)[done++];
                 p->write_pos = (p->write_pos + 1) % PIPE_BUF_SIZE;
             }
-            p->count += chunk;
+            int became_readable=!p->count;
+            if (became_readable) ++p->read_epoch;
+            p->count+=chunk;
+            if (became_readable) epoll_signal_source(p);
             if (p->readers.waiters) sched_wake(&p->readers);
             spinlock_release(&p->lock, _sflags);
         } else {
@@ -84,21 +92,32 @@ static int64_t pipe_write(vfs_node_t* node, const void* buf, uint64_t count, uin
     return (int64_t)done;
 }
 
-static int pipe_poll(vfs_node_t* node, int events, int* revents) {
+static int pipe_poll_state(vfs_node_t* node, int events, int* revents, uint64_t* epochs) {
     pipe_t* p = (pipe_t*)node->private_data;
-    if (!p) { *revents = POLLNVAL; return -1; }
+    if (!p) { *revents = POLLNVAL; return ERR_BADFD; }
     int r = 0;
-    cpu_flags_t _sf;
-    spinlock_acquire(&p->lock, &_sf);
-    if ((events & POLLIN) && p->count > 0)
-        r |= POLLIN;
-    if ((events & POLLOUT) && !p->read_closed)
-        r |= POLLOUT;
-    if (p->write_closed)
-        r |= POLLHUP;
-    spinlock_release(&p->lock, _sf);
-    *revents = r;
+    int reader = !!node->flags;
+    cpu_flags_t irq;
+    spinlock_acquire(&p->lock, &irq);
+    if (reader) {
+        if (p->count) r |= POLLIN;
+        if (p->write_closed) r |= POLLHUP;
+    } else {
+        if (p->read_closed) r |= POLLERR;
+        else if (p->count < PIPE_BUF_SIZE) r |= POLLOUT;
+    }
+    if (epochs) {
+        epochs[VFS_POLL_READ] = p->read_epoch;
+        epochs[VFS_POLL_WRITE] = p->write_epoch;
+        epochs[VFS_POLL_TERMINAL] = 1; /* A closed endpoint cannot reopen. */
+    }
+    spinlock_release(&p->lock, irq);
+    *revents = r & (events | POLLERR | POLLHUP);
     return 0;
+}
+
+static int pipe_poll(vfs_node_t* node, int events, int* revents) {
+    return pipe_poll_state(node, events, revents, NULL);
 }
 
 static vfs_file_ops_t pipe_ops = {
@@ -106,6 +125,8 @@ static vfs_file_ops_t pipe_ops = {
     .read  = pipe_read,
     .write = pipe_write,
     .poll  = pipe_poll,
+    .poll_edge = pipe_poll_state,
+    .poll_driven=1,
 };
 
 static vfs_fs_t pipe_fs = {
@@ -120,6 +141,7 @@ int pipe_create(int fds[2]) {
     spinlock_init(&p->lock, "pipe_lock");
     wait_queue_init(&p->readers);
     wait_queue_init(&p->writers);
+    p->read_epoch = p->write_epoch = 1;
     p->refcount = 2; /* one for rnode, one for wnode */
 
     vfs_node_t* rnode = (vfs_node_t*)kmalloc(sizeof(vfs_node_t));

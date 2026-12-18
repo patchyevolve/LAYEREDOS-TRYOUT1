@@ -7,6 +7,7 @@
 #include "sched.h" /* wait_queue_t, spinlock_t */
 
 #define UNIX_BUF_SIZE 4096
+#define UNIX_RING_SLOTS (UNIX_BUF_SIZE+1)
 #define UNIX_PATH_MAX 108
 #define UNIX_MAX_NAMED 16
 #define UNIX_BACKLOG_DEFAULT 8
@@ -20,7 +21,7 @@ typedef struct {
 
 /* One direction's ring buffer */
 typedef struct {
-    uint8_t  buf[UNIX_BUF_SIZE];
+    uint8_t  buf[UNIX_RING_SLOTS]; /* one sentinel slot in the ring */
     uint32_t wr;
     uint32_t rd;
 } unix_buf_t;
@@ -30,6 +31,8 @@ typedef struct {
     unix_buf_t a_to_b;   /* socket A writes → socket B reads */
     unix_buf_t b_to_a;   /* socket B writes → socket A reads */
     int        refcount;
+    const void* poll_owner[2];
+    uint64_t read_epoch[2],write_epoch[2],hangup_epoch[2];
     int        closed[2];   /* per-side close flag */
     ucred_t    cred[2];
     spinlock_t lock;
@@ -54,6 +57,7 @@ typedef struct {
     char       path[UNIX_PATH_MAX];
     int        backlog;
     int        q_count;
+    uint64_t   read_epoch;
     socket_t*  pending[UNIX_BACKLOG_DEFAULT];
     spinlock_t lock;
     wait_queue_t accept_wait;

@@ -25,6 +25,10 @@ typedef void (*ipv6_handler_t)(const uint8_t* src, const uint8_t* dst,
                                 const uint8_t* data, uint32_t len);
 
 void ipv6_init(void);
+int ipv6_is_loopback(const uint8_t* addr);
+int ipv6_owns_address(const uint8_t* addr);
+int ipv6_send_from(const uint8_t* src, const uint8_t* dst, uint8_t next_header,
+                   const uint8_t* data, uint32_t len);
 int  ipv6_send(const uint8_t* dst, uint8_t next_header,
                const uint8_t* data, uint32_t len);
 int  ipv6_register_handler(uint8_t next_header, ipv6_handler_t handler);

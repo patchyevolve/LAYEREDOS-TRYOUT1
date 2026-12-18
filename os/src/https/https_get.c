@@ -9,9 +9,10 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <mbedtls/base64.h>
+#include <psa/crypto.h>
 #include "https_client.h"
 
-enum { CA_CAP = 262144, RESPONSE_CAP = 65536, CONNECT_MS = 4500 };
+enum { CA_CAP = 262144, RESPONSE_CAP = 65536, DNS_MS = 10000, CONNECT_MS = 6500, STREAM_MS = 12000 };
 
 static int dns_hostname(const char *s) {
     size_t n = strlen(s), label = 0;
@@ -71,7 +72,7 @@ static int dial(const char *host, int af, int port, const uint8_t *peer4) {
     struct sockaddr *destination;
     socklen_t size;
     if (af == AF_INET6) {
-        if (dns_lookup6(host, v6.sin6_addr, 3000)) return -1;
+        if (dns_lookup6(host, v6.sin6_addr, DNS_MS)) return -1;
         v6.sin6_family = AF_INET6;
         v6.sin6_port = __builtin_bswap16((uint16_t)port);
         destination = (struct sockaddr*)&v6;
@@ -79,7 +80,7 @@ static int dial(const char *host, int af, int port, const uint8_t *peer4) {
     } else {
         uint8_t addr[4];
         if (peer4) memcpy(addr, peer4, sizeof(addr));
-        else if (dns_lookup4(host, addr, 3000)) return -1;
+        else if (dns_lookup4(host, addr, DNS_MS)) return -1;
         v4.sin_family = AF_INET;
         v4.sin_port = __builtin_bswap16((uint16_t)port);
         memcpy(&v4.sin_addr, addr, sizeof(addr));
@@ -91,15 +92,22 @@ static int dial(const char *host, int af, int port, const uint8_t *peer4) {
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline)) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof(deadline)) ||
         connect(fd, destination, size)) { close(fd); return -1; }
+    /* Individual TLS reads and writes have their own bounded budget.
+     * Do not reuse the shorter connect deadline for a delayed handshake. */
+    deadline.tv_sec=STREAM_MS/1000;
+    deadline.tv_usec=(STREAM_MS%1000)*1000;
+    if (setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&deadline,sizeof deadline) ||
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&deadline,sizeof deadline)) { close(fd); return -1; }
     return fd;
 }
 
 int main(int argc, char **argv) {
-    int af = AF_INET, port = 443, at = 1;
+    int af = AF_INET, port = 443, at = 1, checksum = 0;
     uint8_t ip[4], *peer4 = NULL;
     while (at < argc && argv[at][0] == '-') {
         const char *opt = argv[at++];
-        if (!strcmp(opt, "-4")) af = AF_INET;
+        if (!strcmp(opt, "--sha256")) checksum = 1;
+        else if (!strcmp(opt, "-4")) af = AF_INET;
         else if (!strcmp(opt, "-6")) af = AF_INET6;
         else if (!strcmp(opt, "-p") && at < argc) {
             port = port_number(argv[at++]);
@@ -109,7 +117,7 @@ int main(int argc, char **argv) {
         } else return 2;
     }
     if (argc < at+1 || argc > at+3 || !dns_hostname(argv[at]) || (peer4 && af != AF_INET)) {
-        puts("usage: https-get [-4|-6] [-p port] [--peer4 IPv4] hostname [/path] [/ca-file]");
+        puts("usage: https-get [--sha256] [-4|-6] [-p port] [--peer4 IPv4] hostname [/path] [/ca-file]");
         return 2;
     }
     const char *host = argv[at];
@@ -117,7 +125,8 @@ int main(int argc, char **argv) {
     const char *trust = argc > at+2 ? argv[at+2] : "/ca-bundle.pem";
     if (!web_path(path) || trust[0] != '/') return 2;
     uint8_t *anchors = malloc(CA_CAP + 1);
-    uint8_t *reply = malloc(RESPONSE_CAP);
+    size_t response_cap = checksum ? OPERTUR_HTTP_CAP : RESPONSE_CAP;
+    uint8_t *reply = malloc(response_cap);
     char *request = malloc(2048);
     if (!anchors || !reply || !request) {
         free(anchors); free(reply); free(request);
@@ -148,16 +157,39 @@ int main(int argc, char **argv) {
         anchors[len++] = 0;
     }
     int req_len = snprintf(request, 2048,
-                           "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host);
+                           "GET %s HTTP/1.0\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
     if (req_len <= 0 || req_len >= 2048) goto done;
     int fd = dial(host, af, port, peer4);
     if (fd < 0) { puts("DNS lookup or TCP connection failed."); goto done; }
     uint32_t verify = 0;
+    int authenticated_close;
     int read_len = opertur_https_fetch(fd, host, anchors, len, request, (size_t)req_len,
-                                       reply, RESPONSE_CAP, &verify);
+                                       reply, response_cap, &verify, &authenticated_close);
     close(fd);
     if (read_len < 0) {
         printf("HTTPS failed: error=%d certificate_flags=%x\n", read_len, verify);
+        goto done;
+    }
+    if (checksum) {
+        size_t offset, hash_len;
+        uint8_t digest[32];
+        if (opertur_http_download_body(reply, read_len, authenticated_close, &offset) ||
+            psa_crypto_init() != PSA_SUCCESS ||
+            psa_hash_compute(PSA_ALG_SHA_256, reply + offset, (size_t)read_len - offset,
+                             digest, sizeof digest, &hash_len) != PSA_SUCCESS ||
+            hash_len != sizeof digest) {
+            puts("HTTPS failed: incomplete body or checksum unavailable");
+            goto done;
+        }
+        char hex[65];
+        const char digits[] = "0123456789abcdef";
+        for (size_t i = 0; i < sizeof digest; i++) {
+            hex[i*2] = digits[digest[i] >> 4];
+            hex[i*2+1] = digits[digest[i] & 15];
+        }
+        hex[64] = 0;
+        printf("HTTPS body SHA-256 %s (%lu bytes)\n", hex, (size_t)read_len - offset);
+        ret = 0;
         goto done;
     }
     for (int at = 0; at < read_len; ) {

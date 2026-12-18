@@ -11,7 +11,7 @@ configuration is rejected and does not stop the shell. Diagnostic media skip
 autostart altogether.
 
 The trusted `/services.conf` file has one declaration per line:
-`name /absolute/path.elf dep[,dep...]-or-- retries [background|notify] [env:KEY=VALUE ...]`. For example:
+`name /absolute/path.elf dep[,dep...]-or-- retries [background|notify] [env:KEY=VALUE ...] [health:MS]`. For example:
 
 ```text
 configure /setup.elf - 0
@@ -49,11 +49,22 @@ worker group, and applies the worker's retry budget. Cleanup removes the
 marker on normal reap; a stale file from a different launch cannot
 report readiness. This is a
 cooperation protocol for trusted workers, not authentication between
-same-user processes or ongoing health supervision. A worker waiting for
+same-user processes. A worker waiting for
 multiple ready dependencies starts only after all are ready.
 
-Worker stdout and stderr append to `/services.log`. Concurrent workers may interleave output. Launcher status appears on
-the console. To build a fixture image and exercise successful and unsuccessful
+The supervisor collects each worker's stdout and stderr through a bounded
+pipe. Concurrent workers may interleave output in `/services.log`. The
+active log and the previous generation (`/services.log.1`) are capped at
+256 KiB each. Normal rotation links and syncs the old active inode as
+the archive before removing its active name. If a cut leaves both names,
+the next supervisor finishes the transition. A pre-existing oversize log
+is migrated before workers start: its last 256 KiB are copied to the
+archive, and only after a successful sync is the active file truncated. Inspect either generation with `cat`.
+The launcher reports storage errors once and keeps draining pipes so it
+does not block services on a full disk. Some output is then lost. A
+temporary exclusive log lock prevents a second supervisor from competing
+for the files; if a supervisor crashes outside orderly cleanup, the lock
+clears at reboot. Launcher status appears on the console. To build a fixture image and exercise successful and unsuccessful
 execs, graph validation, retries, cleanup and log persistence across cold boot,
 run `bash tools/run_serviced_gate.sh OUT_DIR` from the os directory. It installs
 only to a disposable VM disk. Use a regular directory with sufficient space
@@ -84,7 +95,18 @@ a worker's own retry budget, while its own start failures and nonzero exits
 do. The budget belongs to this supervisor run. A normal provider exit does not retry; exhaustion leaves its
 dependents stopped. If an affected group cannot drain, no implicated
 provider is restarted over it. Unrelated branches remain running.
-This is exit/timeout recovery, not a continuous health probe.
+A `notify` worker can opt into health supervision with `health:MS` (1000 to
+60000 milliseconds). The supervisor uses monotonic time from readiness.
+The worker receives a second path as an argument after its readiness marker.
+On actual application progress, create an empty 0600 file at that path
+with exclusive creation; an existing file means the previous pulse is
+still pending. Do not pulse from a separate time loop that continues if
+the main service hangs. The supervisor consumes a pulse by removing the
+file. It samples roughly every 100 ms during normal monitoring; a queued
+pulse is accepted when observed. A timeout uses the same reverse-drain and
+bounded retry path as a crash. The next launch has new marker paths;
+old pulses cannot renew it. Omit `health:` for existing services that do
+not implement this protocol.
 
 `bash os/tools/run_service_deps_gate.sh NEW_OUT_DIR` runs an isolated QEMU
 gate: three dependent workers, a separate peer and a shared prerequisite,
@@ -127,7 +149,7 @@ next boot. Diagnostic media never start native init.
 
 A handled SIGTERM to PID 1 requests service shutdown only; it is not a
 power command. The kernel recovery shell's `poweroff` and `reboot` (and the
-same commands in the opt-in native console) use the orderly power path.
+same commands in the native console) use the orderly power path.
 Only the root, registered console itself can use its request operation;
 children do not inherit that permission or acquire a boot capability.
 PID 1 instructs the supervisor via kernel request state, not a tmpfs file.
@@ -141,10 +163,16 @@ path is intentionally separate too.
 Fresh networking reference ISOs carry `/init.autostart` and an empty,
 trusted `/init.default`. PID 1 uses the latter only if `/etc/init.conf`
 does not exist; an invalid local configuration never silently falls back.
-No service is enabled by that default config. The native console remains
-opt-in via `/init.console`. Remove `/init.autostart` to return to the
-kernel-only boot on the next restart; older images and disks are not
-migrated. The build's new path is intended for the qualified QEMU profile.
+No additional service is enabled by that default config. New Stage 8
+reference images carry `/init.console`, so PID 1 launches the normal
+`USER>` shell by default. Type `recovery` (or `exit`) to release the
+terminal to the independent kernel prompt, `OS>`. From recovery,
+remove `/init.console` to keep the kernel prompt on later boots while
+retaining native init, or remove `/init.autostart` for kernel-only boot.
+From the native shell, `logread` reads the current service log and
+`logread previous` reads the archived generation. Older installed disks
+are not migrated. A recovery-only test image can be built by setting
+`OPERTUR_RECOVERY_CONSOLE=1` before running the image builder. The build's new path is intended for the qualified QEMU profile.
 
 A trusted `/init.events` marker enables optional process-exit tracing
 from the bounded per-boot typed event descriptor. Test the full opt-in and fallback path
@@ -157,10 +185,25 @@ The syscalls and supervisor drain tracked service groups; this is not
 a guarantee about unmanaged applications, CPU hotplug, or persistent
 storage under physical power loss.
 
-Not yet provided: making the native console the default, continuous health
-checks, general argument
-configuration, and log rotation.
+Not yet provided: general service argument configuration and full interactive job control.
 
 The current SFS reports owner root through stat without persisting UID/GID.
 The ownership and mode checks above do not establish a security boundary
 against untrusted users who can modify the installed filesystem.
+
+To run the installed log gate on disposable disks, build the fixture and
+the UEFI kernel from the same source state, then run:
+
+```sh
+make -j2 build/kernel-uefi.elf rootfs build/service-log-fixture-c.elf
+python3 -B tools/test_service_log_rotation.py NEW_OUTPUT_DIRECTORY
+```
+
+The gate runs one VM at a time and uses per-run firmware variables with
+Secure Boot enforced. It verifies exact stdout/stderr retention across
+two rotations and a disk-only cold boot on 1 and 16 vCPUs at 1 GiB RAM
+and 2 GiB NVMe. Add `--archive-error` to test a blocked archive
+destination from the manual recovery-shell launch. The writer must finish
+and the active file must stay bounded. `--prebuilt` skips installer
+qualification and only checks runtime behavior. The flood fixture is
+never enabled in release images.

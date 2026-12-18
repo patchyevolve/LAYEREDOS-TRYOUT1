@@ -4,6 +4,7 @@
 #include "vmm.h"
 #include "kmalloc.h"
 #include "hal.h"
+#include "hpet.h"
 #include "watchdog.h"
 #include "eventbus.h"
 #include "process.h"
@@ -38,6 +39,7 @@ thread_t* current_thread_global = NULL;
 
 static spinlock_t all_threads_lock;
 spinlock_t sched_queue_lock;
+static spinlock_t monotonic_sleep_lock;
 /* One entry per blocked thread, ordered by deadline. All list mutation,
  * wake result selection, and runnable publication use sched_queue_lock. */
 static thread_t* timed_wait_head;
@@ -45,6 +47,109 @@ static unsigned timed_wait_count;
 
 static inline per_cpu_data_t* sched_pcp(void) {
     return per_cpu_data[smp_cpu_id()];
+}
+
+static void sched_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t result[4]) {
+    asm volatile("cpuid" : "=a"(result[0]), "=b"(result[1]), "=c"(result[2]), "=d"(result[3])
+                 : "a"(leaf), "c"(subleaf));
+}
+
+static void sched_capture_identity(cpu_identity_t* id) {
+    uint32_t r[4], max_basic, max_ext;
+    sched_cpuid(0, 0, r);
+    max_basic = r[0];
+    kmemcpy(id->vendor, &r[1], 4);
+    kmemcpy(id->vendor + 4, &r[3], 4);
+    kmemcpy(id->vendor + 8, &r[2], 4);
+    id->vendor[12] = 0;
+    if (max_basic >= 1) {
+        sched_cpuid(1, 0, r);
+        id->basic_ecx = r[2];
+        id->basic_edx = r[3];
+    }
+    sched_cpuid(0x80000000, 0, r);
+    max_ext = r[0];
+    if (max_ext >= 0x80000001) {
+        sched_cpuid(0x80000001, 0, r);
+        id->extended_edx = r[3];
+    }
+    if (max_ext >= 0x80000004) {
+        for (unsigned i = 0; i < 3; i++) {
+            sched_cpuid(0x80000002 + i, 0, r);
+            kmemcpy(id->model + 16 * i, r, sizeof r);
+        }
+        id->model[48] = 0;
+        unsigned n = kstrlen(id->model), first = 0;
+        while (first < n && id->model[first] == ' ') first++;
+        while (n > first && id->model[n-1] == ' ') n--;
+        for (unsigned i = first; i < n; i++) {
+            unsigned char ch = (unsigned char)id->model[i];
+            id->model[i-first] = ch >= 32 && ch < 127 ? (char)ch : '?';
+        }
+        id->model[n-first] = 0;
+    }
+    if (max_ext >= 0x80000006) {
+        sched_cpuid(0x80000006, 0, r);
+        id->l2_kb = r[2] >> 16;
+    }
+    if (!id->l2_kb && max_basic >= 4) {
+        for (unsigned i = 0; i < 16; ++i) {
+            sched_cpuid(4, i, r);
+            unsigned type = r[0] & 31;
+            if (!type) break;
+            if (((r[0] >> 5) & 7) != 2 || (type != 1 && type != 3)) continue;
+            uint64_t bytes = ((r[1] & 4095) + 1ULL) * (((r[1] >> 12) & 1023) + 1ULL) *
+                             ((r[1] >> 22) + 1ULL) * (r[2] + 1ULL);
+            id->l2_kb = (unsigned)(bytes / 1024);
+            break;
+        }
+    }
+}
+
+/* IRQs are disabled locally at all ownership transitions. Account elapsed
+ * guest time instead of timer samples: QEMU secondary CPUs can run using
+ * reschedule IPIs with no local periodic scheduling tick. */
+static void sched_account_to(per_cpu_data_t* pcp, const thread_t* next) {
+    uint64_t seq = __atomic_load_n(&pcp->acct_seq, __ATOMIC_RELAXED);
+    unsigned next_idle = next && next == pcp->idle_thread;
+    unsigned was_idle = __atomic_load_n(&pcp->acct_idle, __ATOMIC_RELAXED);
+    if (seq && next_idle == was_idle) return;
+    __atomic_store_n(&pcp->acct_seq, seq + 1, __ATOMIC_SEQ_CST);
+    if (!seq) sched_capture_identity(&pcp->identity);
+    uint64_t now = hal_timer_get_ns();
+    uint64_t from = __atomic_load_n(&pcp->acct_since_ns, __ATOMIC_RELAXED);
+    if (seq && now >= from)
+        __atomic_fetch_add(was_idle ? &pcp->acct_idle_ns : &pcp->acct_busy_ns,
+                           now - from, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcp->acct_since_ns, now < from ? from : now, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcp->acct_idle, next_idle, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcp->acct_seq, seq + 2, __ATOMIC_RELEASE);
+}
+
+int sched_read_cpu(int cpu, sched_cpu_stats_t* out) {
+    if (cpu < 0 || cpu >= smp_nr_cpus() || !out || !per_cpu_data[cpu] ||
+        cpu_state[cpu] != CPU_STATE_ONLINE) return ERR_NOENT;
+    per_cpu_data_t* pcp = per_cpu_data[cpu];
+    for (unsigned retry = 0; retry < 16; retry++) {
+        uint64_t seq = __atomic_load_n(&pcp->acct_seq, __ATOMIC_ACQUIRE);
+        if (!seq || (seq & 1U)) continue;
+        uint64_t busy = __atomic_load_n(&pcp->acct_busy_ns, __ATOMIC_RELAXED);
+        uint64_t idle = __atomic_load_n(&pcp->acct_idle_ns, __ATOMIC_RELAXED);
+        uint64_t from = __atomic_load_n(&pcp->acct_since_ns, __ATOMIC_RELAXED);
+        unsigned idle_now = __atomic_load_n(&pcp->acct_idle, __ATOMIC_RELAXED);
+        uint64_t now = hal_timer_get_ns();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq != __atomic_load_n(&pcp->acct_seq, __ATOMIC_RELAXED)) continue;
+        if (now >= from) {
+            if (idle_now) idle += now - from;
+            else busy += now - from;
+        }
+        out->idle_ns = idle;
+        out->busy_ns = busy;
+        out->identity = pcp->identity;
+        return 0;
+    }
+    return ERR_AGAIN;
 }
 
 /* Called after switch_context returns on the new thread's stack.
@@ -176,11 +281,11 @@ static int thread_queued_locked(const thread_t* t) {
         per_cpu_data[t->cpu_queue]->rq_heads[t->priority] == t;
 }
 
-static void sched_add_thread_to_cpu_locked(thread_t* t, int cpu) {
+static int sched_add_thread_to_cpu_locked(thread_t* t, int cpu) {
     if (!t || t->priority < 0 || t->priority > THREAD_MAX_PRIO)
-        return;
+        return 0;
     if (cpu < 0 || cpu >= MAX_CPUS || !per_cpu_data[cpu] || t->timed_wait_key || thread_queued_locked(t))
-        return;
+        return 0;
 
     per_cpu_data_t* pcp = per_cpu_data[cpu];
     uint32_t prio = t->priority;
@@ -199,26 +304,18 @@ static void sched_add_thread_to_cpu_locked(thread_t* t, int cpu) {
     pcp->rq_total++;
     t->cpu_queue = cpu;
     t->state = THREAD_READY;
+    return 1;
 }
 
-static void sched_add_thread_to_cpu(thread_t* t, int cpu) {
+static void sched_add_thread_to_cpu(thread_t* t,int cpu) {
     cpu_flags_t flags;
-    spinlock_acquire(&sched_queue_lock, &flags);
-    sched_add_thread_to_cpu_locked(t, cpu);
-
-    /* If the target CPU is different from the current one and idle,
-     * send a reschedule IPI so it picks up the new thread immediately.
-     * This handles the normal cross-CPU placement path. */
-    if (cpu != smp_cpu_id() && per_cpu_data[cpu]) {
-        per_cpu_data_t* tgt = per_cpu_data[cpu];
-        if ((thread_t*)tgt->cpu_thread == (thread_t*)tgt->idle_thread) {
-            spinlock_release(&sched_queue_lock, flags);
-            smp_send_reschedule(cpu);
-            return;
-        }
-    }
-
-    spinlock_release(&sched_queue_lock, flags);
+    spinlock_acquire(&sched_queue_lock,&flags);
+    int added=sched_add_thread_to_cpu_locked(t,cpu);
+    spinlock_release(&sched_queue_lock,flags);
+    /* On emulated APs there may be no tick while another kernel thread
+     * is running. A sampled "not idle" state cannot replace the kick. */
+    if (added && cpu!=smp_cpu_id() && (cpu==0 || cpu_state[cpu]==CPU_STATE_ONLINE))
+        smp_send_reschedule(cpu);
 }
 
 void sched_add_thread(thread_t* t) {
@@ -336,46 +433,31 @@ static void sched_balance_push(int this_cpu, per_cpu_data_t* pcp) {
     uint32_t avg = total / ncpus;
     if (pcp->rq_total <= avg + 2) return;
 
-    /* Find the lowest populated priority level */
     cpu_flags_t qflags;
-    if (!spinlock_try_acquire(&sched_queue_lock, &qflags))
-        return;
+    if (!spinlock_try_acquire(&sched_queue_lock,&qflags)) return;
 
-    int low_prio = -1;
-    for (int p = THREAD_MAX_PRIO; p >= 0; p--) {
-        if (pcp->rq_counts[p] > 0) {
-            low_prio = p;
-            break;
-        }
-    }
-    if (low_prio < 0) {
-        spinlock_release(&sched_queue_lock, qflags);
-        return;
-    }
-
-    /* Scan for a migratable thread and find the best target CPU */
-    thread_t* t = NULL;
-    int target = -1;
-    for (thread_t* ct = (thread_t*)pcp->rq_heads[low_prio]; ct; ct = ct->rq_next) {
-        if (thread_on_cpu(ct)) continue;
-        uint64_t aff = ct->cpu_affinity & ~(1ULL << this_cpu);
-        if (aff == 0) continue;
-
-        int best = -1;
-        uint32_t best_load = 0xFFFFFFFFU;
-        for (int i = 0; i < ncpus; i++) {
-            if (i == this_cpu || !per_cpu_data[i]) continue;
-            if (!(ct->cpu_affinity & (1ULL << i))) continue;
-            uint32_t load = per_cpu_data[i]->rq_total;
-            if (load < best_load) {
-                best_load = load;
-                best = i;
+    /* Lower numeric priorities can be moved first. A queue with only
+     * pinned/running work at that priority must not hide later work. */
+    const uint32_t source_load=pcp->rq_total;
+    int low_prio=-1,target=-1;
+    thread_t* t=NULL;
+    for (int priority=1;priority<=THREAD_MAX_PRIO && !t;priority++) {
+        for (thread_t* candidate=pcp->rq_heads[priority];candidate;candidate=candidate->rq_next) {
+            if (candidate->state!=THREAD_READY || thread_on_cpu(candidate)) continue;
+            uint64_t allowed=candidate->cpu_affinity&~(1ULL<<this_cpu);
+            if (!allowed) continue;
+            int best=-1;
+            uint32_t best_load=0xffffffffU;
+            for (int i=0;i<ncpus;i++) {
+                if (!(allowed&(1ULL<<i)) || !per_cpu_data[i] ||
+                    (i!=0 && cpu_state[i]!=CPU_STATE_ONLINE)) continue;
+                uint32_t load=per_cpu_data[i]->rq_total;
+                if (load<best_load) { best_load=load; best=i; }
             }
-        }
-        if (best >= 0 && best_load + 2 < pcp->rq_total) {
-            t = ct;
-            target = best;
-            break;
+            if (best>=0 && best_load+2<source_load) {
+                t=candidate; target=best; low_prio=priority;
+                break;
+            }
         }
     }
 
@@ -419,20 +501,20 @@ static void sched_balance_push(int this_cpu, per_cpu_data_t* pcp) {
     tgt_pcp->rq_total++;
     t->cpu_queue = target;
 
-    int tgt_is_idle = (thread_t*)tgt_pcp->cpu_thread == (thread_t*)tgt_pcp->idle_thread;
-    spinlock_release(&sched_queue_lock, qflags);
-
-    /* Wake target CPU if idle */
-    if (tgt_is_idle)
-        smp_send_reschedule(target);
+    spinlock_release(&sched_queue_lock,qflags);
+    smp_send_reschedule(target);
 }
 
 static thread_t* pick_next(per_cpu_data_t* pcp) {
     int cpu = pcp->cpu_id;
     int ncpus = smp_enabled ? nr_cpus : 1;
     cpu_flags_t qflags;
-    if (!spinlock_try_acquire(&sched_queue_lock, &qflags))
+    if (!spinlock_try_acquire(&sched_queue_lock,&qflags)) {
+        /* A busy queue is not an empty queue. Keep the request pending so
+         * an AP without a periodic tick retries instead of going to sleep. */
+        __atomic_store_n(&pcp->need_reschedule,1,__ATOMIC_RELEASE);
         return pcp->idle_thread;
+    }
 
     thread_t* next = take_ready_locked(pcp, cpu);
     for (int i = 1; !next && i < ncpus; ++i) {
@@ -561,7 +643,7 @@ void schedule(void) {
             sched_balance_push(sched_cpu, pcp);
         }
     }
-    pcp->need_reschedule = 0;
+    __atomic_store_n(&pcp->need_reschedule,0,__ATOMIC_RELEASE);
 
     /* Use pcp->cpu_thread directly to avoid redundant smp_cpu_id() calls
      * from the current_thread macro — on TCG with reduced nr_cpus,
@@ -619,10 +701,12 @@ void schedule(void) {
     }
 
     thread_t* old = cur;
+    sched_account_to(pcp, next);
     pcp->cpu_thread = next;
     claim_thread(next);
     next->time_slice_remaining = THREAD_TIME_SLICE;
-    sched_switch_count++;
+    __atomic_fetch_add(&pcp->context_switches, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&sched_switch_count, 1, __ATOMIC_RELAXED);
 
     uint64_t kstack_top = (uint64_t)next->kernel_stack + next->kernel_stack_size;
     hal_set_kernel_stack(kstack_top);
@@ -732,6 +816,9 @@ void thread_exit(int exit_code) {
      * (after the context switch has fully vacated the old stack). */
     pcp_exit->retiring_thread = (uint64_t)(uintptr_t)old;
 
+    sched_account_to(pcp_exit, next);
+    __atomic_fetch_add(&pcp_exit->context_switches, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&sched_switch_count, 1, __ATOMIC_RELAXED);
     pcp_exit->cpu_thread = next;
     claim_thread(next);
     next->time_slice_remaining = THREAD_TIME_SLICE;
@@ -769,6 +856,21 @@ void thread_sleep(uint64_t ms) {
     current_thread->time_slice_remaining = 0;
     schedule();
     hal_restore_irq(flags);
+}
+
+/* Match userspace CLOCK_MONOTONIC when HPET is available. RDTSC is
+ * still the escape for systems with no stable independent platform clock. */
+void thread_sleep_monotonic(uint64_t ns) {
+    if (!ns || !current_thread) return;
+    if (!hpet_present) {
+        thread_sleep((ns - 1) / 1000000 + 1);
+        return;
+    }
+    const void* key = &current_thread->wakeup_tick;
+    uint64_t deadline = hal_timer_get_ns() + ns;
+    cpu_flags_t flags;
+    spinlock_acquire(&monotonic_sleep_lock, &flags);
+    (void)sched_block_until_unlock(key, deadline, &monotonic_sleep_lock, flags);
 }
 
 err_t thread_join(thread_t* t, int* exit_code) {
@@ -1034,7 +1136,7 @@ static int check_timed_waiters(void) {
 
 int check_sleepers(void) {
     int woken = check_timed_waiters();
-    uint64_t now = hal_timer_get_ticks();
+    uint64_t now = hal_timer_get_ticks(), remote=0;
 
     cpu_flags_t flags;
     if (!spinlock_try_acquire(&all_threads_lock, &flags))
@@ -1068,7 +1170,8 @@ int check_sleepers(void) {
             if (target_cpu != this_cpu && target_cpu >= 0 && target_cpu < nr_cpus
                 && per_cpu_data[target_cpu]) {
                 sched_add_thread_to_cpu_locked(t, target_cpu);
-                per_cpu_data[target_cpu]->need_reschedule = 1;
+                if (target_cpu==0 || cpu_state[target_cpu]==CPU_STATE_ONLINE)
+                    remote|=1ULL<<target_cpu;
             } else {
                 sched_add_thread_to_cpu_locked(t, this_cpu);
                 sched_pcp()->need_reschedule = 1;
@@ -1078,23 +1181,28 @@ int check_sleepers(void) {
         }
         t = next;
     }
-    spinlock_release(&all_threads_lock, flags);
+    spinlock_release(&all_threads_lock,flags);
+    timed_kick_cpus(remote);
     return woken;
 }
 
 /* Called from ISR assembly — checks if the current CPU needs rescheduling */
 int sched_isr_check(void) {
-    per_cpu_data_t* pcp = sched_pcp();
-    if (pcp->need_reschedule) {
-        pcp->need_reschedule = 0;
-        return 1;
-    }
-    return 0;
+    return __atomic_load_n(&sched_pcp()->need_reschedule,__ATOMIC_ACQUIRE)!=0;
 }
 
 static void idle_poll_halt(per_cpu_data_t* pcp) {
-    (void)pcp;
-    asm volatile("sti; hlt; cli");
+    /* Inspect work with IRQs disabled. A remote enqueue publishes work
+     * before its IPI, and STI's interrupt shadow covers the HLT instruction. */
+    asm volatile("cli" ::: "memory");
+    if (__atomic_load_n(&pcp->need_reschedule,__ATOMIC_ACQUIRE)) return;
+    int cpu=pcp->cpu_id;
+    if ((cpu==0 || cpu_state[cpu]==CPU_STATE_ONLINE) &&
+        __atomic_load_n(&pcp->rq_total,__ATOMIC_ACQUIRE)>0) {
+        __atomic_store_n(&pcp->need_reschedule,1,__ATOMIC_RELEASE);
+        return;
+    }
+    asm volatile("sti; hlt; cli" ::: "memory");
 }
 
 void idle_thread(void* arg) {
@@ -1144,13 +1252,16 @@ void idle_thread(void* arg) {
     }
 }
 
-uint64_t sched_get_switch_count(void) { return sched_switch_count; }
+uint64_t sched_get_switch_count(void) { return __atomic_load_n(&sched_switch_count, __ATOMIC_RELAXED); }
 uint64_t sched_get_yield_count(void) { return sched_yield_count; }
 
 void set_current_thread(thread_t* t) {
+    cpu_flags_t flags = hal_save_irq();
     per_cpu_data_t* pcp_st = sched_pcp();
     if (t) claim_thread(t);
+    sched_account_to(pcp_st, t);
     pcp_st->cpu_thread = t;
+    hal_restore_irq(flags);
 }
 
 void sched_timer_tick(void) {
@@ -1247,6 +1358,7 @@ err_t sched_prepare_ap(int cpu) {
 err_t sched_init(void) {
     spinlock_init(&all_threads_lock, "all_threads_lock");
     spinlock_init(&sched_queue_lock, "sched_queue_lock");
+    spinlock_init(&monotonic_sleep_lock, "monotonic_sleep");
     asm volatile("mov %%cr3, %0" : "=r"(kernel_cr3));
     kprintf("[SCHED] Kernel CR3 = 0x%llx\n", kernel_cr3);
 

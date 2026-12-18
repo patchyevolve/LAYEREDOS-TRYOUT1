@@ -22,6 +22,7 @@ extern ssize_t write(int fd, const void* buf, size_t count);
 extern int open(const char* path, int flags, ...);
 extern int close(int fd);
 extern int unlink(const char* path);
+extern int mkdir(const char* path);
 extern pid_t fork(void);
 extern pid_t getpid(void);
 extern pid_t getppid(void);
@@ -209,6 +210,9 @@ extern long futex(int* uaddr, int op, int val,
 #define EPOLLOUT   0x004
 #define EPOLLERR   0x008
 #define EPOLLHUP   0x010
+#define EPOLL_CLOEXEC 02000000
+#define EPOLLONESHOT 0x40000000u
+#define EPOLLET      0x80000000u
 
 struct epoll_event {
     uint32_t events;

@@ -10,7 +10,7 @@
  * short TLS connections. A namespace still has a bounded connection table. */
 #define TCP_MAX_CONN 64
 #define TCP_WINDOW   65535
-#define TCP_RECV_CAP (4 * TCP_MSS)
+#define TCP_RECV_CAP 8192U
 
 /* TCP queue lengths for accept */
 #define TCP_BACKLOG  8
@@ -63,16 +63,23 @@ typedef struct tcp_conn {
     uint32_t    iss;
     uint32_t    irs;
     int         closed;
+    const void* poll_owner;
+    struct tcp_conn* accept_parent;
+    uint64_t poll_epochs[3];
+    unsigned poll_flags;
 
     /* Callbacks (used by socket layer) */
     void (*on_recv)(struct tcp_conn* conn, const uint8_t* data, uint32_t len);
     void (*on_close)(struct tcp_conn* conn);
     void (*on_connect)(struct tcp_conn* conn);
 
-    /* Blocking recv support (recv_buf holds a copy to avoid use-after-return) */
+    /* Bounded receive/reassembly ring, protected by tcp_lock. */
     volatile int recv_done;
     uint8_t recv_buf[TCP_RECV_CAP];
-    uint32_t recv_len;
+    uint8_t recv_bitmap[TCP_RECV_CAP / 8];
+    uint32_t recv_head, recv_len;
+    uint32_t recv_fin_seq;
+    int recv_fin_pending;
 
     /* Accept queue for listening sockets */
     struct tcp_conn* accept_queue[TCP_BACKLOG];
@@ -82,6 +89,7 @@ typedef struct tcp_conn {
 
     /* IPV6_V6ONLY flag (default 1 for transport API, 0 for socket dual-stack) */
     int ipv6only;
+    int bound_address;
 
     /* TCP_NODELAY flag: disable Nagle's algorithm */
     int nodelay;
@@ -112,6 +120,7 @@ void        tcp_conn_destroy(tcp_conn_t* c);
 
 /* Bind to a local port (optional; auto-assigned if not called) */
 int tcp_conn_bind(tcp_conn_t* c, uint16_t port, int ipv6only);
+int tcp_conn_bind_addr(tcp_conn_t* c,uint16_t port,int ipv6only,const uint8_t* address);
 
 /* Active open: connect to a remote host */
 int tcp_conn_connect(tcp_conn_t* c, const void* dst_ip,
@@ -124,7 +133,8 @@ int tcp_conn_listen(tcp_conn_t* c, uint16_t port);
 tcp_conn_t* tcp_conn_accept(tcp_conn_t* c, int timeout_ms);
 
 /* Send data on an established connection */
-int tcp_conn_send(tcp_conn_t* c, const uint8_t* data, uint32_t len);
+int tcp_conn_send(tcp_conn_t* c,const uint8_t* data,uint32_t len);
+int tcp_conn_send_mode(tcp_conn_t* c,const uint8_t* data,uint32_t len,int nonblock);
 
 /* Blocking recv: copies up to `size` bytes into `buf` */
 int tcp_conn_recv(tcp_conn_t* c, uint8_t* buf, uint32_t size, int timeout_ms);
@@ -145,6 +155,8 @@ int tcp_send(tcp_conn_t* conn, const uint8_t* data, uint32_t len);
 int tcp_close(tcp_conn_t* conn);
 
 /* Get connection state (thread-safe) */
+void tcp_conn_watch(tcp_conn_t* c,const void* owner);
+int tcp_conn_poll(tcp_conn_t* c,int events,int* ready,uint64_t* epochs);
 int tcp_conn_get_state(tcp_conn_t* c);
 
 /* Periodic tick (called from NIC poll thread, ~10ms interval) */

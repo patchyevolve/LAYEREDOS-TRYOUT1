@@ -1,5 +1,5 @@
 #include "kernel.h"
-#include "sync.h"
+#include "hal.h"
 #include "diagnostic_console.h"
 
 #define UART_LSR 0x3FD
@@ -16,15 +16,14 @@ static int vga_row = 0;
 static int vga_col = 0;
 static int serial_only_console = 0;
 void kconsole_set_serial_only(void) { serial_only_console = 1; }
-static spinlock_t kputchar_lock = { .lock = 0, .name = "kputchar", .holder = 0 };
+/* Lowest-level lock: the renderer never schedules, allocates, or calls
+ * the formatter. Do not use a lockdep-tracked lock in a logging sink. */
+static unsigned console_lock;
+static unsigned emergency_console;
+#define CONSOLE_RECORD_MAX 512
 
-static inline void outb(uint16_t port, uint8_t val) {
-    asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-static inline uint8_t inb(uint16_t port) {
-    uint8_t ret;
-    asm volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
+void kconsole_emergency(void) {
+    __atomic_store_n(&emergency_console, 1, __ATOMIC_RELEASE);
 }
 
 static void vga_scroll(void) {
@@ -55,75 +54,106 @@ static void uart_tx(char c) {
     }
 }
 
-void kputchar(char c) {
-    /* Buffer into kmsg ring first (no lock needed — ring buffer) */
-    if (kmsg_putchar) kmsg_putchar(c);
+static void console_serial(char c) {
+    if (c == '\n') uart_tx('\r');
+    uart_tx(c);
+}
 
-    /* Serial output — best-effort via try_acquire to avoid deadlock if
-     * kputchar is re-entered (e.g. page fault during VGA output). */
-    {
-        cpu_flags_t kpflags;
-        if (spinlock_try_acquire(&kputchar_lock, &kpflags)) {
-            if (c == '\n') uart_tx('\r');
-            uart_tx(c);
-            spinlock_release(&kputchar_lock, kpflags);
-        } else {
-            /* Contended: fallback to raw CLI/STI serial write (no VGA).
-             * This ensures panic/fault output appears even during a
-             * concurrent kprintf from another CPU. */
-            unsigned long _kpflags;
-            asm volatile("pushfq; popq %0; cli" : "=r"(_kpflags));
-            if (c == '\n') uart_tx('\r');
-            uart_tx(c);
-            if (_kpflags & 0x200) asm volatile("sti");
+static void console_render(const char* buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        char c = buf[i];
+        if (kmsg_putchar) kmsg_putchar(c);
+        console_serial(c);
+        if (serial_only_console) {
+            if (diag_console_active()) diag_console_put(c);
+            continue;
         }
-    }
-
-    /* UEFI live boot uses COM1; a legacy VGA text aperture is not
-     * part of the EFI console contract. */
-    if (serial_only_console) {
-        cpu_flags_t flags;
-        if (diag_console_active() && spinlock_try_acquire(&kputchar_lock, &flags)) {
-            diag_console_put(c);
-            spinlock_release(&kputchar_lock, flags);
+        if (c == '\n') { vga_col = 0; vga_row++; }
+        else if (c == '\r') { vga_col = 0; }
+        else if (c == '\b' || c == 127) { if (vga_col > 0) vga_col--; }
+        else if (c >= ' ') {
+            vga_buf[vga_row * VGA_COLS + vga_col] = (uint16_t)c | (0x07 << 8);
+            vga_col++;
         }
-        return;
+        if (vga_col >= VGA_COLS) { vga_col = 0; vga_row++; }
+        if (vga_row >= VGA_ROWS) vga_scroll();
     }
+    if (!serial_only_console) vga_update_cursor();
+}
 
-    /* VGA output — only when the lock is available (no contention).
-     * Contention means another CPU is currently writing to VGA, so
-     * our update would be lost or corrupting anyway.  Skipping VGA
-     * in that case prevents vga_row/vga_col data races that lead to
-     * out-of-bounds VGA buffer writes on SMP. */
-    {
-        cpu_flags_t vflags;
-        if (spinlock_try_acquire(&kputchar_lock, &vflags)) {
-            if (c == '\n') { vga_col = 0; vga_row++; }
-            else if (c == '\r') { vga_col = 0; }
-            else if (c == '\b' || c == 127) { if (vga_col > 0) vga_col--; }
-            else if (c >= ' ') {
-                vga_buf[vga_row * VGA_COLS + vga_col] = (uint16_t)c | (0x07 << 8);
-                vga_col++;
+/* Each normal publication is owned by one CPU. Formatting and userspace
+ * copies happen outside the lock; IRQs stay off only for the bounded write.
+ * A fatal trap can interrupt the owner itself, and a panicking CPU may
+ * stop holding a lock forever. Emergency output deliberately bypasses
+ * the graphics sink and kmsg ring (including when dumping that ring). */
+static void console_record(const char* buf, size_t len) {
+    if (len == 0) return;
+    cpu_flags_t irq = hal_save_irq();
+    while (!__atomic_load_n(&emergency_console, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_exchange_n(&console_lock, 1, __ATOMIC_ACQUIRE)) {
+            int emergency = __atomic_load_n(&emergency_console, __ATOMIC_ACQUIRE);
+            if (!emergency) console_render(buf, len);
+            __atomic_store_n(&console_lock, 0, __ATOMIC_RELEASE);
+            if (!emergency) {
+                hal_restore_irq(irq);
+                return;
             }
-            if (vga_col >= VGA_COLS) { vga_col = 0; vga_row++; }
-            if (vga_row >= VGA_ROWS) vga_scroll();
-            vga_update_cursor();
-            spinlock_release(&kputchar_lock, vflags);
+            break;
         }
+        while (__atomic_load_n(&console_lock, __ATOMIC_RELAXED) &&
+               !__atomic_load_n(&emergency_console, __ATOMIC_ACQUIRE))
+            asm volatile("pause");
     }
+    for (size_t i = 0; i < len; i++) console_serial(buf[i]);
+    hal_restore_irq(irq);
+}
+
+void kconsole_write(const char* buf, size_t len) {
+    while (len) {
+        size_t n = len < CONSOLE_RECORD_MAX ? len : CONSOLE_RECORD_MAX;
+        console_record(buf, n);
+        buf += n;
+        len -= n;
+    }
+}
+
+void kputchar(char c) {
+    console_record(&c, 1);
 }
 
 void kputs(const char* s) {
-    while (*s) { kputchar(*s++); }
+    kconsole_write(s, kstrlen(s));
 }
 
-static void kprint_int64(int64_t v, int base, int pad) {
+/* Flush one complete formatted line, or a bounded chunk for long lines.
+ * An unfinished line (for example the interactive prompt) is published on
+ * return instead of waiting for a later newline. */
+typedef struct {
+    char buf[CONSOLE_RECORD_MAX];
+    size_t len;
+} console_format_t;
+
+static void format_flush(console_format_t* f) {
+    console_record(f->buf, f->len);
+    f->len = 0;
+}
+
+static void format_char(console_format_t* f, char c) {
+    f->buf[f->len++] = c;
+    if (c == '\n' || f->len == sizeof(f->buf)) format_flush(f);
+}
+
+static void format_string(console_format_t* f, const char* s) {
+    while (*s) format_char(f, *s++);
+}
+
+static void kprint_int64(console_format_t* f, int64_t v, int base, int pad) {
     char buf[24];
     int neg = 0;
     int pos = 0;
     if (base == 10 && v < 0) {
         if (v == INT64_MIN) {
-            kputs("-9223372036854775808");
+            format_string(f, "-9223372036854775808");
             return;
         }
         neg = 1; v = -v;
@@ -134,12 +164,12 @@ static void kprint_int64(int64_t v, int base, int pad) {
         buf[pos++] = hexdigits[uv % base];
         uv /= base;
     }
-    while (pos < pad) buf[pos++] = '0';
+    while (pos < pad && pos < (int)sizeof(buf) - 1) buf[pos++] = '0';
     if (neg) buf[pos++] = '-';
-    for (int i = pos - 1; i >= 0; i--) kputchar(buf[i]);
+    for (int i = pos - 1; i >= 0; i--) format_char(f, buf[i]);
 }
 
-static void kprint_uint64(uint64_t v, int pad) {
+static void kprint_uint64(console_format_t* f, uint64_t v, int pad) {
     char buf[24];
     int pos = 0;
     if (v == 0) { buf[pos++] = '0'; }
@@ -147,27 +177,37 @@ static void kprint_uint64(uint64_t v, int pad) {
         buf[pos++] = '0' + (v % 10);
         v /= 10;
     }
-    while (pos < pad) buf[pos++] = '0';
-    for (int i = pos - 1; i >= 0; i--) kputchar(buf[i]);
+    while (pos < pad && pos < (int)sizeof(buf) - 1) buf[pos++] = '0';
+    for (int i = pos - 1; i >= 0; i--) format_char(f, buf[i]);
 }
 
-void kputhex(uint64_t v) {
-    kputs("0x");
+static void format_hex(console_format_t* f, uint64_t v) {
+    format_string(f, "0x");
     for (int i = 60; i >= 0; i -= 4) {
-        kputchar(hexdigits[(v >> i) & 0xF]);
+        format_char(f, hexdigits[(v >> i) & 0xF]);
     }
 }
 
-static void kputhex_trim(uint64_t v) {
-    kputs("0x");
+static void kputhex_trim(console_format_t* f, uint64_t v) {
+    format_string(f, "0x");
     int shift = 60;
     while (shift > 0 && !((v >> shift) & 0xF)) shift -= 4;
     for (int i = shift; i >= 0; i -= 4)
-        kputchar(hexdigits[(v >> i) & 0xF]);
+        format_char(f, hexdigits[(v >> i) & 0xF]);
+}
+
+void kputhex(uint64_t v) {
+    console_format_t f;
+    f.len = 0;
+    format_hex(&f, v);
+    format_flush(&f);
 }
 
 void kputdec(uint64_t v, int pad) {
-    kprint_uint64(v, pad);
+    console_format_t f;
+    f.len = 0;
+    kprint_uint64(&f, v, pad);
+    format_flush(&f);
 }
 
 int kvsnprintf(char* buf, size_t size, const char* fmt, __builtin_va_list ap) {
@@ -228,10 +268,13 @@ int kvsnprintf(char* buf, size_t size, const char* fmt, __builtin_va_list ap) {
                 else v = __builtin_va_arg(ap, unsigned int);
                 if (written < (int)size - 1) buf[written++] = '0';
                 if (written < (int)size - 1) buf[written++] = 'x';
+                int significant = 0;
                 for (int i = 60; i >= 0 && written < (int)size - 1; i -= 4) {
                     int nib = (v >> i) & 0xF;
-                    if (nib || i == 0) 
+                    if (nib || significant || i == 0) {
                         buf[written++] = hexdigits[nib];
+                        significant = 1;
+                    }
                 }
                 break;
             }
@@ -262,10 +305,12 @@ int kvsnprintf(char* buf, size_t size, const char* fmt, __builtin_va_list ap) {
 }
 
 void kprintf(const char* fmt, ...) {
+    console_format_t f;
+    f.len = 0;
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     for (const char* p = fmt; *p; p++) {
-        if (*p != '%') { kputchar(*p); continue; }
+        if (*p != '%') { format_char(&f, *p); continue; }
         p++;
         int pad = 0;
         if (*p >= '0' && *p <= '9') {
@@ -273,14 +318,15 @@ void kprintf(const char* fmt, ...) {
         }
         int lc = 0;
         while (*p == 'l') { lc++; p++; }
-        if (*p == '%') { kputchar('%'); continue; }
+        if (!*p) { format_char(&f, '%'); break; }
+        if (*p == '%') { format_char(&f, '%'); continue; }
         switch (*p) {
             case 'd': {
                 int64_t v;
                 if (lc >= 2) v = __builtin_va_arg(ap, long long);
                 else if (lc == 1) v = __builtin_va_arg(ap, long);
                 else v = __builtin_va_arg(ap, int);
-                kprint_int64(v, 10, pad);
+                kprint_int64(&f, v, 10, pad);
                 break;
             }
             case 'u': {
@@ -288,7 +334,7 @@ void kprintf(const char* fmt, ...) {
                 if (lc >= 2) v = __builtin_va_arg(ap, unsigned long long);
                 else if (lc == 1) v = __builtin_va_arg(ap, unsigned long);
                 else v = __builtin_va_arg(ap, unsigned int);
-                kprint_uint64(v, pad);
+                kprint_uint64(&f, v, pad);
                 break;
             }
             case 'x': {
@@ -296,31 +342,32 @@ void kprintf(const char* fmt, ...) {
                 if (lc >= 2) v = __builtin_va_arg(ap, unsigned long long);
                 else if (lc == 1) v = __builtin_va_arg(ap, unsigned long);
                 else v = __builtin_va_arg(ap, unsigned int);
-                kputhex_trim(v);
+                kputhex_trim(&f, v);
                 break;
             }
             case 'p': {
                 void* pv = __builtin_va_arg(ap, void*);
-                kputhex((uint64_t)pv);
+                format_hex(&f, (uint64_t)pv);
                 break;
             }
             case 's': {
                 const char* s = __builtin_va_arg(ap, const char*);
-                kputs(s ? s : "(null)");
+                format_string(&f, s ? s : "(null)");
                 break;
             }
             case 'c': {
                 int c = __builtin_va_arg(ap, int);
-                kputchar(c);
+                format_char(&f, c);
                 break;
             }
             default:
-                kputchar('%');
-                kputchar(*p);
+                format_char(&f, '%');
+                format_char(&f, *p);
                 break;
         }
     }
     __builtin_va_end(ap);
+    format_flush(&f);
 }
 
 static void kdump_stack(void) {
@@ -354,6 +401,7 @@ extern void emergency_sync(void) __attribute__((weak));
 extern void panic_reboot(void) __attribute__((weak));
 
 void kpanic(const char* msg, ...) {
+    kconsole_emergency();
     /* Re-entrancy guard: if we fault while panicking, just halt */
     static volatile int panicking = 0;
     if (__sync_lock_test_and_set(&panicking, 1)) {
@@ -372,7 +420,7 @@ void kpanic(const char* msg, ...) {
         switch (*p) {
             case 's': kputs(__builtin_va_arg(ap, const char*)); break;
             case 'x': kputhex(__builtin_va_arg(ap, uint64_t)); break;
-            case 'd': kprint_int64(__builtin_va_arg(ap, int64_t), 10, 0); break;
+            case 'd': kprintf("%lld", (long long)__builtin_va_arg(ap, int64_t)); break;
             default: kputchar(*p); break;
         }
     }

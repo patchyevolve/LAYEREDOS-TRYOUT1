@@ -34,6 +34,12 @@ typedef struct {
 
 #define GDT_ENTRIES 8
 
+typedef struct {
+    char vendor[13], model[49];
+    uint32_t basic_ecx, basic_edx, extended_edx;
+    unsigned l2_kb;
+} cpu_identity_t;
+
 /* Per-CPU data (must be cache-line aligned) */
 typedef struct {
     /* Thread management */
@@ -87,6 +93,12 @@ typedef struct {
     volatile uint64_t pmm_cache_lock;    /* 0 = free, 1 = held */
     uint64_t          pmm_cache[32];     /* physical addresses of cached pages */
     int               pmm_cache_count;   /* number of pages in cache */
+
+    /* CPU statistics: first publish also initializes identity. */
+    cpu_identity_t identity;
+    uint64_t acct_seq;
+    unsigned acct_idle;
+    uint64_t acct_since_ns, acct_idle_ns, acct_busy_ns;
 
     /* Padding to cache-line boundary */
     uint8_t  pad[128];

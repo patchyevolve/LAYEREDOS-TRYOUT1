@@ -47,27 +47,25 @@ fresh install, persistence and isolated networking at 1024 MiB RAM,
 Stage 8. Its installer recovered stalled QEMU NVMe reads without replaying
 uncertain writes.
 
-## Opt-in native console
+## Default native console
 
-On a newly installed development image, use the kernel recovery prompt to
-create trusted root-owned markers with `writefile /init.autostart enabled`
-and `writefile /init.console enabled`, then reboot. Without those markers
-the kernel recovery prompt remains the default. At `USER>`, `run /path.elf`
-hands the foreground terminal to that process group. Ctrl+C is directed at
-that foreground group; Ctrl+C at an idle prompt doesn't exit the console.
-Use `exit` to return to recovery, which continues to run independently
-of supervision. Remove `/init.console` from recovery to keep the recovery
-prompt on subsequent boots.
+New Stage 8 reference images start `USER>` through PID 1. At
+`USER>`, `run /path.elf` hands the terminal to the foreground process
+group. Ctrl+C at idle must not terminate the shell. `recovery` and
+`exit` return to the kernel's `OS>` prompt, including administration
+commands that are not yet exposed by the native shell. If the native
+console exits unexpectedly, PID 1 reaps it and leaves the independent
+recovery prompt in control. Remove `/init.console` from recovery to opt
+out on later boots without disabling native init.
 
-For a QEMU console attached to a host terminal, use a stdio serial
-character device with `signal=off` so Ctrl+C reaches the guest rather than
-terminating QEMU. Use `poweroff` from recovery to exit the VM. This is an
-opt-in foreground console, not a full replacement for the recovery shell
-or a claim of complete Stage 8 job control.
+The focused Secure Boot gate on prebuilt disposable disks checks the
+production boot seed, normal and abnormal console exit, Ctrl+C delivery,
+pipe lifetime, service logs, persistent recovery-only boot, and orderly
+poweroff. It is not a fresh-installer qualification. Run from `os/`:
 
-To reproduce console acceptance from the source tree, run
-`bash os/tools/run_session_console_gate.sh /path/to/new-gate-directory`.
-It defaults to one and two guest CPUs. Set `OPERTUR_CONSOLE_PROFILES=16`
-for the optional 1 GiB, 2 GiB, 16-vCPU profile. Each run uses new temporary
-NVMe disks and verifies foreground interruption, normal exit, and the
-opt-out boot after removal of the console marker.
+```sh
+make -j2 rootfs build/kernel-uefi.elf build/init-c.elf build/serviced-c.elf \
+    build/session-console-c.elf build/console-signal-c.elf \
+    build/pipe-lifetime-c.elf build/console-failure-c.elf
+python3 -B tools/test_stage8_default_console.py NEW_OUTPUT_DIRECTORY
+```

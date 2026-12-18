@@ -6,6 +6,11 @@
 - [ ] **No udp_endpoint_t on stack**: Contains `udp_dgram_t queue[16]` (~24 KB total) — pass flat params to `udp_bind_endpoint()` instead.
 - [ ] **Page_owner invariant**: Any page in a per-CPU PMM cache must have `page_owner = PAGE_OWNER_CACHE` (bitmap SET, counted as in-use). Steal path must update it.
 
+- [ ] **Never suspend a user context on a CPU emergency stack**: #PF enters
+  on IST2. Transfer a CPL3 fault frame to the owning thread's empty ring-0
+  stack before calling C or reaching the scheduling tail. Keep kernel
+  faults on IST2 for emergency reporting.
+
 ## Concurrency & Locking
 - [ ] **Lock ordering documented**: Every new lock must declare its ordering relative to existing locks. Check DEPENDENCIES.md.
 - [ ] **No lock held across `tcp_send_pkt()`**: `tcp_lock` must be released before calling `tcp_send_pkt()` — NDP/ARP resolution may re-enter TCP via `eth_rx_poll()`.
@@ -17,12 +22,14 @@
 ## Scheduler Invariants
 - [ ] **Every THREAD_READY thread is in exactly one run queue**: `rq_counts[cpu][prio]` must match the actual linked-list walk of `rq_heads[cpu][prio]`. The mid-list removal bug violated this — 29 count vs 13 walkable.
 - [ ] **No thread in >1 run queue**: `sched_remove_thread_locked()` must be called before `sched_add_thread_locked()` for the same thread. Double-queuing corrupts both queues.
-- [ ] **`pick_next()` never returns idle when runnable threads exist**: `schedule()` must re-add `current_thread` to the run queue BEFORE calling `pick_next()`.
+- [ ] **Queue contention must not discard a reschedule request**: the nonblocking queue lookup may fall back to idle, but must leave a retry pending. An idle CPU masks local IRQs, rechecks pending/local runnable work, then uses adjacent STI and HLT. Early boot and emulated APs cannot rely on a periodic local tick to recover a missed wake.
 - [ ] **`next->cr3` must be a valid PML4**: GP fault at `sched.c:619` means `pick_next()` returned a thread with a corrupted or freed page table. Caused by shared run queue corruption on TCG.
 - [ ] **`sched_reap_zombies()` skips threads with `join_queue.count > 0`**: Otherwise the TCB is freed while a joiner holds `join_queue.lock` reading `exit_code`.
 - [ ] **`check_sleepers()` moves state to `THREAD_READY` after acquiring `sched_queue_lock`**: Moving state before the lock means the thread could be in `THREAD_READY` with no run queue entry if lock contention fails.
 
 ## Process / VMM Invariants
+
+- [ ] **Read-only proc snapshots pin the address space**: acquire process table, VMA, then page-table locks in that order. Exec swaps the address space and detaches the old VMA list together; filesystem references are released after both locks. Do not inspect unfinished or exiting process page tables.
 - [ ] **PML4[255] = PID stamp**: `process_create()` writes `proc->pid` to PML4[255]. `process_exit()` clears it before `vmm_free_user_pages()`. Must be exactly (pid) to avoid misinterpretation as a present page-table entry.
 - [ ] **No PML4 self-reference**: `vmm_free_user_pages()` must skip entries that point to the PML4 page itself (infinite loop otherwise).
 - [ ] **`kernel_cr3` (PML4 of kernel) never freed**: Kernel page tables live forever. Only user PML4s are freed on process exit.

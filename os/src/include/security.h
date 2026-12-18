@@ -10,6 +10,8 @@
 #define CAP_SYS_ADMIN   (1ULL << 3)
 #define CAP_DAC_OVERRIDE (1ULL << 4)
 #define CAP_SYS_SETUID  (1ULL << 5)
+/* Delegated only by the recovery shell after hashing the fixed updater ELF. */
+#define CAP_OS_UPDATE   (1ULL << 6)
 
 #define CAP_ALL  (CAP_SYS_BOOT | CAP_KILL | CAP_NET_RAW | CAP_SYS_ADMIN | \
                   CAP_DAC_OVERRIDE | CAP_SYS_SETUID)

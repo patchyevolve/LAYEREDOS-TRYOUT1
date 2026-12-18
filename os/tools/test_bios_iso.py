@@ -79,21 +79,25 @@ class Guest:
         p.stdout.close()
 
     def wait_for(self, marker, timeout=40):
+        return self.wait_for_any((marker,), timeout)[1]
+
+    def wait_for_any(self, markers, timeout=40):
         deadline = time.monotonic() + timeout
-        while marker not in self.pending:
+        while not any(marker in self.pending for marker in markers):
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.process.stdout], [], [], left)[0]:
-                raise RuntimeError(f"timed out waiting for {marker!r}: {self.pending[-1000:]!r}")
+                raise RuntimeError(f"timed out waiting for {markers!r}: {self.pending[-1000:]!r}")
             chunk = os.read(self.process.stdout.fileno(), 65536)
             if not chunk:
-                raise RuntimeError(f"QEMU exited waiting for {marker!r}: {self.pending[-1000:]!r}")
+                raise RuntimeError(f"QEMU exited waiting for {markers!r}: {self.pending[-1000:]!r}")
             self.log.write(chunk)
             self.log.flush()
             self.pending += chunk
             if len(self.pending) > 2 * 1024 * 1024:
-                raise RuntimeError(f"excessive guest output waiting for {marker!r}")
+                raise RuntimeError(f"excessive guest output waiting for {markers!r}")
+        marker = min((m for m in markers if m in self.pending), key=self.pending.index)
         previous, self.pending = self.pending.split(marker, 1)
-        return previous
+        return marker, previous
 
     def send(self, data):
         self.process.stdin.write(data)

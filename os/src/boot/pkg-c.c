@@ -1,6 +1,7 @@
 /* Bounded local package verification and installation. */
 #include <fcntl.h>
 #include <file_info.h>
+#include <pkg_paths.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -40,6 +41,8 @@ struct package {
     const unsigned char *payload;
     size_t size;
     int count, command, managed, requires;
+    const unsigned char* path_plan;
+    size_t path_plan_len;
     struct pkg_requirement need[DEP_MAX];
     struct member_file files[BUNDLE_MAX_MEMBERS];
 };
@@ -144,7 +147,10 @@ static int bundle_name(const char* s) {
 
 static int parse(const unsigned char *input, size_t len, struct package *pkg) {
     static const char title[] = "[package]\n", bundle[] = "format=bundle\n",
-                      command[] = "format=command\n";
+                      command[] = "format=command\n", system[] = "format=system\n";
+    static struct pkg_path_entry system_map[PKG_PATH_FILES];
+    int system_count = 0;
+    unsigned matched = 0;
     size_t offset = 0;
     int is_bundle = 0, i = 0;
     memset(pkg, 0, sizeof *pkg);
@@ -186,9 +192,23 @@ static int parse(const unsigned char *input, size_t len, struct package *pkg) {
                     is_bundle = 1;
                 else if (rest == sizeof command - 1 && !memcmp(data, command, rest))
                     pkg->command = 1;
-                else if (dependency_fields(data, end, pkg)) return -1;
+                else if (rest >= sizeof system - 1 && !memcmp(data, system, sizeof system - 1)) {
+                    if (!pkg_path_version(pkg->version)) return -1;
+                    pkg->path_plan = data + sizeof system - 1;
+                    pkg->path_plan_len = (size_t)(end - pkg->path_plan);
+                    system_count = pkg_path_metadata(pkg->path_plan, end, system_map);
+                    if (system_count < 1) return -1;
+                    is_bundle = 1;
+                } else if (dependency_fields(data, end, pkg)) return -1;
             }
         } else if (is_bundle) {
+            if (system_count) {
+                unsigned row;
+                for (row = 0; row < (unsigned)system_count; row++)
+                    if (!strcmp(system_map[row].source, name + 5)) break;
+                if (row == (unsigned)system_count || (matched & (1U << row))) return -1;
+                matched |= 1U << row;
+            }
             struct member_file* f = &pkg->files[pkg->count++];
             strcpy(f->name, name + 5);
             f->data = data;
@@ -201,7 +221,9 @@ static int parse(const unsigned char *input, size_t len, struct package *pkg) {
         ++i;
     }
     if (is_bundle) pkg->size = len;
-    if ((is_bundle ? pkg->count < 2 : i != 2) || len - offset < 2 * TAR_BLOCK)
+    if ((system_count && pkg->count != system_count) ||
+        (is_bundle ? (!system_count && pkg->count < 2) : i != 2) ||
+        len - offset < 2 * TAR_BLOCK)
         return -1;
     return zeroes(input + offset, len - offset) ? 0 : -1;
 }
@@ -821,6 +843,7 @@ static int fetch_archive(const struct pkg_repo_config *cfg, const struct pkg_rep
 }
 
 #include "pkg-deps.inc"
+#include "pkg-system.inc"
 
 static int repo_locked_install(const struct pkg_repo_config *cfg, const char *name, int update,
                                const unsigned char config_pin[32], const unsigned char *ca,
@@ -850,6 +873,10 @@ static int repo_locked_install(const struct pkg_repo_config *cfg, const char *na
     if (fetch_archive(cfg, entry, ca, ca_len, key, key_len, archive, &pkg)) return 1;
     if (pkg.managed) return dep_install(cfg, index_data, index_len, now, entry, &pkg,
                                         ca, ca_len, key, key_len, update);
+    if (pkg.path_plan) {
+        if (repo_clock(&now) || now >= entry.expires) return 1;
+        return sys_install(&pkg, pkg.name, update);
+    }
     if (update) { puts("PKG: only dependency apps support upgrades"); return 1; }
     if (pkg.command) {
         const unsigned char *e = pkg.payload;
@@ -964,10 +991,17 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 3 && !strcmp(argv[1], "members")) return bundle_contents(argv[2], NULL);
     if (argc == 4 && !strcmp(argv[1], "read")) return bundle_contents(argv[2], argv[3]);
-    if (argc == 2 && !strcmp(argv[1], "list")) return list_packages();
+    if (argc == 2 && !strcmp(argv[1], "list")) {
+#ifdef PKG_REPO
+        if (sys_lookup(NULL, 0) > 0) return 1;
+#endif
+        return list_packages();
+    }
     if (argc == 3 && (!strcmp(argv[1], "info") || !strcmp(argv[1], "remove"))) {
         int remove = !strcmp(argv[1], "remove");
 #ifdef PKG_REPO
+        int paths = sys_lookup(argv[2], remove);
+        if (paths >= 0) return paths;
         int dep = dep_query(argv[2], remove);
         if (dep >= 0) return dep;
 #endif
@@ -996,6 +1030,8 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 3 && !strcmp(argv[1],"rollback")) {
 #ifdef PKG_REPO
+        int paths = sys_lookup(argv[2], 2);
+        if (paths >= 0) return paths;
         return dep_rollback(argv[2]);
 #else
         puts("PKG: rollback requires the maintained-crypto build");
@@ -1013,12 +1049,19 @@ int main(int argc, char **argv) {
         return 1;
 #endif
     }
+#if defined(PKG_REPO) && defined(PKG_DEP_TEST)
+    if (argc == 6 && (!strcmp(argv[1],"system-cut1") ||
+                      !strcmp(argv[1],"system-cut2") || !strcmp(argv[1],"system-cut3"))) {
+        system_cut=argv[1][10]-'0';
+        argv[1]="upgrade-signed";
+    }
+#endif
     int signed_command = argc >= 2 &&
         (!strcmp(argv[1], "verify-signed") || !strcmp(argv[1], "install-signed") ||
-         !strcmp(argv[1], "recover-signed"));
+         !strcmp(argv[1], "recover-signed") || !strcmp(argv[1], "upgrade-signed"));
     if (signed_command) {
         if (argc != 6 || argv[2][0] != '/' || argv[3][0] != '/') {
-            puts("Usage: run /pkg.elf verify-signed|install-signed|recover-signed /archive.pkg /archive.sig KEY_ID TRUSTED_KEY_SHA256");
+            puts("Usage: run /pkg.elf verify-signed|install-signed|upgrade-signed|recover-signed /archive.pkg /archive.sig KEY_ID TRUSTED_KEY_SHA256");
             return 2;
         }
 #ifndef PKG_SIGNED
@@ -1029,7 +1072,7 @@ int main(int argc, char **argv) {
                              strcmp(argv[1], "recover")) ||
                argv[2][0] != '/' || strlen(argv[3]) != 64) {
         puts("Usage: run /pkg.elf verify|install|recover /archive.pkg TRUSTED_SHA256");
-        puts("       run /pkg.elf verify-signed|install-signed|recover-signed /archive.pkg /archive.sig KEY_ID TRUSTED_KEY_SHA256");
+        puts("       run /pkg.elf verify-signed|install-signed|upgrade-signed|recover-signed /archive.pkg /archive.sig KEY_ID TRUSTED_KEY_SHA256");
         puts("       run /pkg.elf repo-trust TRUSTED_REPO_CONFIG_SHA256");
         puts("       run /pkg.elf install|upgrade NAME [TRUSTED_REPO_CONFIG_SHA256]");
         puts("       run /pkg.elf list");
@@ -1039,7 +1082,8 @@ int main(int argc, char **argv) {
     }
     int installing = !strcmp(argv[1], "install") || !strcmp(argv[1], "install-signed");
     int recovering = !strcmp(argv[1], "recover") || !strcmp(argv[1], "recover-signed");
-    if ((installing || recovering) && geteuid()) { puts("PKG: operation requires root"); return 1; }
+    int upgrading = !strcmp(argv[1], "upgrade-signed");
+    if ((installing || recovering || upgrading) && geteuid()) { puts("PKG: operation requires root"); return 1; }
     size_t len;
     if (load(argv[2], &len)) { puts("PKG: unreadable or oversized archive"); return 1; }
     unsigned char expected[32], digest[32];
@@ -1057,6 +1101,21 @@ int main(int argc, char **argv) {
     }
     struct package pkg;
     if (parse(archive, len, &pkg)) { puts("PKG: unsupported or invalid archive"); return 1; }
+    if (pkg.path_plan) {
+        if (!signed_command) {
+            puts("PKG: system path packages require a trusted publisher");
+            return 1;
+        }
+#if defined(PKG_SIGNED) && defined(PKG_REPO)
+        if (installing || recovering || upgrading) return sys_install(&pkg, pkg.name, upgrading);
+#else
+        if (installing || recovering || upgrading) return 1;
+#endif
+        printf("PKG: verified system path package %s %s (%u files)\n",
+               pkg.name, pkg.version, (unsigned)pkg.count);
+        return 0;
+    }
+    if (upgrading) { puts("PKG: upgrade-signed requires a system path package"); return 1; }
     if (pkg.command || pkg.managed) {
         puts("PKG: command and dependency packages require a trusted HTTPS repository install");
         return 1;

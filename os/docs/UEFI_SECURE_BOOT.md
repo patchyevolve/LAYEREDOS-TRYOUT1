@@ -44,3 +44,35 @@ Secure Boot off to test this build. Physical ThinkBook boot is unverified.
 
 [UEFI Secure Boot and driver signing](https://uefi.org/specs/UEFI/2.10/32_Secure_Boot_and_Driver_Signing.html)
 describes firmware image verification and the signature databases.
+
+## Signed installer and installed disk (QEMU only)
+
+The installer and the installed NVMe boot path both use a native EFI
+application. The installed application contains its kernel; the installer
+also contains a signed sparse disk template with the signed disk application
+inside it. The sparse format keeps the optical EFI partition below the
+El Torito sector-count limit. The installer still requires the explicit
+confirmation phrase, a supported QEMU NVMe target, and an empty disk.
+There is no unsigned GRUB step in this path. The ordinary GRUB and BIOS
+targets are unchanged.
+
+Build the minimal image with:
+
+    make -C os iso-install-secure SIGN_CERT=/path/to/cert.pem SIGN_KEY=/path/to/key.pem
+
+For the full networking and signed-package release, set both
+OPERTUR_UEFI_CERT and OPERTUR_UEFI_KEY when calling
+tools/build_network_iso.sh. This adds a separate Secure Boot ISO without
+replacing the ordinary ISO. Use an explicitly trusted certificate only
+in a disposable OVMF variable store for this procedure. The dev test
+certificate does not establish stock laptop trust. Never copy a private key
+into the release, touch a physical boot disk, or use the test store to
+replace the trust store of an existing VM.
+
+The installer serial log and the installed version command show the source
+revision. In a source archive, use SOURCE_REV with its verified full
+commit ID; a regular Git build detects the tracked worktree state.
+A Secure Boot pass authenticates the EFI applications and embedded boot
+payloads. It does not certify bare-metal behavior or authenticate every
+mutable file on the installed root filesystem after installation. Repository
+index and app package signatures remain a separate trust path.

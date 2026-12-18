@@ -4,6 +4,7 @@
 #include "types.h"
 
 #define ETH_ALEN        6
+#define ETH_MTU         1500U
 #define ETH_HDR_LEN     14
 #define ETH_MIN_FRAME   60
 #define ETH_MAX_FRAME   1518

@@ -31,7 +31,8 @@ int main(int argc, char **argv, char **env) {
         if (__syscall1(SYS_INIT_POWER, OP_POWER_FINISH) != -EPERM ||
             __syscall1(SYS_INIT_POWER, OP_POWER_CANCEL) != -EPERM ||
             __syscall1(SYS_INIT_POWER, OP_POWER_CONSOLE_OFF) != -EPERM ||
-            __syscall1(SYS_INIT_POWER, OP_POWER_CONSOLE_REBOOT) != -EPERM)
+            __syscall1(SYS_INIT_POWER, OP_POWER_CONSOLE_REBOOT) != -EPERM ||
+            __syscall1(SYS_INIT_POWER, OP_INIT_BOOT_READY) != -EPERM)
             return 1;
         puts("POWER AUTH PASS: non-PID1 cannot finish or cancel");
         return 0;

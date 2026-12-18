@@ -1,5 +1,9 @@
+#include "opertur_update_state.h"
+#include "boot_update.h"
 #include "opertur_version.h"
 #include "kernel.h"
+#include "pkgview.h"
+#include "pkg_system_store.h"
 #include "syscall.h"
 #include "syscall_defs.h"
 #include "eventbus.h"
@@ -27,6 +31,7 @@
 #include "ntp.h"
 #include "platform_rtc.h"
 #include "errno.h"
+#include "fcntl.h"
 #include "security.h"
 #include "random.h"
 #include "sha256.h"
@@ -130,6 +135,11 @@ int copy_from_user(void* dst, const void* src, size_t n) {
     return 0;
 }
 
+int check_user_write(const void* dst,size_t n) {
+    uint64_t at=(uint64_t)dst;
+    return is_user_range_valid(at,n) && is_user_memory_mapped(at,n,1) ? ERR_OK : ERR_FAULT;
+}
+
 int copy_to_user(void* dst, const void* src, size_t n) {
     if (!dst || !src) return ERR_FAULT;
     if (n == 0) return 0;
@@ -165,17 +175,19 @@ int strncpy_from_user(void* dst, const void* src, size_t max) {
 
 static uint64_t sys_exit(int_frame_t* frame) {
     int exit_code = (int)frame->rdi;
-    kputchar('X');
     process_exit_current_thread(exit_code);
     return 0;
 }
+
+static void drop_fd_node(vfs_node_t** node) { vfs_put_node(*node); }
 
 static uint64_t sys_write(int_frame_t* frame) {
     int fd = (int)frame->rdi;
     const char* buf = (const char*)frame->rsi;
     size_t count = (size_t)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (s) {
         char kbuf[512];
         size_t written = 0;
@@ -184,7 +196,7 @@ static uint64_t sys_write(int_frame_t* frame) {
             if (copy_from_user(kbuf, buf + written, chunk) != 0)
                 return (uint64_t)(int64_t)ERR_FAULT;
             int ret = sock_send(s, (const uint8_t*)kbuf, chunk);
-            if (ret < 0) return written ? (uint64_t)written : (uint64_t)(int64_t)ret;
+            if (ret<=0) return written?(uint64_t)written:(uint64_t)(int64_t)ret;
             written += (size_t)ret;
             count -= (size_t)ret;
         }
@@ -207,10 +219,13 @@ static uint64_t sys_write(int_frame_t* frame) {
             error = ERR_FAULT;
             break;
         }
-        int64_t ret = vfs_write(fd, kbuf, chunk);
-        if (ret <= 0) {
-            if (ret < 0 && fd >= 0 && fd <= 2) {
-                for (size_t i = 0; i < chunk; i++) kputchar(kbuf[i]);
+        int missing;
+        int64_t ret=vfs_write_checked(fd,kbuf,chunk,&missing);
+        if (ret<=0) {
+            /* Only an unbound legacy output may use the kernel console.
+             * Reusing fd 1/2 for a real read-only file is not output. */
+            if (missing && (fd==1 || fd==2)) {
+                kconsole_write(kbuf, chunk);
                 written += chunk;
             } else {
                 error = ret;
@@ -230,7 +245,8 @@ static uint64_t sys_read(int_frame_t* frame) {
     size_t count = (size_t)frame->rdx;
 
     /* Check if this is a socket fd */
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (s) {
         char kbuf[512];
         size_t read_size = count > sizeof(kbuf) ? sizeof(kbuf) : count;
@@ -265,33 +281,54 @@ static uint64_t sys_getpid(int_frame_t* frame) {
 }
 
 static uint64_t sys_sbrk(int_frame_t* frame) {
-    intptr_t increment = (intptr_t)frame->rdi;
-    process_t* proc = current_thread ? current_thread->proc : NULL;
-    if (!proc) return (uint64_t)-1;
-
-    uint64_t old_brk = proc->user_stack_top;
-    if (increment > 0) {
-        uint64_t new_brk = old_brk + (uint64_t)increment;
-        uint64_t start_page = old_brk & PAGE_MASK;
-        uint64_t end_page   = (new_brk + PAGE_SIZE - 1) & PAGE_MASK;
-        uint64_t cr3_val = proc->cr3;
-        cpu_flags_t _ptf_brk;
-        spinlock_acquire(&proc->pt_lock, &_ptf_brk);
-        for (uint64_t addr = start_page; addr < end_page; addr += PAGE_SIZE) {
-            page_entry_t* pte = vmm_walk_pagetable(cr3_val, addr);
-            if (pte && (*pte & PAGE_PRESENT)) continue;
-            uint64_t phys = pmm_alloc_page();
-            if (!phys) {
-                spinlock_release(&proc->pt_lock, _ptf_brk);
-                return (uint64_t)-1;
-            }
-            kmemset((void*)PHYS_TO_VIRT(phys), 0, PAGE_SIZE);
-            vmm_map_page(cr3_val, addr, phys, PAGE_USER | PAGE_WRITE);
-        }
-        spinlock_release(&proc->pt_lock, _ptf_brk);
-        proc->user_stack_top = new_brk;
+    intptr_t increment=(intptr_t)frame->rdi;
+    process_t* proc=current_thread?current_thread->proc:NULL;
+    if (!proc || increment<0) return (uint64_t)(int64_t)ERR_INVAL;
+    cpu_flags_t vf,pt;
+    spinlock_acquire(&proc->vma_lock,&vf);
+    spinlock_acquire(&proc->pt_lock,&pt);
+    uint64_t old=proc->user_stack_top,result=old;
+    if (!increment) goto out;
+    if (old<USER_VIRT_START || old>=0x7fff0000ULL ||
+        (uint64_t)increment>0x7fff0000ULL-old) {
+        result=(uint64_t)(int64_t)ERR_NOMEM;
+        goto out;
     }
-    return old_brk;
+    uint64_t end=old+(uint64_t)increment;
+    uint64_t lo=(old+PAGE_SIZE-1)&PAGE_MASK, hi=(end+PAGE_SIZE-1)&PAGE_MASK;
+    for (const vma_t* v=proc->vmas;v && v->start<hi;v=v->next)
+        if (v->end>old) { result=(uint64_t)(int64_t)ERR_NOMEM; goto out; }
+    for (uint64_t at=lo;at<hi;at+=PAGE_SIZE)
+        if (vmm_peek_pte(proc->cr3,at) && *vmm_peek_pte(proc->cr3,at)) {
+            result=(uint64_t)(int64_t)ERR_NOMEM;
+            goto out;
+        }
+    uint64_t at;
+    for (at=lo;at<hi;at+=PAGE_SIZE) {
+        uint64_t page=pmm_alloc_page();
+        if (!page) break;
+        kmemset((void*)PHYS_TO_VIRT(page),0,PAGE_SIZE);
+        if (vmm_map_page(proc->cr3,at,page,PAGE_USER|PAGE_WRITE|PAGE_NX)) {
+            pmm_free_page(page);
+            break;
+        }
+    }
+    if (at!=hi) {
+        while (at>lo) {
+            at-=PAGE_SIZE;
+            page_entry_t* leaf=vmm_walk_pagetable(proc->cr3,at);
+            if (leaf) {
+                uint64_t page=*leaf&PAGE_PHYS_MASK;
+                vmm_unmap_page(proc->cr3,at);
+                pmm_free_page(page);
+            }
+        }
+        result=(uint64_t)(int64_t)ERR_NOMEM;
+    } else proc->user_stack_top=end;
+out:
+    spinlock_release(&proc->pt_lock,pt);
+    spinlock_release(&proc->vma_lock,vf);
+    return result;
 }
 
 static int copy_path_from_user(const char* user_path, char* kernel_buf, size_t max_len) {
@@ -301,26 +338,46 @@ static int copy_path_from_user(const char* user_path, char* kernel_buf, size_t m
     return 0;
 }
 
+/* Only actual file pathname operands use cwd. Hostnames, IPC names
+ * and the stored target of a symbolic link remain literal strings. */
+static int copy_file_path_from_user(const char* user,char* out,size_t capacity) {
+    int rc=copy_path_from_user(user,out,capacity);
+    if (rc) return rc;
+    if (!out[0]) return ERR_NOENT;
+    if (out[0]=='/') return 0;
+    char cwd[256];
+    process_t* proc=current_thread?current_thread->proc:NULL;
+    if (proc) {
+        cpu_flags_t flags;
+        spinlock_acquire(&vfs_global_lock,&flags);
+        kmemcpy(cwd,proc->cwd,sizeof cwd);
+        spinlock_release(&vfs_global_lock,flags);
+    } else { cwd[0]='/'; cwd[1]=0; }
+    cwd[sizeof cwd-1]=0;
+    size_t base=kstrlen(cwd), suffix=kstrlen(out);
+    if (!base || cwd[0]!='/') return ERR_INVAL;
+    unsigned slash=cwd[base-1]!='/' ? 1 : 0;
+    if (base+slash+suffix+1>capacity) return ERR_NAMETOOLONG;
+    for (size_t j=suffix+1;j>0;j--) out[base+slash+j-1]=out[j-1];
+    kmemcpy(out,cwd,base);
+    if (slash) out[base]='/';
+    return 0;
+}
+
 static uint64_t sys_open(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     int flags = (int)frame->rsi;
     char kernel_path[256];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kernel_path, sizeof(kernel_path));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     int fd = vfs_open(kernel_path, flags);
-    if (fd == ERR_EXIST) return (uint64_t)(int64_t)ERR_EXIST;
+    if (fd < 0 && fd != ERR_GENERAL) return (uint64_t)(int64_t)fd;
     if (fd < 0) return (uint64_t)(int64_t)ERR_NOENT;
     return (uint64_t)(uint32_t)fd;
 }
 
 static uint64_t sys_close(int_frame_t* frame) {
     int fd = (int)frame->rdi;
-    socket_t* s = sock_lookup(fd);
-    if (s) {
-        KDEBUG("[SYSCALL] close(fd=%d) socket\n", fd);
-        sock_close(s);
-        return 0;
-    }
     if (vfs_close(fd) < 0)
         return (uint64_t)(int64_t)ERR_BADFD;
     return 0;
@@ -390,8 +447,8 @@ static int copy_exec_vector(uint64_t list, char** out, int maximum,
 static uint64_t exec_common(int_frame_t* frame, int with_args) {
     const char* path = (const char*)frame->rdi;
     char kernel_path[256], strings[2048];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kernel_path, sizeof(kernel_path));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc || !proc->cr3) return (uint64_t)(int64_t)ERR_INVAL;
     if (proc->thread_count != 1) return (uint64_t)(int64_t)ERR_BUSY;
@@ -447,20 +504,31 @@ static uint64_t exec_common(int_frame_t* frame, int with_args) {
     }
     /* Commit only after the complete replacement image is ready. */
     new_pml4[255] = (uint64_t)proc->pid;
-    cpu_flags_t irq = hal_save_irq();
+    cpu_flags_t irq,vf;
+    spinlock_acquire(&proc->vma_lock,&vf);
+    spinlock_acquire(&proc->pt_lock,&irq);
+    vma_t* old_vmas=proc->vmas;
+    proc->vmas=NULL;
     proc->cr3 = new_cr3;
     proc->entry_point = image->entry_point;
     proc->user_stack_top = image->user_stack_top;
     proc->mmap_brk = image->mmap_brk;
+    proc->user_code_start = image->user_code_start;
+    proc->user_code_size = image->user_code_size;
+    proc->interpreter_start=image->interpreter_start;
+    proc->interpreter_size=image->interpreter_size;
+    proc->stack_base=image->stack_base;
+    proc->stack_limit=image->stack_limit;
     current_thread->cr3 = new_cr3;
     current_thread->user_stack_page = start.stack_page;
     asm volatile("mov %0, %%cr3" : : "r" (new_cr3) : "memory");
-    hal_restore_irq(irq);
+    spinlock_release(&proc->pt_lock,irq);
+    spinlock_release(&proc->vma_lock,vf);
     kfree(image);
     old_pml4[255] = 0;
     vmm_free_user_pages(old_cr3);
     pmm_free_page(old_cr3);
-    vma_cleanup(proc);
+    vma_free_list(old_vmas);
     cpu_flags_t sig_flags;
     spinlock_acquire(&proc->signal_lock, &sig_flags);
     for (int sig = 1; sig < NSIG; ++sig) {
@@ -479,6 +547,10 @@ static uint64_t exec_common(int_frame_t* frame, int with_args) {
         }
     }
 
+    /* Only a successful exec consumes marked descriptors. The old image
+     * and its descriptors remain intact on every earlier failure path. */
+    vfs_close_on_exec();
+    process_set_launch(proc,kernel_path,argc,argv);
     frame->rip = proc->entry_point;
     frame->rsp = start.rsp;
     frame->rdi = (uint64_t)argc;
@@ -495,8 +567,7 @@ static void discard_fork(process_t* child) {
         child->cr3 = 0;
     }
     vma_cleanup(child);
-    for (int i = 0; i < MAX_FDS; ++i)
-        if (child->fds[i].used) vfs_put_node(child->fds[i].node);
+    process_release_vfs_refs(child);
     net_ns_release(child->net_ns);
     process_reap(child);
 }
@@ -541,6 +612,10 @@ static uint64_t fork_common(int_frame_t* frame, int new_group) {
     cp->user_stack_top = pp->user_stack_top;
     cp->user_code_start = pp->user_code_start;
     cp->user_code_size = pp->user_code_size;
+    cp->interpreter_start=pp->interpreter_start;
+    cp->interpreter_size=pp->interpreter_size;
+    cp->stack_base=pp->stack_base;
+    cp->stack_limit=pp->stack_limit;
     cp->mmap_brk = pp->mmap_brk;
     thread_t* ct = thread_alloc();
     if (!ct) { sched_reap_zombies(); ct = thread_alloc(); }
@@ -611,6 +686,7 @@ static uint64_t fork_common(int_frame_t* frame, int new_group) {
     kstrncpy(ct->name, pp->name, THREAD_NAME_MAX - 1);
     all_threads_add(ct);
     process_link_thread(cp, ct);
+    __atomic_store_n(&cp->memory_ready,1,__ATOMIC_RELEASE);
     eventbus_publish(EV_PROCESS_CREATED, cp->pid, pp->pid, 0, 0);
     sched_add_thread(ct);
     pp->fork_count++;
@@ -666,9 +742,14 @@ static uint64_t sys_getcwd(int_frame_t* frame) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc || !buf) return (uint64_t)(int64_t)ERR_INVAL;
 
+    char cwd[256];
+    cpu_flags_t irq;
+    spinlock_acquire(&vfs_global_lock, &irq);
     size_t len = kstrlen(proc->cwd) + 1;
+    kmemcpy(cwd, proc->cwd, len);
+    spinlock_release(&vfs_global_lock, irq);
     if (len > size) return (uint64_t)(int64_t)ERR_NOSPACE;
-    if (copy_to_user(buf, proc->cwd, len) != 0)
+    if (copy_to_user(buf, cwd, len) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     return len;
 }
@@ -678,39 +759,59 @@ static uint64_t sys_chdir(int_frame_t* frame) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc || !path) return (uint64_t)(int64_t)ERR_INVAL;
 
-    char kpath[256];
-    if (copy_from_user(kpath, path, sizeof(kpath)) != 0)
+    char input[256], kpath[256];
+    if (copy_path_from_user(path, input, sizeof(input)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
-    kpath[sizeof(kpath) - 1] = 0;
+    if (!input[0]) return (uint64_t)(int64_t)ERR_NOENT;
 
-    /* Verify the path exists via stat */
+    /* Maintain an absolute logical cwd, including relative cd and dot
+     * components. This also gives procfs a stable symlink target. */
+    size_t used = 1;
+    kpath[0] = '/';
+    if (input[0] != '/') {
+        cpu_flags_t cwd_irq;
+        spinlock_acquire(&vfs_global_lock, &cwd_irq);
+        used = kstrlen(proc->cwd);
+        kmemcpy(kpath, proc->cwd, used);
+        spinlock_release(&vfs_global_lock, cwd_irq);
+    }
+    for (const char* it = input; *it;) {
+        while (*it == '/') ++it;
+        const char* part = it;
+        while (*it && *it != '/') ++it;
+        size_t n = (size_t)(it - part);
+        if (!n || (n == 1 && part[0] == '.')) continue;
+        if (n == 2 && part[0] == '.' && part[1] == '.') {
+            while (used > 1 && kpath[used - 1] != '/') --used;
+            if (used > 1) --used;
+            continue;
+        }
+        if (used + (used > 1) + n >= sizeof(kpath))
+            return (uint64_t)(int64_t)ERR_NAMETOOLONG;
+        if (used > 1) kpath[used++] = '/';
+        kmemcpy(kpath + used, part, n);
+        used += n;
+    }
+    kpath[used] = 0;
+
+    /* Verify the path names a directory. */
     vfs_stat_t st;
     if (vfs_stat(kpath, &st) != 0)
         return (uint64_t)(int64_t)ERR_NOENT;
 
+    if (!(st.flags & OP_FILE_DIRECTORY)) return (uint64_t)(int64_t)ERR_INVAL;
+    cpu_flags_t irq;
+    spinlock_acquire(&vfs_global_lock, &irq);
     kstrncpy(proc->cwd, kpath, sizeof(proc->cwd) - 1);
+    proc->cwd[sizeof(proc->cwd) - 1] = 0;
+    spinlock_release(&vfs_global_lock, irq);
     return 0;
 }
 
 static uint64_t sys_dup2(int_frame_t* frame) {
-    int oldfd = (int)frame->rdi;
-    int newfd = (int)frame->rsi;
-    if (oldfd < 0 || oldfd >= VFS_MAX_FDS) return (uint64_t)(int64_t)ERR_INVAL;
-    if (newfd < 0 || newfd >= VFS_MAX_FDS) return (uint64_t)(int64_t)ERR_INVAL;
-    vfs_fd_t* ft = vfs_get_fd_table();
-    if (!ft[oldfd].used) return (uint64_t)(int64_t)ERR_INVAL;
-
-    /* Close newfd if it's open */
-    if (ft[newfd].used) {
-        vfs_close(newfd);
-    }
-
-    /* Duplicate the fd entry */
-    ft[newfd] = ft[oldfd];
-    ft[newfd].offset = ft[oldfd].offset;
-    if (ft[newfd].node)
-        __sync_fetch_and_add(&ft[newfd].node->refcount, 1);
-    return newfd;
+    int target = (int)frame->rsi;
+    if (target < 0) return (uint64_t)(int64_t)ERR_BADFD;
+    return (uint64_t)(int64_t)vfs_dup_fd((int)frame->rdi, target, 0);
 }
 
 static uint64_t sys_clone(int_frame_t* frame) {
@@ -854,16 +955,19 @@ static uint64_t sys_service_sigmask(int_frame_t* frame) {
     spinlock_release(&self->signal_lock, irq);
     if (frame->rdx && copy_to_user((void*)frame->rdx, &previous, sizeof previous))
         return (uint64_t)(int64_t)ERR_FAULT;
+    if (frame->rsi) {
+        epoll_signal_source(&self->signal_lock);
+        sched_wake_timed(&self->signal_lock);
+    }
     /* Deliver custom unblocked signals at the normal syscall return. */
     return 0;
 }
 
 static uint64_t sys_signalfd(int_frame_t* frame) {
-    if ((int)frame->rdi != -1) return (uint64_t)(int64_t)ERR_INVAL;
     uint64_t mask;
     if (copy_from_user(&mask, (void*)frame->rsi, sizeof mask))
         return (uint64_t)(int64_t)ERR_FAULT;
-    return (uint64_t)(int64_t)kernel_signalfd(mask, (int)frame->rdx);
+    return (uint64_t)(int64_t)kernel_signalfd((int)frame->rdi,mask,(int)frame->rdx);
 }
 
 static uint64_t sys_mq_open(int_frame_t* frame) {
@@ -1061,8 +1165,26 @@ static uint64_t sys_reboot(int_frame_t* frame) {
 }
 
 static uint64_t sys_init_power(int_frame_t* frame) {
-    if (frame->rdi > OP_POWER_CONSOLE_REBOOT) return (int64_t)ERR_INVAL;
+    if (frame->rdi > OP_INIT_BOOT_READY) return (int64_t)ERR_INVAL;
     return (int64_t)init_power_control((unsigned)frame->rdi);
+}
+
+/* This interface is for the root updater, not a raw block device API.
+ * Signature and repository policy are checked by the root client;
+ * the kernel re-hashes the bytes and firmware authenticates the EFI image. */
+static uint64_t sys_os_update_stage(int_frame_t* frame) {
+    process_t* p = current_thread ? current_thread->proc : NULL;
+    if (!p || p->uid || p->euid || !cap_check(CAP_OS_UPDATE))
+        return (int64_t)ERR_PERM;
+    const size_t len = (size_t)frame->rsi;
+    if (!len || len > OP_UP_SLOT_MAX ||
+        !is_user_range_valid(frame->rdi, len))
+        return (int64_t)ERR_INVAL;
+    uint8_t digest[32];
+    if (copy_from_user(digest, (const void*)frame->r10, sizeof(digest)) != ERR_OK)
+        return (int64_t)ERR_FAULT;
+    audit_log(AUDIT_SENSITIVE_CALL, "os-update-stage");
+    return (int64_t)boot_update_stage((const uint8_t*)frame->rdi, len, frame->rdx, digest);
 }
 
 static uint64_t sys_pwrdown(int_frame_t* frame) {
@@ -1075,8 +1197,8 @@ static uint64_t sys_pwrdown(int_frame_t* frame) {
 static uint64_t sys_create(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     char kernel_path[256];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kernel_path, sizeof(kernel_path));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     int r = vfs_create(kernel_path, 0);
     if (r < 0) return (uint64_t)(int64_t)ERR_IO;
     return (uint64_t)r;
@@ -1085,8 +1207,8 @@ static uint64_t sys_create(int_frame_t* frame) {
 static uint64_t sys_mkdir(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     char kernel_path[256];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kernel_path, sizeof(kernel_path));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     int r = vfs_mkdir(kernel_path);
     if (r < 0) return (uint64_t)(int64_t)ERR_IO;
     return 0;
@@ -1094,8 +1216,8 @@ static uint64_t sys_mkdir(int_frame_t* frame) {
 
 static uint64_t sys_unlink(int_frame_t* frame) {
     char path[256];
-    if (copy_path_from_user((const char*)frame->rdi, path, sizeof path) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user((const char*)frame->rdi, path, sizeof path);
+    if (path_error) return (uint64_t)(int64_t)path_error;
     if (path[0] != '/' || !path[1]) return (uint64_t)(int64_t)ERR_INVAL;
     vfs_node_t* node = vfs_find_nofollow(path);
     if (!node) return (uint64_t)(int64_t)ERR_NOENT;
@@ -1120,8 +1242,8 @@ static uint64_t sys_stat(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     vfs_stat_t* st = (vfs_stat_t*)frame->rsi;
     char kernel_path[256];
-    if (copy_path_from_user(path, kernel_path, sizeof(kernel_path)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kernel_path, sizeof(kernel_path));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     vfs_stat_t kst;
     if (vfs_stat(kernel_path, &kst) != 0)
         return (uint64_t)(int64_t)ERR_NOENT;
@@ -1150,25 +1272,39 @@ static uint64_t sys_mmap(int_frame_t* frame) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
 
-    size_t page_len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (page_len == 0) return (uint64_t)(int64_t)ERR_INVAL;
+    if (!len || len>USER_VIRT_END-USER_VIRT_START || (frame->rdx&~7ULL))
+        return (uint64_t)(int64_t)ERR_INVAL;
+    size_t page_len=(len+PAGE_SIZE-1)&PAGE_MASK;
 
     int is_anon = (flags & 0x20) != 0; /* MAP_ANONYMOUS */
-    vfs_node_t* node = NULL;
+    vfs_node_t* node __attribute__((cleanup(drop_fd_node)))=NULL;
+    int shared_anon=is_anon && (flags&0x01);
+    if (shared_anon) {
+        if (page_len>OP_SYSV_SHM_LIMIT) return (uint64_t)(int64_t)ERR_INVAL;
+        node=shm_create_anonymous(page_len);
+        if (!node) return (uint64_t)(int64_t)ERR_NOMEM;
+        offset=0;
+    }
 
     if (!is_anon) {
-        /* File-backed mapping: validate fd */
-        if (fd < 0 || fd >= MAX_FDS) return (uint64_t)(int64_t)ERR_BADFD;
-        vfs_fd_t* ft = vfs_get_fd_table();
-        if (!ft[fd].used) return (uint64_t)(int64_t)ERR_BADFD;
-        node = ft[fd].node;
+        if (fd<0 || fd>=MAX_FDS) return (uint64_t)(int64_t)ERR_BADFD;
+        cpu_flags_t flags_fd;
+        spinlock_acquire(&vfs_global_lock,&flags_fd);
+        const vfs_fd_t* slot=&vfs_get_fd_table()[fd];
+        node=slot->used?slot->node:NULL;
+        if (node) __sync_fetch_and_add(&node->refcount,1);
+        int acc_mode=slot->flags&3;
+        spinlock_release(&vfs_global_lock,flags_fd);
         if (!node) return (uint64_t)(int64_t)ERR_BADFD;
-        int acc_mode = ft[fd].flags & 3;
+        if (!node->fs || !node->fs->mappable || (node->flags&OP_FILE_DIRECTORY))
+            return (uint64_t)(int64_t)ERR_INVAL;
         /* Must be open for reading */
         if (acc_mode == 1) return (uint64_t)(int64_t)ERR_PERM; /* O_WRONLY */
         /* MAP_SHARED + PROT_WRITE needs write permission */
-        if ((flags & 0x01) && (prot & 0x02) && acc_mode != 2)
-            return (uint64_t)(int64_t)ERR_PERM; /* not O_RDWR */
+        if ((flags&0x01) && acc_mode!=O_RDWR) {
+            if (prot&0x02) return (uint64_t)(int64_t)ERR_PERM;
+            flags|=VMA_NO_MAYWRITE;
+        } /* not O_RDWR */
         /* Offset must be page-aligned */
         if (offset & 0xFFF) return (uint64_t)(int64_t)ERR_INVAL;
         /* Must have read op */
@@ -1184,34 +1320,36 @@ static uint64_t sys_mmap(int_frame_t* frame) {
     vma_t* v = NULL;
     if (flags & 0x10) { /* MAP_FIXED */
         if (addr & 0xFFF) return (uint64_t)(int64_t)ERR_INVAL;
-        if (addr < USER_VIRT_START || addr + page_len > USER_VIRT_END)
+        if (!is_user_range_valid(addr,page_len))
             return (uint64_t)(int64_t)ERR_INVAL;
         /* Atomically replace VMAs (remove + add under single vma_lock) */
         v = vma_replace(proc, addr, page_len, prot, flags, node, offset);
         if (!v) return (uint64_t)(int64_t)ERR_NOMEM;
         vaddr = addr;
-        /* Unmap any direct (non-VMA) page mappings */
+        /* Unmap any remaining direct user page mappings. */
+        cpu_flags_t freeze;
+        spinlock_acquire(&proc->pt_lock,&freeze);
         for (uint64_t p = addr; p < addr + page_len; p += PAGE_SIZE) {
             page_entry_t* pte = vmm_walk_pagetable(proc->cr3, p);
-            if (pte && (*pte & PAGE_PRESENT)) {
-                uint64_t phys = *pte & ~0xFFFULL;
+            if (pte && (*pte&PAGE_PRESENT) && (*pte&(PAGE_USER|PAGE_PROT_NONE))) {
+                uint64_t phys=*pte&PAGE_PHYS_MASK;
                 if (!(*pte & PAGE_FILE_OWNED)) pmm_free_page(phys);
                 vmm_unmap_page(proc->cr3, p);
             }
         }
+        spinlock_release(&proc->pt_lock,freeze);
     } else {
-        vaddr = proc->mmap_brk;
-        proc->mmap_brk += page_len;
-        if (proc->mmap_brk > 0x7FFF0000) return (uint64_t)(int64_t)ERR_NOMEM;
-        /* Create VMA */
-        v = vma_add(proc, vaddr, vaddr + page_len, prot, flags, node, offset);
+        v=vma_reserve(proc,0,page_len,prot,flags,node,offset);
         if (!v) return (uint64_t)(int64_t)ERR_NOMEM;
+        vaddr=v->start;
     }
 
-    if (is_anon) {
-        /* Anonymous: allocate pages immediately (existing behavior) */
-        uint64_t pgfl = PAGE_USER;
-        if (prot & 0x2) pgfl |= PAGE_WRITE;
+    if (is_anon && !shared_anon) {
+        /* Private anonymous mappings allocate their own pages. Shared
+         * anonymous VMAs fault into their reference-counted backing. */
+        uint64_t pgfl=prot?PAGE_USER:PAGE_PROT_NONE;
+        if (prot&2) pgfl|=PAGE_WRITE;
+        if (!(prot&4)) pgfl|=PAGE_NX;
         {
             cpu_flags_t _ptf_mmap;
             spinlock_acquire(&proc->pt_lock, &_ptf_mmap);
@@ -1237,53 +1375,25 @@ static uint64_t sys_mmap(int_frame_t* frame) {
 static uint64_t sys_munmap(int_frame_t* frame) {
     uint64_t addr = frame->rdi;
     size_t   len  = frame->rsi;
-    if (addr & 0xFFF) return (uint64_t)(int64_t)ERR_INVAL;
+    if (!len || len>USER_VIRT_END-USER_VIRT_START || (addr&(PAGE_SIZE-1)) ||
+        !is_user_range_valid(addr,(len+PAGE_SIZE-1)&PAGE_MASK))
+        return (uint64_t)(int64_t)ERR_INVAL;
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
     return (uint64_t)(int64_t)vma_remove(proc, addr, len);
 }
 
 static uint64_t sys_mprotect(int_frame_t* frame) {
-    uint64_t addr = frame->rdi;
-    size_t   len  = frame->rsi;
-    int      prot = (int)frame->rdx;
-    if (addr & 0xFFF) return (uint64_t)(int64_t)ERR_INVAL;
-    process_t* proc = current_thread ? current_thread->proc : NULL;
+    uint64_t addr=frame->rdi;
+    size_t len=frame->rsi;
+    int prot=(int)frame->rdx;
+    if (!len || len>USER_VIRT_END-USER_VIRT_START || (addr&(PAGE_SIZE-1)) || (frame->rdx&~7ULL))
+        return (uint64_t)(int64_t)ERR_INVAL;
+    size_t span=(len+PAGE_SIZE-1)&PAGE_MASK;
+    if (!is_user_range_valid(addr,span)) return (uint64_t)(int64_t)ERR_INVAL;
+    process_t* proc=current_thread?current_thread->proc:NULL;
     if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
-    size_t page_len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    uint64_t end = addr + page_len;
-
-    /* Update VMA prot flags for matching VMAs */
-    {
-        cpu_flags_t _vf;
-        spinlock_acquire(&proc->vma_lock, &_vf);
-        vma_t* v = (vma_t*)proc->vmas;
-        while (v) {
-            uint64_t inter_start = (addr > v->start) ? addr : v->start;
-            uint64_t inter_end   = (end < v->end) ? end : v->end;
-            if (inter_start < inter_end)
-                v->prot = prot;
-            v = v->next;
-        }
-        spinlock_release(&proc->vma_lock, _vf);
-    }
-
-    /* Update page table entries (under pt_lock for SMP safety) */
-    {
-        cpu_flags_t _ptf_mprot;
-        spinlock_acquire(&proc->pt_lock, &_ptf_mprot);
-        for (uint64_t p = addr; p < end; p += PAGE_SIZE) {
-            page_entry_t* pte = vmm_walk_pagetable(proc->cr3, p);
-            if (!pte || !(*pte & PAGE_PRESENT)) continue;
-            uint64_t base = *pte & ~0xFFFULL;
-            uint64_t flags = PAGE_USER | PAGE_PRESENT;
-            if (prot & 0x2) flags |= PAGE_WRITE;
-            *pte = base | flags;
-            vmm_flush_tlb_page(p);
-        }
-        spinlock_release(&proc->pt_lock, _ptf_mprot);
-    }
-    return 0;
+    return (uint64_t)(int64_t)vma_protect(proc,addr,addr+span,prot);
 }
 
 static uint64_t sys_ioctl(int_frame_t* frame) {
@@ -1292,10 +1402,15 @@ static uint64_t sys_ioctl(int_frame_t* frame) {
     void* argp = (void*)frame->rdx;
 
     /* Try socket ioctl first */
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (s) {
-        int ret = sock_ioctl(s, request, argp);
-        return (uint64_t)(int64_t)ret;
+        if (request!=FIONBIO) return (uint64_t)(int64_t)ERR_NOSYS;
+        int nonblock;
+        if (copy_from_user(&nonblock,argp,sizeof nonblock))
+            return (uint64_t)(int64_t)ERR_FAULT;
+        sock_set_nonblocking(s,nonblock);
+        return 0;
     }
 
     int ret = vfs_ioctl(fd, request, argp);
@@ -1384,7 +1499,8 @@ static uint64_t sys_bind(int_frame_t* frame) {
     const sockaddr_t* user_addr = (const sockaddr_t*)frame->rsi;
     socklen_t addrlen = (socklen_t)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     /* Copy sockaddr from user space */
@@ -1405,7 +1521,8 @@ static uint64_t sys_connect(int_frame_t* frame) {
     const sockaddr_t* user_addr = (const sockaddr_t*)frame->rsi;
     socklen_t addrlen = (socklen_t)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t kaddr_buf[SOCKADDR_MAX];
@@ -1425,7 +1542,8 @@ static uint64_t sys_listen(int_frame_t* frame) {
     int fd = (int)frame->rdi;
     int backlog = (int)frame->rsi;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     int e = sock_listen(s, backlog);
@@ -1438,7 +1556,8 @@ static uint64_t sys_accept(int_frame_t* frame) {
     sockaddr_t* user_addr = (sockaddr_t*)frame->rsi;
     socklen_t* user_addrlen = (socklen_t*)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     socklen_t addrlen = SOCKADDR_MAX;
@@ -1459,18 +1578,15 @@ static uint64_t sys_accept(int_frame_t* frame) {
         socklen_t user_len;
         if (copy_from_user(&user_len, user_addrlen, sizeof(user_len)) != 0) {
             sock_unregister(client_fd);
-            socket_release(client);
             return (uint64_t)(int64_t)ERR_FAULT;
         }
         socklen_t copy_len = addrlen < user_len ? addrlen : user_len;
         if (copy_to_user(user_addr, kaddr, copy_len) != 0) {
             sock_unregister(client_fd);
-            socket_release(client);
             return (uint64_t)(int64_t)ERR_FAULT;
         }
         if (copy_to_user(user_addrlen, &addrlen, sizeof(addrlen)) != 0) {
             sock_unregister(client_fd);
-            socket_release(client);
             return (uint64_t)(int64_t)ERR_FAULT;
         }
     }
@@ -1483,7 +1599,8 @@ static uint64_t sys_send(int_frame_t* frame) {
     const uint8_t* buf = (const uint8_t*)frame->rsi;
     uint32_t len = (uint32_t)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t kbuf[2048];
@@ -1500,7 +1617,8 @@ static uint64_t sys_recv(int_frame_t* frame) {
     uint8_t* buf = (uint8_t*)frame->rsi;
     uint32_t size = (uint32_t)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t kbuf[2048];
@@ -1522,7 +1640,8 @@ static uint64_t sys_sendto(int_frame_t* frame) {
     const sockaddr_t* user_dst = (const sockaddr_t*)frame->r8;
     socklen_t addrlen = (socklen_t)frame->r9;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t kbuf[2048];
@@ -1549,7 +1668,8 @@ static uint64_t sys_recvfrom(int_frame_t* frame) {
     sockaddr_t* user_src = (sockaddr_t*)frame->r8;
     socklen_t* user_addrlen = (socklen_t*)frame->r9;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t kbuf[2048];
@@ -1585,7 +1705,8 @@ static uint64_t sys_setsockopt(int_frame_t* frame) {
     const void* optval = (const void*)frame->r10;
     socklen_t optlen = (socklen_t)frame->r8;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     uint8_t koptval[128];
@@ -1604,7 +1725,8 @@ static uint64_t sys_getsockopt(int_frame_t* frame) {
     void* optval = (void*)frame->r10;
     socklen_t* user_optlen = (socklen_t*)frame->r8;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     socklen_t optlen = 0;
@@ -1630,7 +1752,8 @@ static uint64_t sys_getsockname(int_frame_t* frame) {
     sockaddr_t* user_addr = (sockaddr_t*)frame->rsi;
     socklen_t* user_len = (socklen_t*)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     socklen_t len = SOCKADDR_MAX;
@@ -1658,7 +1781,8 @@ static uint64_t sys_getpeername(int_frame_t* frame) {
     sockaddr_t* user_addr = (sockaddr_t*)frame->rsi;
     socklen_t* user_len = (socklen_t*)frame->rdx;
 
-    socket_t* s = sock_lookup(fd);
+    vfs_node_t* socket_node __attribute__((cleanup(drop_fd_node)))=NULL;
+    socket_t* s=sock_lookup_hold(fd,&socket_node);
     if (!s) return (uint64_t)(int64_t)ERR_BADFD;
 
     socklen_t len = SOCKADDR_MAX;
@@ -1688,43 +1812,66 @@ struct pollfd {
     short revents;
 };
 
-static uint64_t sys_poll(int_frame_t* frame) {
-    struct pollfd* user_fds = (struct pollfd*)frame->rdi;
-    int nfds = (int)frame->rsi;
-    int timeout_ms = (int)frame->rdx;
-    (void)timeout_ms;
-
-    if (nfds <= 0) return (uint64_t)(int64_t)ERR_INVAL;
-    if (nfds > 64) nfds = 64;
-
-    /* Copy pollfd array from userspace */
-    struct pollfd kfds[64];
-    if (copy_from_user(kfds, user_fds, nfds * sizeof(struct pollfd)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
-
-    int ready = 0;
-    for (int i = 0; i < nfds; i++) {
-        kfds[i].revents = 0;
-        if (kfds[i].fd < 0) {
-            kfds[i].revents = POLLNVAL;
-            ready++;
-            continue;
-        }
-        socket_t* s = sock_lookup(kfds[i].fd);
-        if (s) {
-            sock_poll(s, kfds[i].events, (int*)&kfds[i].revents);
-            if (kfds[i].revents) ready++;
-        } else {
-            /* Non-socket fds: assume writable (VFS pipe/tty) */
-            if (kfds[i].events & POLLOUT) kfds[i].revents |= POLLOUT;
-            if (kfds[i].revents) ready++;
+static int poll_interrupted(void) {
+    process_t* p = current_thread ? current_thread->proc : NULL;
+    if (!p) return 0;
+    if (process_service_forced(p)) return 1;
+    cpu_flags_t irq;
+    spinlock_acquire(&p->signal_lock, &irq);
+    uint64_t pending = p->pending_signals & ~p->blocked_signals;
+    int interrupted = 0;
+    for (int sig = 1; sig < NSIG; ++sig) {
+        if ((pending & (1ULL << sig)) && p->signal_actions[sig].sa_handler != SIG_IGN) {
+            interrupted = 1;
+            break;
         }
     }
+    spinlock_release(&p->signal_lock, irq);
+    return interrupted;
+}
 
-    if (copy_to_user(user_fds, kfds, nfds * sizeof(struct pollfd)) != 0)
+static uint64_t sys_poll(int_frame_t* frame) {
+    struct pollfd* user_fds = (struct pollfd*)frame->rdi;
+    if (frame->rsi > 64) return (uint64_t)(int64_t)ERR_INVAL;
+    const unsigned nfds = (unsigned)frame->rsi;
+    const int timeout_ms = (int)frame->rdx;
+    struct pollfd kfds[64];
+    if (nfds && copy_from_user(kfds, user_fds, nfds * sizeof(*kfds)))
         return (uint64_t)(int64_t)ERR_FAULT;
 
-    return (uint64_t)ready;
+    const int use_hpet = hpet_present;
+    const uint64_t units = use_hpet ? 1000000ULL : (tsc_khz ? tsc_khz : 1000000ULL);
+    const uint64_t start = use_hpet ? hpet_ns() : rdtsc();
+    const uint64_t budget = timeout_ms > 0 ? (uint64_t)timeout_ms * units : 0;
+    for (;;) {
+        int ready = 0;
+        for (unsigned i = 0; i < nfds; ++i) {
+            int event = 0;
+            int fd = kfds[i].fd;
+            if (fd >= 0) {
+                int interest = (kfds[i].events & (POLLIN | POLLOUT)) | POLLERR | POLLHUP;
+                vfs_poll(fd,interest,&event);
+                event &= interest | POLLNVAL;
+            }
+            /* The ABI is a short; backend poll takes an int*. */
+            kfds[i].revents = (short)event;
+            if (event) ++ready;
+        }
+        uint64_t now = use_hpet ? hpet_ns() : rdtsc();
+        uint64_t elapsed = now - start;
+        if (ready || !timeout_ms || (timeout_ms > 0 && elapsed >= budget)) {
+            if (nfds && copy_to_user(user_fds, kfds, nfds * sizeof(*kfds)))
+                return (uint64_t)(int64_t)ERR_FAULT;
+            return (uint64_t)ready;
+        }
+        if (poll_interrupted()) return (uint64_t)(int64_t)ERR_INTR;
+        uint64_t nap = 10;
+        if (timeout_ms > 0) {
+            uint64_t left = (budget - elapsed + units - 1) / units;
+            if (left < nap) nap = left;
+        }
+        thread_sleep(nap);
+    }
 }
 
 static uint64_t sys_clock_gettime(int_frame_t* frame) {
@@ -1756,43 +1903,19 @@ static uint64_t sys_clock_gettime(int_frame_t* frame) {
 }
 
 static uint64_t sys_fcntl(int_frame_t* frame) {
-    int fd = (int)frame->rdi;
-    int cmd = (int)frame->rsi;
-    long arg = (long)frame->rdx;
-
-    if (fd < 0 || fd >= VFS_MAX_FDS) return (uint64_t)(int64_t)ERR_BADFD;
-
-    vfs_fd_t* ft = vfs_get_fd_table();
-    if (!ft[fd].used) return (uint64_t)(int64_t)ERR_BADFD;
-
-    switch (cmd) {
-    case 0: { /* F_DUPFD */
-        int minfd = (int)arg;
-        if (minfd < 0 || minfd >= VFS_MAX_FDS) return (uint64_t)(int64_t)ERR_INVAL;
-        int newfd = -1;
-        for (int i = minfd; i < VFS_MAX_FDS; i++) {
-            if (!ft[i].used) { newfd = i; break; }
+    int fd=(int)frame->rdi, cmd=(int)frame->rsi;
+    /* A socket's status flags belong to its shared open object, not the
+     * descriptor slot. FIONBIO and duplicated fds see the same value. */
+    if (cmd==F_GETFL || cmd==F_SETFL) {
+        vfs_node_t* node __attribute__((cleanup(drop_fd_node)))=NULL;
+        socket_t* s=sock_lookup_hold(fd,&node);
+        if (s) {
+            if (cmd==F_GETFL) return O_RDWR|(sock_is_nonblocking(s)?O_NONBLOCK:0);
+            sock_set_nonblocking(s,(frame->rdx&O_NONBLOCK)!=0);
+            return 0;
         }
-        if (newfd < 0) return (uint64_t)(int64_t)ERR_NOSPACE;
-        ft[newfd] = ft[fd];
-        ft[newfd].offset = ft[fd].offset;
-        if (ft[newfd].node)
-            __sync_fetch_and_add(&ft[newfd].node->refcount, 1);
-        return (uint64_t)newfd;
     }
-    case 1: /* F_GETFD */
-        return (uint64_t)(int64_t)0; /* no cloexec support yet */
-    case 2: /* F_SETFD */
-        return 0; /* ignore cloexec for now */
-    case 3: /* F_GETFL */
-        return (uint64_t)(int64_t)ft[fd].flags;
-    case 4: /* F_SETFL */
-        ft[fd].flags = (ft[fd].flags & ~(O_APPEND | O_NONBLOCK))
-                     | (arg & (O_APPEND | O_NONBLOCK));
-        return 0;
-    default:
-        return (uint64_t)(int64_t)ERR_INVAL;
-    }
+    return (uint64_t)(int64_t)vfs_fcntl_fd(fd,cmd,(long)frame->rdx);
 }
 
 static uint64_t sys_capget(int_frame_t* frame) {
@@ -2101,8 +2224,8 @@ static uint64_t sys_chmod(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     uint32_t mode = (uint32_t)frame->rsi;
     char kpath[256];
-    if (copy_path_from_user(path, kpath, sizeof(kpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kpath, sizeof(kpath));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     return (uint64_t)(int64_t)vfs_chmod(kpath, mode);
 }
 
@@ -2110,9 +2233,9 @@ static uint64_t sys_link(int_frame_t* frame) {
     const char* target = (const char*)frame->rdi;
     const char* linkpath = (const char*)frame->rsi;
     char ktarget[256], klinkpath[256];
-    if (copy_path_from_user(target, ktarget, sizeof(ktarget)) != 0 ||
-        copy_path_from_user(linkpath, klinkpath, sizeof(klinkpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(target,ktarget,sizeof ktarget);
+    if (!path_error) path_error=copy_file_path_from_user(linkpath,klinkpath,sizeof klinkpath);
+    if (path_error) return (uint64_t)(int64_t)path_error;
     return (uint64_t)(int64_t)vfs_link(ktarget, klinkpath);
 }
 
@@ -2120,9 +2243,9 @@ static uint64_t sys_symlink(int_frame_t* frame) {
     const char* target = (const char*)frame->rdi;
     const char* linkpath = (const char*)frame->rsi;
     char ktarget[256], klinkpath[256];
-    if (copy_path_from_user(target, ktarget, sizeof(ktarget)) != 0 ||
-        copy_path_from_user(linkpath, klinkpath, sizeof(klinkpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_path_from_user(target,ktarget,sizeof ktarget);
+    if (!path_error) path_error=copy_file_path_from_user(linkpath,klinkpath,sizeof klinkpath);
+    if (path_error) return (uint64_t)(int64_t)path_error;
     return (uint64_t)(int64_t)vfs_symlink(ktarget, klinkpath);
 }
 
@@ -2131,13 +2254,13 @@ static uint64_t sys_readlink(int_frame_t* frame) {
     char* user_buf = (char*)frame->rsi;
     uint64_t size = frame->rdx;
     char kpath[256];
-    if (copy_path_from_user(path, kpath, sizeof(kpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kpath, sizeof(kpath));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     if (!user_buf || size == 0) return (uint64_t)(int64_t)ERR_INVAL;
     char kbuf[256];
-    if (size > sizeof(kbuf)) size = sizeof(kbuf);
-    int ret = vfs_readlink(kpath, kbuf, size);
+    int ret = vfs_readlink(kpath, kbuf, sizeof(kbuf));
     if (ret < 0) return (uint64_t)(int64_t)ret;
+    if ((uint64_t)ret > size) ret = (int)size;
     if (copy_to_user(user_buf, kbuf, (uint32_t)ret) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     return (uint64_t)ret;
@@ -2146,8 +2269,8 @@ static uint64_t sys_readlink(int_frame_t* frame) {
 static uint64_t sys_rmdir(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     char kpath[256];
-    if (copy_path_from_user(path, kpath, sizeof(kpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kpath, sizeof(kpath));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     return (uint64_t)(int64_t)vfs_rmdir(kpath);
 }
 
@@ -2158,28 +2281,15 @@ static uint64_t sys_ftruncate(int_frame_t* frame) {
 }
 
 static uint64_t sys_dup(int_frame_t* frame) {
-    int oldfd = (int)frame->rdi;
-    if (oldfd < 0 || oldfd >= VFS_MAX_FDS) return (uint64_t)(int64_t)ERR_BADFD;
-    vfs_fd_t* ft = vfs_get_fd_table();
-    if (!ft[oldfd].used) return (uint64_t)(int64_t)ERR_BADFD;
-    int newfd = -1;
-    for (int i = 0; i < VFS_MAX_FDS; i++) {
-        if (!ft[i].used) { newfd = i; break; }
-    }
-    if (newfd < 0) return (uint64_t)(int64_t)ERR_NOSPACE;
-    ft[newfd] = ft[oldfd];
-    ft[newfd].offset = ft[oldfd].offset;
-    if (ft[newfd].node)
-        __sync_fetch_and_add(&ft[newfd].node->refcount, 1);
-    return (uint64_t)newfd;
+    return (uint64_t)(int64_t)vfs_dup_fd((int)frame->rdi, -1, 0);
 }
 
 static uint64_t sys_access(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     int mode = (int)frame->rsi;
     char kpath[256];
-    if (copy_path_from_user(path, kpath, sizeof(kpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kpath, sizeof(kpath));
+    if (path_error) return (uint64_t)(int64_t)path_error;
 
     /* F_OK (0): just check existence */
     vfs_node_t* node = vfs_find(kpath);
@@ -2223,18 +2333,18 @@ static uint64_t sys_nanosleep(int_frame_t* frame) {
     if (copy_from_user(&kreq, user_req, sizeof(kreq)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     if (kreq.sec < 0 || kreq.nsec < 0 || kreq.nsec >= 1000000000 ||
-        (uint64_t)kreq.sec > (~0ULL - 999) / 1000)
+        (uint64_t)kreq.sec > (((1ULL << 63) - 1) - (uint64_t)kreq.nsec) / 1000000000ULL)
         return (uint64_t)(int64_t)ERR_INVAL;
-    uint64_t ms = (uint64_t)kreq.sec * 1000ULL + (uint64_t)kreq.nsec / 1000000ULL;
+    uint64_t ns = (uint64_t)kreq.sec * 1000000000ULL + (uint64_t)kreq.nsec;
     process_t* self = current_thread ? current_thread->proc : NULL;
     /* Long sleeps in managed services must return to a safe exit boundary. */
     if (self && self->service_group) {
-        while (ms > 100 && !process_service_forced(self)) {
-            thread_sleep(100);
-            ms -= 100;
+        while (ns > 100000000 && !process_service_forced(self)) {
+            thread_sleep_monotonic(100000000);
+            ns -= 100000000;
         }
-        if (!process_service_forced(self)) thread_sleep(ms);
-    } else thread_sleep(ms);
+        if (!process_service_forced(self)) thread_sleep_monotonic(ns);
+    } else thread_sleep_monotonic(ns);
     if (user_rem) {
         struct ktimespec remaining;
         kmemset(&remaining, 0, sizeof(remaining));
@@ -2311,8 +2421,8 @@ static uint64_t sys_lstat(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     vfs_stat_t* user_st = (vfs_stat_t*)frame->rsi;
     char kpath[256];
-    if (copy_path_from_user(path, kpath, sizeof(kpath)) != 0)
-        return (uint64_t)(int64_t)ERR_FAULT;
+    int path_error=copy_file_path_from_user(path, kpath, sizeof(kpath));
+    if (path_error) return (uint64_t)(int64_t)path_error;
     vfs_node_t* node = vfs_find_nofollow(kpath);
     if (!node) return (uint64_t)(int64_t)ERR_NOENT;
     vfs_stat_t kst;
@@ -2364,7 +2474,7 @@ static uint64_t sys_dns_lookup4_at(int_frame_t* frame) {
         !is_user_range_valid(frame->rdx, sizeof result) ||
         !is_user_memory_mapped(frame->rdx, sizeof result, 1))
         return (uint64_t)(int64_t)ERR_FAULT;
-    if (!frame->r10 || frame->r10 > 5000) return (uint64_t)(int64_t)ERR_INVAL;
+    if (!frame->r10 || frame->r10 > DNS_LOOKUP_MAX_MS) return (uint64_t)(int64_t)ERR_INVAL;
     int ret = frame->rsi ? dns_lookup4_at(name, server, result, (unsigned)frame->r10)
                          : dns_lookup4(name, result, (unsigned)frame->r10);
     if (!ret && copy_to_user((void*)frame->rdx, result, sizeof result))
@@ -2380,7 +2490,7 @@ static uint64_t sys_dns_lookup6_at(int_frame_t* frame) {
         !is_user_range_valid(frame->rdx, sizeof result) ||
         !is_user_memory_mapped(frame->rdx, sizeof result, 1))
         return (uint64_t)(int64_t)ERR_FAULT;
-    if (!frame->r10 || frame->r10 > 5000) return (uint64_t)(int64_t)ERR_INVAL;
+    if (!frame->r10 || frame->r10 > DNS_LOOKUP_MAX_MS) return (uint64_t)(int64_t)ERR_INVAL;
     int ret = frame->rsi ? dns_lookup6_at(name, server, result, (unsigned)frame->r10)
                          : dns_lookup6(name, result, (unsigned)frame->r10);
     if (!ret && copy_to_user((void*)frame->rdx, result, sizeof result))
@@ -2408,11 +2518,22 @@ static uint64_t sys_shmdt(int_frame_t* f) {
     return (uint64_t)(int64_t)kernel_shmdt(f->rdi);
 }
 static uint64_t sys_shmctl(int_frame_t* f) {
-    struct shmid_ds info;
-    int cmd = (int)f->rsi;
-    int ret = kernel_shmctl((int)f->rdi, cmd, &info);
-    if (!ret && cmd == IPC_STAT && copy_to_user((void*)f->rdx, &info, sizeof info))
-        ret = ERR_FAULT;
+    union {
+        struct shmid_ds stat;
+        struct shm_limits limits;
+        struct shm_permissions perms;
+    } info;
+    int cmd=(int)f->rsi;
+    size_t len=0;
+    if (cmd==IPC_STAT || cmd==IPC_SET) len=sizeof info.stat;
+    else if (cmd==IPC_GET_PERMS || cmd==IPC_SET_PERMS) len=sizeof info.perms;
+    else if (cmd==IPC_INFO) len=sizeof info.limits;
+    else if (cmd!=IPC_RMID) return (uint64_t)(int64_t)ERR_INVAL;
+    int input=cmd==IPC_SET || cmd==IPC_SET_PERMS;
+    if (input && copy_from_user(&info,(const void*)f->rdx,len))
+        return (uint64_t)(int64_t)ERR_FAULT;
+    int ret=kernel_shmctl((int)f->rdi,cmd,len?&info:NULL);
+    if (!ret && len && !input && copy_to_user((void*)f->rdx,&info,len)) ret=ERR_FAULT;
     return (uint64_t)(int64_t)ret;
 }
 
@@ -2435,6 +2556,15 @@ static uint64_t sys_shm_unlink_wrapper(int_frame_t* frame) {
 }
 
 typedef uint64_t (*syscall_fn)(int_frame_t*);
+static uint64_t sys_pkg_writer(int_frame_t* frame) {
+    process_t* proc = current_thread ? current_thread->proc : NULL;
+    if (!proc || proc->euid || proc->exited) return (uint64_t)(int64_t)ERR_PERM;
+    if (frame->rdi > PKG_WRITER_CAN_REUSE ||
+        (frame->rdi >= PKG_WRITER_CAN_PRUNE && frame->rsi > 0xffffffffULL))
+        return (uint64_t)(int64_t)ERR_INVAL;
+    return (uint64_t)pkgview_writer(proc->pid, (unsigned)frame->rdi, (unsigned)frame->rsi);
+}
+
 static syscall_fn syscall_table[] = {
     sys_exit,      /* 0 */
     sys_write,     /* 1 */
@@ -2562,10 +2692,13 @@ static syscall_fn syscall_table[] = {
     sys_service_fork,              /* 123 */
     sys_service_group,             /* 124 */
     sys_init_power,                /* 125 */
+    sys_os_update_stage,           /* 126 */
+    sys_pkg_writer,                /* 127 */
 };
 
 void syscall_init(void) {
     kernel_mq_init();
+    timerfd_init();
     kprintf("[SYSCALL] int 0x80 handler registered, %lu syscalls\n", SYSCALL_COUNT);
 }
 

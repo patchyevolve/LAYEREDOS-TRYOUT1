@@ -7,6 +7,7 @@
 #define TCSETS      TCSETATTR
 #define TIOCGPGRP   0x540F
 #define TIOCSPGRP   0x5410
+#define FIONBIO    0x5421
 
 #define NCCS 32
 

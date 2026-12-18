@@ -409,10 +409,8 @@ static int64_t sfs_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
         }
         done += chunk;
     }
-    if (done > 0) {
-        f->inode.atime = (uint32_t)hal_timer_get_ticks();
-        sfs_write_inode(f->fs, f->inum, &f->inode);
-    }
+    /* SFS reads are noatime. Writing a read-side cached inode can
+     * overwrite size/block metadata committed by a concurrent writer. */
     return done ? (int64_t)done : error;
 }
 
@@ -1150,7 +1148,7 @@ static int sfs_vfs_readlink(vfs_node_t* node, char* buf, uint64_t size) {
     int64_t r = sfs_vfs_read(&tmp_node, buf, to_read, 0);
     if (r < 0) return -1;
     buf[r] = '\0';
-    return 0;
+    return (int)r;
 }
 
 static int sfs_vfs_link(vfs_node_t* dir, const char* name, vfs_node_t* target) {
@@ -1300,6 +1298,8 @@ err_t sfs_mount(block_dev_t* bdev) {
     kstrncpy(fs->vfs_fs.name, "sfs", sizeof(fs->vfs_fs.name) - 1);
     fs->vfs_fs.root = &fs->root_node;
     fs->vfs_fs.ops = &sfs_ops;
+    fs->vfs_fs.mappable=1;
+    fs->vfs_fs.watch_content = 1;
 
     sfs_file_t* rf = kmalloc(sizeof(sfs_file_t));
     if (!rf) { if (fs->block_owner) kfree(fs->block_owner); kfree(fs); return ERR_NOMEM; }

@@ -1,3 +1,5 @@
+#include "boot_limits.h"
+
 .section .note.pvh, "a", @note
 .align 4
 .long 2f - 1f
@@ -264,11 +266,11 @@ opertur_efi_entry:
     mov %rax, (%r9)
     mov %rax, 4088(%r9)
     mov %r10, %rdi
-    mov $256, %ecx
+    mov $OPERTUR_BOOT_PDE_COUNT, %ecx
     mov $0x83, %eax
 .Lefi_fill_pd:
     stosq
-    add $0x200000, %rax
+    add $OPERTUR_BOOT_PDE_BYTES, %rax
     loop .Lefi_fill_pd
 
     mov $0xc0000080, %ecx

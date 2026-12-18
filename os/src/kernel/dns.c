@@ -252,7 +252,7 @@ close:
 
 static int dns_lookup_at(const char* name, const uint8_t server[4], uint16_t qtype,
                          uint8_t* out, unsigned timeout_ms) {
-    if (!dns_initialized || !name || !*name || !timeout_ms || timeout_ms > 5000)
+    if (!dns_initialized || !name || !*name || !timeout_ms || timeout_ms > DNS_LOOKUP_MAX_MS)
         return ERR_INVAL;
     for (const char* p = name; *p; ++p) {
         char c = *p;
@@ -282,24 +282,31 @@ static int dns_lookup_at(const char* name, const uint8_t server[4], uint16_t qty
     uint8_t follow[DNS_WIRE_NAME_MAX];
     for (;;) {
         if ((hal_timer_get_ns() - begin) / 1000000 >= timeout_ms) { ret = ERR_TIMEOUT; break; }
-        ret = udp_sendto(AF_INET, server, DNS_PORT, port, query, (uint32_t)qlen);
-        if (ret < 0) break;
         int follow_len = 0;
-        ret = ERR_TIMEOUT;
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            uint64_t elapsed = (hal_timer_get_ns() - begin) / 1000000;
-            if (elapsed >= timeout_ms) break;
-            uint8_t source[16];
-            int af;
-            uint16_t source_port;
-            int len = udp_endpoint_dequeue(endpoint, answer, sizeof answer, &af, source,
-                                           &source_port, (int)(timeout_ms - elapsed));
-            if (len < 0) { ret = len; break; }
-            if (af != AF_INET || source_port != DNS_PORT || kmemcmp(source, server, 4))
-                continue;
-            int e = lookup_response(answer, len, query, qlen, qtype, out,
-                                    follow, &follow_len, &alias_budget);
-            if (e != ERR_AGAIN) { ret = e; break; }
+        /* Retransmit a dropped UDP request without restarting the caller's
+         * deadline. Wrong-source or malformed replies cannot extend it. */
+        ret=ERR_TIMEOUT;
+        for (unsigned retry=0;retry<3;retry++) {
+            uint64_t elapsed=(hal_timer_get_ns()-begin)/1000000;
+            if (elapsed>=timeout_ms) break;
+            uint64_t round_end=retry==2?timeout_ms:elapsed+(retry+1)*1800;
+            if (round_end>timeout_ms) round_end=timeout_ms;
+            int sent=udp_sendto(AF_INET,server,DNS_PORT,port,query,(uint32_t)qlen);
+            if (sent<0) { ret=sent; break; }
+            for (unsigned attempt=0;attempt<8;attempt++) {
+                elapsed=(hal_timer_get_ns()-begin)/1000000;
+                if (elapsed>=round_end) break;
+                uint8_t source[16];
+                int af;
+                uint16_t source_port;
+                int len=udp_endpoint_dequeue(endpoint,answer,sizeof answer,&af,source,
+                                             &source_port,(int)(round_end-elapsed));
+                if (len<0) { ret=len; break; }
+                if (af!=AF_INET || source_port!=DNS_PORT || kmemcmp(source,server,4)) continue;
+                int e=lookup_response(answer,len,query,qlen,qtype,out,follow,&follow_len,&alias_budget);
+                if (e!=ERR_AGAIN) { ret=e; break; }
+            }
+            if (ret!=ERR_TIMEOUT) break;
         }
         if (ret == DNS_QUERY_TCP)
             ret = dns_over_tcp(server, query, qlen, qtype, out, follow, &follow_len,

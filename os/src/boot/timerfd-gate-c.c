@@ -30,8 +30,48 @@ static int check(void) {
     return 0;
 }
 
+static uint64_t now_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC,&now)) return 0;
+    return (uint64_t)now.tv_sec*1000000000ULL+now.tv_nsec;
+}
+
+static int blocking(void) {
+    int fd=timerfd_create(CLOCK_MONOTONIC,0), other=timerfd_create(CLOCK_MONOTONIC,0);
+    if (fd<0 || other<0) return 11;
+    int sync[2];
+    if (pipe(sync)) return 12;
+    int child=fork(),status=-1;
+    if (child<0) return 13;
+    if (!child) {
+        const struct timespec delay={0,75000000};
+        const struct itimerspec arm={.it_value={0,40000000}};
+        char go;
+        if (close(sync[1]) || read(sync[0],&go,1)!=1 || go!='R' ||
+            nanosleep(&delay,NULL) || timerfd_settime(fd,0,&arm,NULL)) _exit(21);
+        _exit(0);
+    }
+    const struct itimerspec later={.it_value={5,0}};
+    if (timerfd_settime(other,0,&later,NULL) || close(sync[0])) return 14;
+    uint64_t count=0,start=now_ns();
+    if (!start || write(sync[1],"R",1)!=1 || read(fd,&count,8)!=8 ||
+        count!=1 || now_ns()-start<95000000ULL || now_ns()-start>3000000000ULL ||
+        waitpid(child,&status,0)!=child || status) return 15;
+    if (close(other) || close(sync[1])) return 16;
+    int ep=epoll_create1(0);
+    struct epoll_event ev={.events=EPOLLIN|EPOLLET,.data=42},ready;
+    const struct itimerspec each={.it_value={0,20000000},.it_interval={0,20000000}};
+    if (ep<0 || epoll_ctl(ep,EPOLL_CTL_ADD,fd,&ev) || timerfd_settime(fd,0,&each,NULL) ||
+        epoll_wait(ep,&ready,1,1500)!=1 || ready.data!=42 ||
+        epoll_wait(ep,&ready,1,60)!=0 || read(fd,&count,8)!=8 || count<2 ||
+        epoll_wait(ep,&ready,1,1500)!=1 || read(fd,&count,8)!=8 || !count ||
+        close(fd) || close(ep)) return 17;
+    return 0;
+}
+
 int main(void) {
     int step = check();
+    if (!step) step=blocking();
     if (step) printf("TIMERFD-GATE FAIL %d\n", step);
     else puts("TIMERFD-GATE PASS");
     return step;

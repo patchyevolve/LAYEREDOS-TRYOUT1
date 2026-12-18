@@ -1,6 +1,8 @@
 #ifndef DNS_H
 #define DNS_H
 
+#define DNS_LOOKUP_MAX_MS 12000U
+
 #include "types.h"
 
 #define DNS_PORT          53

@@ -1,3 +1,6 @@
+#include "security.h"
+#include "boot_update.h"
+#include "opertur_build_id.h"
 #include <pkg_selection.h>
 /*
  * shell.c — Interactive kernel shell
@@ -615,11 +618,30 @@ static void cmd_echo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     int newline = 1;
     int start   = 1;
     if (argc > 1 && kstrcmp(args[1], "-n") == 0) { newline = 0; start = 2; }
-    for (int i = start; i < argc; i++) {
-        if (i > start) cmd_puts(out, " ");
-        cmd_puts(out, args[i]);
+    /* Short command results should be one console record, including the
+     * final newline. Background messages may otherwise split a reply. */
+    char record[512];
+    unsigned used=0;
+    for (int i=start;i<=argc;i++) {
+        const char* value=i==argc?(newline?"\n":""):args[i];
+        if (i>start && i<argc) {
+            if (used==sizeof record) {
+                if (out) pipe_buf_write(out,record,used); else kconsole_write(record,used);
+                used=0;
+            }
+            record[used++]=' ';
+        }
+        while (*value) {
+            if (used==sizeof record) {
+                if (out) pipe_buf_write(out,record,used); else kconsole_write(record,used);
+                used=0;
+            }
+            record[used++]=*value++;
+        }
     }
-    if (newline) cmd_puts(out, "\n");
+    if (used) {
+        if (out) pipe_buf_write(out,record,used); else kconsole_write(record,used);
+    }
 }
 
 /* ── meminfo ───────────────────────────────────────────────────────────── */
@@ -702,7 +724,8 @@ static void cmd_version(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
         OPERTUR_VERSION_LINE
         "Layered x86-64 Kernel\n"
         "Architecture: 9-layer model\n"
-        "Built: %s %s\n", __DATE__, __TIME__);
+        "Source revision: %s\n"
+        "Built: %s %s\n", OPERTUR_SOURCE_REV, __DATE__, __TIME__);
 }
 
 /* ── uname ─────────────────────────────────────────────────────────────── */
@@ -1122,7 +1145,23 @@ static void cmd_nice(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
 
 /* ── fault ─────────────────────────────────────────────────────────────── */
 static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
-    (void)args; (void)argc; (void)in; (void)out;
+    (void)in; (void)out;
+    if (argc==2 && !kstrcmp(args[1],"pressure")) {
+        uint64_t count=pmm_total_pages()+1;
+        if (count>0xffffffffU || !count) {
+            kputs("Pressure check unavailable on this memory size\n");
+            return;
+        }
+        /* Impossible by construction: tests the error path without
+         * consuming guest pages or trying to exhaust host RAM. */
+        uint64_t page=pmm_alloc_pages((uint32_t)count);
+        if (!page) kputs("Pressure check: oversized allocation safely refused\n");
+        else {
+            pmm_free_pages(page,(uint32_t)count);
+            kputs("Pressure check failed: impossible request succeeded\n");
+        }
+        return;
+    }
     kprintf("Fault injection:\n"
             "  1. Allocate and free up to 1024 pages\n"
             "  2. Unmapped kernel read (panic and reboot)\n"
@@ -1184,37 +1223,65 @@ static void cmd_elfload(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
 }
 
 static int shell_run_elf(const char* path, char** argv, int argc, int foreground, const char* working_dir) {
-    int fd = vfs_open(path, 0);
-    if (fd < 0) { kprintf("run: '%s' not found\n", path); return 1; }
-    uint64_t fsz = vfs_lseek(fd, 0, VFS_SEEK_END);
-    vfs_lseek(fd, 0, VFS_SEEK_SET);
-    if (!fsz || fsz > 1024 * 1024) {
-        kprintf("run: bad file size\n"); vfs_close(fd); return 1;
+    size_t length=0;
+    const uint8_t* image=boot_update_client(path,&length);
+    int trusted_updater=image!=NULL;
+    uint8_t* owned=NULL;
+    if (!trusted_updater) {
+        int fd = vfs_open(path, 0);
+        if (fd < 0) { kprintf("run: '%s' not found\n", path); return 1; }
+        uint64_t fsz = vfs_lseek(fd, 0, VFS_SEEK_END);
+        vfs_lseek(fd, 0, VFS_SEEK_SET);
+        if (!fsz || fsz > 1024 * 1024) {
+            kprintf("run: bad file size\n"); vfs_close(fd); return 1;
+        }
+        owned=kmalloc(fsz);
+        if (!owned) { kprintf("run: OOM\n"); vfs_close(fd); return 1; }
+        int64_t nread=vfs_read(fd,owned,fsz);
+        vfs_close(fd);
+        if (nread<=0) { kfree(owned); kprintf("run: read failed\n"); return 1; }
+        if ((uint64_t)nread<fsz) kprintf("run: short read (%ld < %lu)\n",nread,fsz);
+        length=(size_t)nread;
+        image=owned;
     }
-    uint8_t* buf = kmalloc(fsz);
-    if (!buf) { kprintf("run: OOM\n"); vfs_close(fd); return 1; }
-    int64_t nread = vfs_read(fd, buf, fsz);
-    vfs_close(fd);
-    if (nread <= 0) { kfree(buf); kprintf("run: read failed\n"); return 1; }
-    if ((uint64_t)nread < fsz) { kprintf("run: short read (%ld < %lu)\n", nread, fsz); }
-    process_t* proc = process_create(argv[0], 0);
-    if (!proc) { kfree(buf); kprintf("run: create failed\n"); return 1; }
-    if (working_dir) kstrncpy(proc->cwd, working_dir, sizeof(proc->cwd) - 1);
-    err_t e = process_exec_argv(proc, buf, (uint64_t)nread, argc, argv);
-    if (e) { kprintf("run: exec failed: %d\n", e); kfree(buf); return 1; }
-    kprintf("[run] pid=%d '%s'\n", proc->pid, argv[0]);
-
-    /* Give foreground TTY ownership to the child */
-    uint64_t old_fg = tty_get_fg_pgid();
-    if (foreground) tty_set_fg_pgid(proc->pgid);
-    while (!process_exit_ready(proc) && !(proc->flags & PROC_FLAG_STOPPED))
+    process_t* proc=process_create(argv[0],0);
+    if (!proc) { if (owned) kfree(owned); kprintf("run: create failed\n"); return 1; }
+    if (trusted_updater) {
+        proc->caps|=CAP_OS_UPDATE;
+        kputs("[UPDATE] Using updater from the signed boot slot\n");
+    }
+    if (working_dir) kstrncpy(proc->cwd,working_dir,sizeof(proc->cwd)-1);
+    /* Allocate real stdio before publishing the process. Opening a file
+     * must not take fd 0/1/2 just because this is the kernel recovery shell. */
+    uint64_t old_fg=tty_get_fg_pgid();
+    err_t e=tty_bind_stdio(proc);
+    if (e==ERR_OK) {
+        if (foreground) tty_set_fg_pgid(proc->pgid);
+        e=process_exec_argv(proc,image,length,argc,argv,path);
+    }
+    if (e) {
+        if (foreground) tty_set_fg_pgid(old_fg);
+        process_release_vfs_refs(proc);
+        process_exit(proc,1);
+        process_reap(proc);
+        if (owned) kfree(owned);
+        kprintf("run: exec failed: %d\n",e);
+        return 1;
+    }
+    kprintf("[run] pid=%d '%s'\n",proc->pid,argv[0]);
+    while (!process_exit_ready(proc) && !(proc->flags & PROC_FLAG_STOPPED)) {
+        if (foreground) {
+            hal_uart_poll_into_tty();
+            tty_dispatch_signals();
+        }
         thread_sleep(5);
+    }
     if (foreground) tty_set_fg_pgid(old_fg);
     int status = 0;
     if (process_exit_ready(proc)) { status = proc->exit_code; process_reap(proc); }
     else { shell_add_job(proc->pid, argv[0]); shell_update_job(proc->pid); }
 
-    kfree(buf);
+    if (owned) kfree(owned);
     return status;
 }
 
@@ -1285,7 +1352,7 @@ static void cmd_ls(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
             if (long_) {
                 char linkbuf[256];
                 if (issym && child->fs && child->fs->ops && child->fs->ops->readlink &&
-                    child->fs->ops->readlink(child, linkbuf, sizeof(linkbuf)) == 0)
+                    child->fs->ops->readlink(child, linkbuf, sizeof(linkbuf)) >= 0)
                     cmd_printf(out, "  l  %-20s  %8llu bytes  -> %s\n",
                                child->name, child->size, linkbuf);
                 else
@@ -1305,7 +1372,7 @@ static void cmd_ls(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
             if (long_) {
                 char linkbuf[256];
                 if (issym && child->fs && child->fs->ops && child->fs->ops->readlink &&
-                    child->fs->ops->readlink(child, linkbuf, sizeof(linkbuf)) == 0)
+                    child->fs->ops->readlink(child, linkbuf, sizeof(linkbuf)) >= 0)
                     cmd_printf(out, "  l  %-20s  %8llu bytes  -> %s\n",
                                child->name, child->size, linkbuf);
                 else
@@ -1610,7 +1677,7 @@ static void cmd_readlink(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
     char rp[SHELL_LINE_BUF];
     resolve_path(args[1], rp, SHELL_LINE_BUF);
     char buf[256];
-    if (vfs_readlink(rp, buf, sizeof(buf)) == 0)
+    if (vfs_readlink(rp, buf, sizeof(buf)) >= 0)
         cmd_printf(out, "%s\n", buf);
     else
         cmd_printf(out, "readlink: %s: not a symlink\n", args[1]);
@@ -1871,7 +1938,7 @@ static void cmd_statcmd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
         st.atime, st.mtime, st.ctime);
     if (type == 3) {
         char lbuf[256];
-        if (vfs_readlink(rp, lbuf, sizeof(lbuf)) == 0)
+        if (vfs_readlink(rp, lbuf, sizeof(lbuf)) >= 0)
             cmd_printf(out, "  -> %s\n", lbuf);
     }
 }
@@ -2915,7 +2982,10 @@ static int try_native_init(void) {
     spinlock_init(&session_console_lock, "native-console");
     if (trusted_boot_file("/init.console"))
         __atomic_store_n(&session_console_allowed, 1, __ATOMIC_RELEASE);
-    if (!bytes || got != len || process_exec(proc, bytes, (size_t)len) != ERR_OK) {
+    char init_path[]="/init.elf";
+    char* init_argv[]={init_path};
+    if (!bytes || got != len ||
+        process_exec_argv(proc,bytes,(size_t)len,1,init_argv,init_path)!=ERR_OK) {
         __atomic_store_n(&session_console_allowed, 0, __ATOMIC_RELEASE);
         kprintf("[INIT] Could not load PID 1; recovery shell remains available\n");
     } else {
@@ -2957,10 +3027,23 @@ void shell_run(void) {
             kputs("OPERtur UEFI shell\nTry version or help.\n");
     } else {
         kprintf("╔══════════════════════════════════════════════╗\n");
-        static const char title[] = "OPERtur/TRY1 OS v" OPERTUR_VERSION;
-        kprintf("║  %s", title);
-        for (size_t col = sizeof(title) - 1; col < 44; col++) kputchar(' ');
-        kputs("║\n");
+        static const char title[]="OPERtur/TRY1 OS v" OPERTUR_VERSION;
+        static const char border[]="║";
+        char row[sizeof border-1+46+sizeof border-1+1];
+        size_t used=0;
+        kmemcpy(row+used,border,sizeof border-1);
+        used+=sizeof border-1;
+        row[used++]=' ';
+        row[used++]=' ';
+        unsigned count=sizeof title-1;
+        if (count>44) count=44;
+        kmemcpy(row+used,title,count);
+        used+=count;
+        for (;count<44;count++) row[used++]=' ';
+        kmemcpy(row+used,border,sizeof border-1);
+        used+=sizeof border-1;
+        row[used++]='\n';
+        kconsole_write(row,used);
         kprintf("║  Layered x86-64 Kernel                        ║\n");
         kprintf("║  Type 'help' for commands                     ║\n");
         kprintf("║  Pipes: cmd|cmd   Redir: >f >>f <f            ║\n");

@@ -38,7 +38,9 @@ k = Path("build").resolve()
 extra = {
     "init.autostart": b"enabled\n",
     "init.default": (
-        b"alpha /deps-fixture.elf - 1 notify env:ROLE=alpha\n"
+        b"alpha /deps-fixture.elf - 1 notify env:ROLE=alpha"
+        + (b" health:1800" if __import__("os").getenv("OPERTUR_DEPS_HEALTH") == "1" else b"")
+        + b"\n"
         b"beta /deps-fixture.elf alpha 0 notify env:ROLE=beta\n"
         b"gamma /deps-fixture.elf beta,independent 0 notify env:ROLE=gamma\n"
         b"independent /deps-fixture.elf - 0 notify env:ROLE=independent\n"

@@ -18,6 +18,7 @@ RESOLVER = bytes((198, 51, 100, 53)) if LEASE_TEST else bytes((10, 0, 2, 53))
 MAC = bytes.fromhex("525400ab1234")
 ANSWER = bytes((192, 0, 2, 42))
 QUESTION = b"\x07service\x04test\0\0\x01\0\x01"
+RETRY = b"\x05retry\x04test\0\0\x01\0\x01"
 MISSING = b"\x07missing\x04test\0\0\x01\0\x01"
 
 
@@ -101,7 +102,7 @@ def tcp_dns_response(frame, ip):
         return reply(ack, (seq + 1) & 0xffffffff, 0x11)
     return None
 
-def response(frame):
+def response(frame, dropped):
     if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
         arp = frame[14:42]
         next_hop = GATEWAY if LEASE_TEST else RESOLVER
@@ -129,7 +130,10 @@ def response(frame):
     if LEASE_TEST:
         assert frame[:6] == MAC and ip[12:16] == CLIENT_IP, "DNS must use leased address and gateway MAC"
     name = q[12:]
-    if name == QUESTION:
+    if name == RETRY and not dropped:
+        dropped.add(name)
+        return None
+    if name in (QUESTION, RETRY):
         payload = q[:2] + b"\x81\x80\0\x01\0\x01\0\0\0\0" + name
         payload += b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04" + ANSWER
     elif name[:-4].lower() == b"\x05alias\x04test\0" and name[-4:] in (b"\0\x01\0\x01", b"\0\x1c\0\x01"):
@@ -167,6 +171,7 @@ def response(frame):
 def serve(listener):
     conn, _ = listener.accept()
     with conn:
+        dropped=set()
         while header := read_exact(conn, 4):
             length = struct.unpack("!I", header)[0]
             if length > 65536:
@@ -174,7 +179,7 @@ def serve(listener):
             frame = read_exact(conn, length)
             if frame is None:
                 return
-            reply = response(frame)
+            reply = response(frame,dropped)
             if reply:
                 conn.sendall(struct.pack("!I", len(reply)) + reply)
 

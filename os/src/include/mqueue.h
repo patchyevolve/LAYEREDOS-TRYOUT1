@@ -1,7 +1,7 @@
 #ifndef OPERTUR_MQUEUE_H
 #define OPERTUR_MQUEUE_H
-#define OP_MQ_MSG_MAX 256
-#define OP_MQ_DEPTH_MAX 16
+#define OP_MQ_MSG_MAX 4096
+#define OP_MQ_DEPTH_MAX 128
 #define OP_MQ_MAX_WAIT_MS 60000U
 #ifdef TYPES_H
 typedef struct { int64_t flags, maxmsg, msgsize, curmsgs; } mq_params_t;
@@ -19,7 +19,8 @@ int kernel_mq_attr(int fd, const mq_params_t* change, mq_params_t* old);
 #include <signal.h>
 typedef int mqd_t;
 struct mq_attr { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs; };
-/* Owner-only, bounded queue. Open with O_NONBLOCK for immediate operations. */
+/* Owner-only, bounded queue, up to 128 messages and 4096 bytes per
+ * message; the default remains 8 messages of 256 bytes. */
 mqd_t mq_open(const char* name, int flags, ...);
 int mq_unlink(const char* name);
 int mq_close(mqd_t fd);

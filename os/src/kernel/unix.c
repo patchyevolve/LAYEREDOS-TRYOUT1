@@ -1,6 +1,7 @@
 #include "kernel.h"
 #include "hal.h"
 #include "unix.h"
+#include "epoll.h"
 #include "kmalloc.h"
 #include "sched.h"
 #include "process.h"
@@ -19,24 +20,29 @@ void unix_init(void) {
     unix_initialized = 1;
 }
 
+static uint32_t unix_buf_used(const unix_buf_t* b) {
+    /* C's unsigned wrap is modulo 2^32, not the 4097-byte ring. */
+    return b->wr>=b->rd?b->wr-b->rd:UNIX_RING_SLOTS-b->rd+b->wr;
+}
+
 int unix_buf_write(unix_buf_t* b, const uint8_t* data, uint32_t len) {
-    uint32_t space = UNIX_BUF_SIZE - ((b->wr - b->rd) % (UNIX_BUF_SIZE + 1));
+    uint32_t space = UNIX_BUF_SIZE - unix_buf_used(b);
     if (space == 0) return 0;
     if (len > space) len = space;
     for (uint32_t i = 0; i < len; i++) {
         b->buf[b->wr] = data[i];
-        b->wr = (b->wr + 1) % UNIX_BUF_SIZE;
+        b->wr = (b->wr + 1) % UNIX_RING_SLOTS;
     }
     return (int)len;
 }
 
 int unix_buf_read(unix_buf_t* b, uint8_t* data, uint32_t size) {
-    uint32_t avail = (b->wr - b->rd) % (UNIX_BUF_SIZE + 1);
+    uint32_t avail = unix_buf_used(b);
     if (avail == 0) return 0;
     if (size > avail) size = avail;
     for (uint32_t i = 0; i < size; i++) {
         data[i] = b->buf[b->rd];
-        b->rd = (b->rd + 1) % UNIX_BUF_SIZE;
+        b->rd = (b->rd + 1) % UNIX_RING_SLOTS;
     }
     return (int)size;
 }
@@ -90,7 +96,11 @@ static int unix_create_connected_pair(socket_t** out_a, socket_t** out_b) {
     unix_pair_t* pair = (unix_pair_t*)kmalloc(sizeof(unix_pair_t));
     if (!pair) return ERR_NOMEM;
     kmemset(pair, 0, sizeof(unix_pair_t));
-    spinlock_init(&pair->lock, "unix_pair_lock");
+    spinlock_init(&pair->lock,"unix_pair_lock");
+    for (unsigned side=0;side<2;side++) {
+        wait_queue_init(&pair->readers[side]);
+        wait_queue_init(&pair->writers[side]);
+    }
     pair->refcount = 2;
     pair->cred[0].uid = uid;
     pair->cred[0].gid = gid;
@@ -120,15 +130,18 @@ static int unix_create_connected_pair(socket_t** out_a, socket_t** out_b) {
     epb->pair = pair; epb->side = 1;
 
     sa->refcount = 1; sa->family = AF_UNIX; sa->type = SOCK_STREAM;
-    sa->state = SS_CONNECTED; sa->ops = NULL; sa->proto = epa;
+    sa->state=SS_CONNECTED; sa->ops=&unix_ops; sa->proto=epa;
     sa->recv_timeout = 5000; sa->send_timeout = 5000;
 
     sb->refcount = 1; sb->family = AF_UNIX; sb->type = SOCK_STREAM;
-    sb->state = SS_CONNECTED; sb->ops = NULL; sb->proto = epb;
+    sb->state=SS_CONNECTED; sb->ops=&unix_ops; sb->proto=epb;
     sb->recv_timeout = 5000; sb->send_timeout = 5000;
 
-    *out_a = sa;
-    *out_b = sb;
+    pair->poll_owner[0]=sa;
+    pair->poll_owner[1]=sb;
+    pair->read_epoch[0]=pair->read_epoch[1]=1;
+    pair->write_epoch[0]=pair->write_epoch[1]=1;
+    *out_a=sa; *out_b=sb;
     return 0;
 }
 
@@ -169,47 +182,53 @@ int unix_sock_connect(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     while (pathlen < UNIX_PATH_MAX && path[pathlen]) pathlen++;
     if (pathlen == 0 || pathlen >= UNIX_PATH_MAX) return ERR_INVAL;
 
-    cpu_flags_t _sflags; spinlock_acquire(&unix_named_lock, &_sflags);
-    socket_t* target = unix_named_find(path);
-    spinlock_release(&unix_named_lock, _sflags);
-
-    if (!target) return ERR_NOSYS; /* No such socket */
-    if (target->state != SS_LISTENING) return ERR_CONNREFUSED;
-
-    unix_listener_t* lst = (unix_listener_t*)target->proto;
-    if (!lst) return ERR_CONNREFUSED;
-
     /* Create a pair: one side for us, one for the listener */
     socket_t* our_side = NULL;
     socket_t* their_side = NULL;
     int e = unix_create_connected_pair(&our_side, &their_side);
     if (e != 0) return e;
 
-    our_side->ops = &unix_ops;
-    their_side->ops = &unix_ops;
-
-    cpu_flags_t _lflags; spinlock_acquire(&lst->lock, &_lflags);
-    if (lst->q_count >= lst->backlog) {
-        spinlock_release(&lst->lock, _lflags);
+    /* The binding is protected through lookup and enqueue. Close removes
+     * the binding under unix_named_lock before destroying its listener. */
+    cpu_flags_t name_flags,listener_flags;
+    spinlock_acquire(&unix_named_lock,&name_flags);
+    socket_t* target=unix_named_find(path);
+    if (!target || target->state!=SS_LISTENING || !target->proto) {
+        spinlock_release(&unix_named_lock,name_flags);
+        socket_release(our_side);
+        socket_release(their_side);
+        return ERR_CONNREFUSED;
+    }
+    unix_listener_t* lst=target->proto;
+    spinlock_acquire(&lst->lock,&listener_flags);
+    if (lst->q_count>=lst->backlog) {
+        spinlock_release(&lst->lock,listener_flags);
+        spinlock_release(&unix_named_lock,name_flags);
         socket_release(our_side);
         socket_release(their_side);
         return ERR_NOSPACE;
     }
-    lst->pending[lst->q_count++] = their_side;
-    /* Transfer the listener's ref to the pending queue */
-    socket_retain(their_side);
-    spinlock_release(&lst->lock, _lflags);
-
-    /* Wake any accept() waiter */
-    if (lst->accept_wait.waiters)
-        sched_wake(&lst->accept_wait);
+    /* The queue takes the allocation's reference, and accept transfers it. */
+    unix_endpoint_t* new_ep=our_side->proto;
+    /* Neither endpoint is published yet. Transfer the readiness identity
+     * before making the peer reachable through the pending queue. */
+    new_ep->pair->poll_owner[new_ep->side]=s;
+    int first=!lst->q_count;
+    lst->pending[lst->q_count++]=their_side;
+    if (first) {
+        ++lst->read_epoch;
+        epoll_signal_source(target);
+    }
+    spinlock_release(&lst->lock,listener_flags);
+    if (lst->accept_wait.waiters) sched_wake(&lst->accept_wait);
+    spinlock_release(&unix_named_lock,name_flags);
 
     /* Replace our socket proto with the new endpoint */
-    s->state = SS_CONNECTED;
-    s->proto = our_side->proto;
+    s->proto=our_side->proto;
+    __atomic_store_n(&s->state,SS_CONNECTED,__ATOMIC_RELEASE);
     our_side->proto = NULL;
     socket_release(our_side);
-
+    epoll_signal_source(s);
     return ERR_OK;
 }
 
@@ -240,8 +259,15 @@ int unix_sock_listen(socket_t* s, int backlog) {
     lst->q_count = 0;
     wait_queue_init(&lst->accept_wait);
 
-    s->proto = lst;
-    s->state = SS_LISTENING;
+    spinlock_acquire(&unix_named_lock,&_sflags);
+    if (s->state!=SS_BOUND) {
+        spinlock_release(&unix_named_lock,_sflags);
+        kfree(lst);
+        return ERR_BUSY;
+    }
+    s->proto=lst;
+    s->state=SS_LISTENING;
+    spinlock_release(&unix_named_lock,_sflags);
     return ERR_OK;
 }
 
@@ -275,7 +301,7 @@ socket_t* unix_sock_accept(socket_t* s, sockaddr_t* addr, socklen_t* len) {
             /* Return the client socket; sys_accept() registers it in the fd table */
             return client;
         }
-        if (s->nonblock) { spinlock_release(&lst->lock, _lflags); return NULL; }
+        if (sock_is_nonblocking(s)) { spinlock_release(&lst->lock, _lflags); return NULL; }
         if (hal_timer_get_ns() >= deadline_ns) { spinlock_release(&lst->lock, _lflags); return NULL; }
         /* Wait for incoming connection */
         spinlock_release(&lst->lock, _lflags);
@@ -310,13 +336,19 @@ static int unix_sock_send(socket_t* s, const uint8_t* buf, uint32_t len) {
         if (p->closed[other]) { spinlock_release(&p->lock, _sflags); return ERR_IO; }
         uint32_t chunk = len - total;
         if (chunk > UNIX_BUF_SIZE) chunk = UNIX_BUF_SIZE;
-        int n = unix_buf_write(dst, buf + total, chunk);
+        int was_empty=dst->wr==dst->rd;
+        int n=unix_buf_write(dst,buf+total,chunk);
         if (n > 0) {
-            total += (uint32_t)n;
+            total+=(uint32_t)n;
+            if (was_empty) {
+                ++p->read_epoch[other];
+                epoll_signal_source(p->poll_owner[other]);
+            }
             if (p->readers[other].waiters) sched_wake(&p->readers[other]);
             spinlock_release(&p->lock, _sflags);
         } else {
-            spinlock_release(&p->lock, _sflags);
+            spinlock_release(&p->lock,_sflags);
+            if (sock_is_nonblocking(s)) return total?(int)total:ERR_AGAIN;
             thread_sleep(1);
         }
     }
@@ -336,14 +368,19 @@ static int unix_sock_recv(socket_t* s, uint8_t* buf, uint32_t size) {
 
     while (1) {
         cpu_flags_t _sflags; spinlock_acquire(&p->lock, &_sflags);
-        int n = unix_buf_read(src, buf, size);
-        if (n > 0) {
+        int was_full=unix_buf_used(src)==UNIX_BUF_SIZE;
+        int n=unix_buf_read(src,buf,size);
+        if (n>0) {
+            if (was_full) {
+                ++p->write_epoch[other];
+                epoll_signal_source(p->poll_owner[other]);
+            }
             if (p->writers[other].waiters) sched_wake(&p->writers[other]);
             spinlock_release(&p->lock, _sflags);
             return n;
         }
         if (p->closed[other]) { spinlock_release(&p->lock, _sflags); return 0; }
-        if (s->nonblock) { spinlock_release(&p->lock, _sflags); return ERR_AGAIN; }
+        if (sock_is_nonblocking(s)) { spinlock_release(&p->lock, _sflags); return ERR_AGAIN; }
         if (hal_timer_get_ns() >= deadline_ns) { spinlock_release(&p->lock, _sflags); return ERR_TIMEOUT; }
         spinlock_release(&p->lock, _sflags);
         thread_sleep(1);
@@ -382,7 +419,11 @@ static int unix_sock_close(socket_t* s) {
 
     cpu_flags_t _sflags; spinlock_acquire(&p->lock, &_sflags);
     p->closed[ep->side] = 1;
-    int other = OTHER(ep->side);
+    int other=OTHER(ep->side);
+    p->poll_owner[ep->side]=NULL;
+    ++p->read_epoch[other];
+    ++p->hangup_epoch[other];
+    epoll_signal_source(p->poll_owner[other]);
     if (p->readers[other].waiters) sched_wake(&p->readers[other]);
     if (p->writers[other].waiters) sched_wake(&p->writers[other]);
     int do_free = (__sync_fetch_and_sub(&p->refcount, 1) == 1);
@@ -467,62 +508,46 @@ static int unix_sock_getpeername(socket_t* s, sockaddr_t* addr, socklen_t* len) 
     return ERR_OK;
 }
 
-static int unix_sock_ioctl(socket_t* s, uint64_t request, void* argp) {
-    if (request == FIONBIO) {
-        int val;
-        if (copy_from_user(&val, argp, sizeof(val)) != 0)
-            return ERR_FAULT;
-        s->nonblock = (val != 0) ? 1 : 0;
-        return ERR_OK;
+static int unix_poll_state(socket_t* s,int events,int* revents,uint64_t* epochs) {
+    int r=0;
+    if (epochs) { epochs[0]=0; epochs[1]=0; epochs[2]=0; }
+    int state=__atomic_load_n(&s->state,__ATOMIC_ACQUIRE);
+    if (state==SS_LISTENING) {
+        unix_listener_t* lst=s->proto;
+        if (lst) {
+            cpu_flags_t irq;
+            spinlock_acquire(&lst->lock,&irq);
+            if ((events&POLLIN) && lst->q_count) r|=POLLIN;
+            if (epochs) epochs[0]=lst->read_epoch;
+            spinlock_release(&lst->lock,irq);
+        }
+    } else if (state==SS_CONNECTED) {
+        unix_endpoint_t* ep=unix_get_ep(s);
+        if (!ep || !ep->pair) { *revents=POLLNVAL; return ERR_BADFD; }
+        unix_pair_t* p=ep->pair;
+        int side=ep->side,other=OTHER(side);
+        unix_buf_t* src=side?&p->a_to_b:&p->b_to_a;
+        unix_buf_t* dst=side?&p->b_to_a:&p->a_to_b;
+        cpu_flags_t irq;
+        spinlock_acquire(&p->lock,&irq);
+        uint32_t available=unix_buf_used(src);
+        uint32_t space=UNIX_BUF_SIZE-unix_buf_used(dst);
+        if ((events&POLLIN) && (available || p->closed[other])) r|=POLLIN;
+        if ((events&POLLOUT) && space && !p->closed[other]) r|=POLLOUT;
+        if (p->closed[other]) r|=POLLHUP;
+        if (epochs) {
+            epochs[0]=p->read_epoch[side];
+            epochs[1]=p->write_epoch[side];
+            epochs[2]=p->hangup_epoch[side];
+        }
+        spinlock_release(&p->lock,irq);
     }
-    return ERR_NOSYS;
+    *revents=r;
+    return 0;
 }
 
-static int unix_sock_poll(socket_t* s, int events, int* revents) {
-    int r = 0;
-
-    /* Listening socket: check pending queue */
-    if (s->state == SS_LISTENING) {
-        unix_listener_t* lst = (unix_listener_t*)s->proto;
-        if (lst) {
-            cpu_flags_t _lflags; spinlock_acquire(&lst->lock, &_lflags);
-            if ((events & POLLIN) && lst->q_count > 0) r |= POLLIN;
-            spinlock_release(&lst->lock, _lflags);
-        } else {
-            if (events & (POLLIN | POLLOUT)) r |= (POLLIN | POLLOUT | POLLHUP);
-        }
-        if (revents) *revents = r;
-        return 0;
-    }
-
-    /* Connected socket (pair endpoint) */
-    unix_endpoint_t* ep = unix_get_ep(s);
-    if (!ep || !ep->pair) {
-        if (events & (POLLIN | POLLOUT)) r |= (POLLIN | POLLOUT | POLLHUP);
-        if (revents) *revents = r;
-        return 0;
-    }
-    unix_pair_t* p = ep->pair;
-    int my_side = ep->side;
-    int other = OTHER(my_side);
-    unix_buf_t* src = (my_side == 0) ? &p->b_to_a : &p->a_to_b;
-    unix_buf_t* dst = (my_side == 0) ? &p->a_to_b : &p->b_to_a;
-
-    cpu_flags_t _sflags; spinlock_acquire(&p->lock, &_sflags);
-    uint32_t avail = (src->wr - src->rd) % (UNIX_BUF_SIZE + 1);
-    uint32_t space = UNIX_BUF_SIZE - ((dst->wr - dst->rd) % (UNIX_BUF_SIZE + 1));
-    if (events & POLLIN) {
-        if (avail > 0) r |= POLLIN;
-        if (p->closed[other]) r |= POLLIN | POLLHUP;
-    }
-    if (events & POLLOUT) {
-        if (space > 0) r |= POLLOUT;
-        if (p->closed[other]) r |= POLLOUT | POLLHUP;
-    }
-    spinlock_release(&p->lock, _sflags);
-
-    if (revents) *revents = r;
-    return 0;
+static int unix_sock_poll(socket_t* s,int events,int* revents) {
+    return unix_poll_state(s,events,revents,NULL);
 }
 
 sock_ops_t unix_ops = {
@@ -539,63 +564,21 @@ sock_ops_t unix_ops = {
     .getsockopt  = unix_sock_getsockopt,
     .getsockname = unix_sock_getsockname,
     .getpeername = unix_sock_getpeername,
-    .ioctl       = unix_sock_ioctl,
     .poll        = unix_sock_poll,
+    .poll_edge   = unix_poll_state,
 };
 
 int unix_socketpair(int sv[2]) {
     if (!unix_initialized) return ERR_NOSYS;
 
-    process_t* proc = current_thread ? current_thread->proc : NULL;
-    uid_t uid = proc ? proc->euid : 0;
-    gid_t gid = proc ? proc->egid : 0;
-    uint64_t pid = proc ? proc->pid : 0;
-
-    unix_pair_t* pair = (unix_pair_t*)kmalloc(sizeof(unix_pair_t));
-    if (!pair) return ERR_NOMEM;
-    kmemset(pair, 0, sizeof(unix_pair_t));
-    pair->refcount = 2;
-    pair->cred[0].uid = uid;
-    pair->cred[0].gid = gid;
-    pair->cred[0].pid = pid;
-    pair->cred[1].uid = uid;
-    pair->cred[1].gid = gid;
-    pair->cred[1].pid = pid;
-
-    socket_t* s0 = (socket_t*)kmalloc(sizeof(socket_t));
-    socket_t* s1 = (socket_t*)kmalloc(sizeof(socket_t));
-    if (!s0 || !s1) {
-        kfree(pair);
-        if (s0) kfree(s0);
-        if (s1) kfree(s1);
-        return ERR_NOMEM;
-    }
-    kmemset(s0, 0, sizeof(socket_t));
-    kmemset(s1, 0, sizeof(socket_t));
-
-    unix_endpoint_t* ep0 = (unix_endpoint_t*)kmalloc(sizeof(unix_endpoint_t));
-    unix_endpoint_t* ep1 = (unix_endpoint_t*)kmalloc(sizeof(unix_endpoint_t));
-    if (!ep0 || !ep1) {
-        kfree(pair); kfree(s0); kfree(s1);
-        if (ep0) kfree(ep0);
-        if (ep1) kfree(ep1);
-        return ERR_NOMEM;
-    }
-    ep0->pair = pair; ep0->side = 0;
-    ep1->pair = pair; ep1->side = 1;
-
-    s0->refcount = 1; s0->family = AF_UNIX; s0->type = SOCK_STREAM;
-    s0->state = SS_CONNECTED; s0->ops = &unix_ops; s0->proto = ep0;
-    s0->recv_timeout = 5000; s0->send_timeout = 5000;
-
-    s1->refcount = 1; s1->family = AF_UNIX; s1->type = SOCK_STREAM;
-    s1->state = SS_CONNECTED; s1->ops = &unix_ops; s1->proto = ep1;
-    s1->recv_timeout = 5000; s1->send_timeout = 5000;
+    socket_t *s0=NULL,*s1=NULL;
+    int err=unix_create_connected_pair(&s0,&s1);
+    if (err<0) return err;
 
     int fd0 = sock_register(s0);
     if (fd0 < 0) { socket_release(s0); socket_release(s1); return ERR_NOSPACE; }
     int fd1 = sock_register(s1);
-    if (fd1 < 0) { sock_unregister(fd0); socket_release(s0); socket_release(s1); return ERR_NOSPACE; }
+    if (fd1 < 0) { sock_unregister(fd0); socket_release(s1); return ERR_NOSPACE; }
 
     sv[0] = fd0;
     sv[1] = fd1;

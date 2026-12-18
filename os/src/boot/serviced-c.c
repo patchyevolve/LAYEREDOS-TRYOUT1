@@ -10,11 +10,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/time.h>
 
 #define MAX_SERVICES 16
 #define MAX_SERVICE_ENV 8
 #define CONFIG_PATH "/services.conf"
 #define LOG_PATH "/services.log"
+#define LOG_ARCHIVE "/services.log.1"
+#define LOG_LOCK "/tmp/serviced.log.lock"
+#define LOG_LIMIT (256 * 1024)
+#define LOG_CHUNK 4096
+#define LOG_READ 512  /* Single SYS_READ transfer; a larger request can wait for more. */
 #define STOP_PATH "/tmp/serviced.stop"
 #define STOP_POLLS 25
 #define START_POLLS 100
@@ -26,9 +32,11 @@ struct service {
     unsigned deps, ancestors;
     int retries, state;
     int background, pid, group, attempt, failures;
-    int exit_status;
+    int exit_status, log_read;
     int notify, ready, ready_polls;
-    char marker[64];
+    char marker[64], heartbeat[64];
+    unsigned health_ms;
+    unsigned long long health_deadline;
     char *env[MAX_SERVICE_ENV + 1];
 };
 
@@ -36,6 +44,9 @@ static char config[4097];
 static int system_mode;
 static struct service services[MAX_SERVICES];
 static int count, order[MAX_SERVICES], ordered;
+static int log_epoll = -1, log_fd = -1, log_error, log_owner;
+static long log_size;
+static char log_data[LOG_CHUNK], archive_data[LOG_CHUNK];
 
 static int ident(const char *s) {
     if (!*s) return 0;
@@ -68,6 +79,20 @@ static int service_env(struct service *s, char *token, unsigned index) {
         if (!strncmp(s->env[i], entry, key)) return -1;
     }
     s->env[index] = entry;
+    return 0;
+}
+
+/* An opt-in watchdog. Only a ready worker can declare real progress. */
+static int configure_health(struct service *s, const char *value) {
+    unsigned ms = 0;
+    if (!s->notify || s->health_ms || !*value) return -1;
+    for (; *value; ++value) {
+        if (*value < '0' || *value > '9') return -1;
+        ms = ms * 10 + (unsigned)(*value - '0');
+        if (ms > 60000) return -1;
+    }
+    if (ms < 1000) return -1;
+    s->health_ms = ms;
     return 0;
 }
 
@@ -130,10 +155,14 @@ static int load_config(void) {
                 if (!strcmp(name, services[j].name)) return -1;
             struct service *s = &services[count++];
             *s = (struct service){.name=name, .path=path, .after=after,
-                .retries=retry[0]-'0', .background=mode != NULL,
+                .retries=retry[0]-'0', .background=mode != NULL, .log_read=-1,
                 .notify=mode && !strcmp(mode, "notify")};
-            for (unsigned i = 0; token; ++i, token = next(&cursor))
-                if (service_env(s, token, i)) return -1;
+            unsigned envc = 0;
+            for (; token; token = next(&cursor)) {
+                if (!strncmp(token, "health:", 7)) {
+                    if (configure_health(s, token + 7)) return -1;
+                } else if (service_env(s, token, envc++)) return -1;
+            }
         }
         if (!end) break;
         line = end + 1;
@@ -164,6 +193,142 @@ static int load_config(void) {
     return 0;
 }
 
+/* 1: trusted regular log; 0: absent; -1: invalid or unreadable. */
+static int log_stat(const char *path, vfs_stat_t *st) {
+    if (file_lstat(path, st) < 0) return errno == ENOENT ? 0 : -1;
+    if (st->uid != geteuid() || (st->mode & 022) ||
+        (st->flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK))) return -1;
+    return 1;
+}
+
+/* Recovery-shell launches can have no open standard descriptors. Keep
+ * internal handles away from 0/1/2, which retain their console meaning. */
+static int private_fd(int fd) {
+    if (fd < 0 || fd >= 3) return fd;
+    int copy = fcntl(fd, F_DUPFD, 3);
+    close(fd);
+    return copy;
+}
+
+static int log_open(const char *path) {
+    vfs_stat_t st;
+    int state = log_stat(path, &st);
+    return state < 0 ? -1 : private_fd(open(path, O_RDWR | (state ? 0 : O_CREAT | O_EXCL), 0600));
+}
+
+static void log_lost(void) {
+    if (!log_error) puts("SERVICED: log storage unavailable; discarding service output");
+    log_error = 1;
+}
+
+static int reopen_active(void) {
+    if (log_fd >= 0 && close(log_fd)) { log_fd = -1; return -1; }
+    log_fd = -1;
+    if (unlink(LOG_PATH)) return -1;
+    log_fd = log_open(LOG_PATH);
+    if (log_fd < 0) return -1;
+    log_size = 0;
+    return 0;
+}
+
+/* Publish the old active inode as the archive, then remove its active name.
+ * No data copy on the monitoring path. If a cut leaves both names, the
+ * next supervisor can finish that transition without truncating the archive. */
+static int rotate_log(void) {
+    vfs_stat_t active, archive;
+    int prior = log_stat(LOG_ARCHIVE, &archive);
+    if (log_stat(LOG_PATH, &active) != 1 || prior < 0 ||
+        (prior && active.inode == archive.inode)) return -1;
+    if (fsync(log_fd) || (prior && unlink(LOG_ARCHIVE)) ||
+        link(LOG_PATH, LOG_ARCHIVE) || fsync(log_fd)) return -1;
+    return reopen_active();
+}
+
+/* One-time migration before any workers start. An old unbounded log
+ * remains unchanged if copying or syncing its bounded tail fails. */
+static int migrate_log(void) {
+    vfs_stat_t active, archive;
+    int prior = log_stat(LOG_ARCHIVE, &archive);
+    if (log_stat(LOG_PATH, &active) != 1 || prior < 0 ||
+        (prior && active.inode == archive.inode)) return -1;
+    int old = log_open(LOG_ARCHIVE);
+    if (old < 0) return -1;
+    long keep = LOG_LIMIT;
+    int ok = !ftruncate(old, 0) &&
+        lseek(log_fd, log_size - keep, SEEK_SET) == log_size - keep;
+    while (ok && keep) {
+        int want = keep > LOG_CHUNK ? LOG_CHUNK : (int)keep;
+        int got = read(log_fd, archive_data, want);
+        if (got <= 0 || write(old, archive_data, got) != got) ok = 0;
+        else keep -= got;
+    }
+    if (ok && fsync(old)) ok = 0;
+    if (close(old)) ok = 0;
+    if (!ok || ftruncate(log_fd, 0) || lseek(log_fd, 0, SEEK_SET) != 0) return -1;
+    log_size = 0;
+    return 0;
+}
+
+static void start_logging(void) {
+    log_epoll = epoll_create1(0);
+    if (log_epoll < 0) { log_lost(); return; }
+    int fd = open(LOG_LOCK, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) { log_lost(); return; }
+    log_owner = 1;
+    close(fd);
+    log_fd = log_open(LOG_PATH);
+    if (log_fd < 0 || (log_size = lseek(log_fd, 0, SEEK_END)) < 0) {
+        log_lost();
+        return;
+    }
+    vfs_stat_t active, archive;
+    if (log_stat(LOG_PATH, &active) == 1 && log_stat(LOG_ARCHIVE, &archive) == 1 &&
+        active.inode == archive.inode) {
+        if (log_size != LOG_LIMIT || fsync(log_fd) || reopen_active()) log_lost();
+    } else if (log_size > LOG_LIMIT && migrate_log()) log_lost();
+}
+
+static void save_log(int len) {
+    for (int offset = 0; !log_error && offset < len;) {
+        if (log_size == LOG_LIMIT && rotate_log()) { log_lost(); return; }
+        int want = len - offset;
+        if (want > LOG_LIMIT - log_size) want = (int)(LOG_LIMIT - log_size);
+        if (write(log_fd, log_data + offset, want) != want) { log_lost(); return; }
+        log_size += want;
+        offset += want;
+    }
+}
+
+static void close_log_pipe(struct service *s) {
+    if (s->log_read < 0) return;
+    epoll_ctl(log_epoll, EPOLL_CTL_DEL, s->log_read, NULL);
+    close(s->log_read);
+    s->log_read = -1;
+}
+
+static void drain_logs(void) {
+    if (log_epoll < 0) return;
+    struct epoll_event events[MAX_SERVICES];
+    /* SYS_READ uses 512-byte kernel transfers. Do not request more
+     * from a ready pipe: it can fill the first transfer then block waiting
+     * for the next. Recheck readability between each bounded read. */
+    int buffered = 0;
+    for (int pass = 0; pass < LOG_CHUNK / LOG_READ; ++pass) {
+        int n = epoll_wait(log_epoll, events, MAX_SERVICES, 0);
+        if (n <= 0) break;
+        for (int i = 0; i < n; ++i) {
+            if (events[i].data >= (unsigned)count) continue;
+            struct service *s = &services[events[i].data];
+            if (s->log_read < 0) continue;
+            if (buffered > LOG_CHUNK - LOG_READ) { save_log(buffered); buffered = 0; }
+            int got = read(s->log_read, log_data + buffered, LOG_READ);
+            if (got > 0) buffered += got;
+            else if (got == 0 || errno != EINTR) close_log_pipe(s);
+        }
+    }
+    save_log(buffered);
+}
+
 static int spawn(struct service *s) {
     if (system_mode && !trusted_file(s->path)) return -1;
     if (s->notify) {
@@ -178,19 +343,46 @@ static int spawn(struct service *s) {
             *end++ = hex[random[i] & 15];
         }
         *end = 0;
+        if (s->health_ms) {
+            memcpy(s->heartbeat, s->marker, (size_t)(end - s->marker));
+            memcpy(s->heartbeat + (end - s->marker), ".beat", sizeof ".beat");
+        }
     }
+    int io[2] = {-1, -1};
+    if (log_epoll >= 0 && !pipe(io)) {
+        io[0] = private_fd(io[0]);
+        io[1] = private_fd(io[1]);
+        struct epoll_event ev = {.events=EPOLLIN | EPOLLHUP, .data=(unsigned)(s - services)};
+        if (io[0] >= 3 && io[1] >= 3 &&
+            !epoll_ctl(log_epoll, EPOLL_CTL_ADD, io[0], &ev)) s->log_read = io[0];
+        else {
+            if (io[0] >= 0) close(io[0]);
+            if (io[1] >= 0) close(io[1]);
+            io[0] = io[1] = -1;
+        }
+    }
+    if (io[1] < 0 && !log_error) puts("SERVICED: service output pipe unavailable");
     int child = service_fork();
-    if (child < 0) return -1;
+    if (child < 0) {
+        close_log_pipe(s);
+        if (io[1] >= 0) close(io[1]);
+        return -1;
+    }
     if (!child) {
-        int log = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (log < 0) _exit(125);
-        if ((log != 1 && dup2(log, 1) < 0) || (log != 2 && dup2(log, 2) < 0))
-            _exit(125);
-        if (log != 1 && log != 2) close(log);
-        char *const argv[] = {s->path, s->notify ? s->marker : NULL, NULL};
+        for (int i = 0; i < count; ++i)
+            if (services[i].log_read >= 3) close(services[i].log_read);
+        if (log_epoll >= 3) close(log_epoll);
+        if (log_fd >= 3) close(log_fd);
+        int dest = io[1] >= 0 ? io[1] : open("/dev/null", O_WRONLY);
+        if (dest < 0 || (dest != 1 && dup2(dest, 1) < 0) ||
+            (dest != 2 && dup2(dest, 2) < 0)) _exit(125);
+        if (dest != 1 && dest != 2) close(dest);
+        char *const argv[] = {s->path, s->notify ? s->marker : NULL,
+            s->health_ms ? s->heartbeat : NULL, NULL};
         execve(s->path, argv, s->env);
         _exit(127);
     }
+    if (io[1] >= 0) close(io[1]);
     return child;
 }
 
@@ -208,13 +400,14 @@ static int stop_requested(void) {
     return power_requested() || legacy_stop_requested();
 }
 
-static int ready_marker(const struct service* s, int remove) {
-    if (!s->notify || s->group <= 0) return 0;
+static int trusted_marker(const char *path) {
     vfs_stat_t st;
-    if (file_lstat(s->marker, &st) || st.uid != geteuid() || (st.mode & 022) ||
-        (st.flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK))) return 0;
-    if (remove) unlink(s->marker);
-    return 1;
+    return file_lstat(path, &st) == 0 && st.uid == geteuid() && !(st.mode & 022) &&
+        !(st.flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK));
+}
+
+static void remove_marker(const char *path) {
+    if (trusted_marker(path)) unlink(path);
 }
 
 static void spawned(struct service *s) {
@@ -235,7 +428,7 @@ static void collect_leader(struct service *s) {
 
 static unsigned long long monotonic_ms(void) {
     struct timespec ts;
-    if (clock_gettime(1, &ts)) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
     return (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
@@ -244,6 +437,7 @@ static unsigned long long monotonic_ms(void) {
 static int poll_group(struct service *s, int polls) {
     unsigned long long end = monotonic_ms() + 100ULL * polls;
     for (int i = 0; ; ++i) {
+        drain_logs();
         collect_leader(s);
         int live = service_group(s->group, OP_SERVICE_QUERY);
         if (live < 0) return -1;
@@ -254,7 +448,11 @@ static int poll_group(struct service *s, int polls) {
 }
 
 static void clear_group(struct service *s) {
-    ready_marker(s, 1);
+    /* The group has exited. Drain its final pipe contents before closing. */
+    drain_logs();
+    close_log_pipe(s);
+    if (s->notify) remove_marker(s->marker);
+    if (s->health_ms) remove_marker(s->heartbeat);
     s->group = 0;
 }
 
@@ -301,6 +499,7 @@ static int launch(struct service *s) {
     unsigned long long end = monotonic_ms() + START_POLLS * 100ULL;
     for (int i = 0; ; ++i) {
         if (stop_requested()) return -2;
+        drain_logs();
         collect_leader(s);
         if (!s->pid) break;
         if (i == START_POLLS || monotonic_ms() >= end) {
@@ -345,6 +544,7 @@ static int monitor(void) {
     do {
         if (stop_requested()) return failed | stop_services();
         pending = 0;
+        drain_logs();
         unsigned loss = 0, successful = 0, unknown = 0;
         /* Observe all exits and timeouts before launching anything. In
          * particular, do not let an old marker satisfy a descendant. */
@@ -367,11 +567,20 @@ static int monitor(void) {
                 if (s->exit_status == 0 && (!s->notify || s->ready)) successful |= bit;
                 if (s->exit_status < 0) unknown |= bit;
             } else if (s->notify && !s->ready) {
-                if (ready_marker(s, 0)) {
+                if (trusted_marker(s->marker)) {
                     s->ready = 1;
+                    s->health_deadline = monotonic_ms() + s->health_ms;
                     printf("SERVICED: ready %s\n", s->name);
                 } else if (++s->ready_polls >= READY_POLLS) {
                     printf("SERVICED: readiness timed out for %s\n", s->name);
+                    loss |= bit;
+                }
+            } else if (s->health_ms) {
+                unsigned long long now = monotonic_ms();
+                if (trusted_marker(s->heartbeat) && !unlink(s->heartbeat))
+                    s->health_deadline = now + s->health_ms;
+                else if (now >= s->health_deadline) {
+                    printf("SERVICED: health timed out for %s\n", s->name);
                     loss |= bit;
                 }
             }
@@ -440,13 +649,7 @@ static int monitor(void) {
     return failed;
 }
 
-int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--system") && getppid() == 1 && !geteuid())
-        system_mode = 1;
-    else if (argc != 1) return 2;
-    if (power_requested()) return 0;  /* No services have been started. */
-    if (legacy_stop_requested()) { puts("SERVICED: stale stop request"); return 1; }
-    if (load_config()) { puts("SERVICED: invalid configuration"); return 1; }
+static int supervise(void) {
     int failed = 0;
     for (int i = 0; i < ordered; ++i) {
         if (stop_requested()) return failed | stop_services();
@@ -475,4 +678,22 @@ int main(int argc, char **argv) {
     failed |= monitor();
     puts(failed ? "SERVICED: finished with failures" : "SERVICED: finished successfully");
     return failed;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--system") && getppid() == 1 && !geteuid())
+        system_mode = 1;
+    else if (argc != 1) return 2;
+    if (power_requested()) return 0;  /* No services have been started. */
+    if (legacy_stop_requested()) { puts("SERVICED: stale stop request"); return 1; }
+    if (load_config()) { puts("SERVICED: invalid configuration"); return 1; }
+    if (count) start_logging();
+    int result = supervise();
+    if (log_fd >= 0) {
+        if (fsync(log_fd)) log_lost();
+        close(log_fd);
+    }
+    if (log_epoll >= 0) close(log_epoll);
+    if (log_owner && unlink(LOG_LOCK)) puts("SERVICED: could not clear log lock");
+    return result;
 }

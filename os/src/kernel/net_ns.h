@@ -81,13 +81,8 @@ typedef struct net_ns {
     spinlock_t udp_lock;
     udp_endpoint_t* udp_endpoints;
 
-    /* Sockets */
+    /* Socket protocol readiness; descriptor authority is held by VFS. */
     int net_initialized;
-    spinlock_t sockets_lock;
-    struct {
-        int        used;
-        socket_t*  sock;
-    } net_sockets[NET_MAX_SOCKETS];
 
     /* ICMPv6 */
     int icmpv6_initialized;

@@ -105,37 +105,6 @@ static void pmm_validate_pages(void) {
 /* Socket: verify fd table integrity                                  */
 /* ------------------------------------------------------------------ */
 
-static void sock_validate_table(void) {
-    net_ns_t* ns = get_current_ns();
-    if (!ns) return;
-    cpu_flags_t _sflags;
-    /* Acquire sockets_lock for atomic snapshot of the fd table.
-     * Use try_acquire — if contended, another CPU is modifying sockets
-     * and we'd get a transient false positive; skip instead. */
-    if (!spinlock_try_acquire(&ns->sockets_lock, &_sflags))
-        return;
-    for (int i = 0; i < NET_MAX_SOCKETS; i++) {
-        if (!ns->net_sockets[i].used) continue;
-        socket_t* s = ns->net_sockets[i].sock;
-        if (!s) {
-            spinlock_release(&ns->sockets_lock, _sflags);
-            kprintf("\n[INVARIANT] socket[%d] used but sock=NULL\n", i);
-            kpanic("sock_validate_table: null socket");
-        }
-        if (s->fd != i) {
-            spinlock_release(&ns->sockets_lock, _sflags);
-            kprintf("\n[INVARIANT] socket[%d] s->fd=%d\n", i, s->fd);
-            kpanic("sock_validate_table: fd mismatch");
-        }
-        if (s->refcount < 1) {
-            spinlock_release(&ns->sockets_lock, _sflags);
-            kprintf("\n[INVARIANT] socket[%d] refcount=%d\n", i, s->refcount);
-            kpanic("sock_validate_table: zero refcount");
-        }
-    }
-    spinlock_release(&ns->sockets_lock, _sflags);
-}
-
 /* ------------------------------------------------------------------ */
 /* Top-level: called from schedule() once per context switch          */
 /* ------------------------------------------------------------------ */
@@ -144,7 +113,7 @@ void kernel_validate_invariants(void) {
     sched_validate_rq();
     sched_validate_all();
     pmm_validate_pages();
-    sock_validate_table();
+    sock_validate_fd_table();
 }
 
 #endif /* NDEBUG */

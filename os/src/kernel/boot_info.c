@@ -27,6 +27,7 @@ static int count;
 static enum boot_mode mode;
 static uint64_t module_start, module_end;
 static int efi64, native_secure;
+static int update_trial = -1;
 static boot_fb_t fb;
 
 /* Multiboot2 type 8: fixed 32-byte prefix, then six direct RGB bytes.
@@ -127,6 +128,20 @@ err_t boot_info_parse(uint64_t address) {
                 mode = BOOT_DIAG_LIVE;
                 native_secure = 1;
             }
+            if (bounded_string_eq(text, n, "opertur.secure-nvme-install")) {
+                mode = BOOT_UEFI_NVME_INSTALL;
+                native_secure = 1;
+            }
+            if (bounded_string_eq(text, n, "opertur.secure-disk")) {
+                mode = BOOT_UEFI_DISK;
+                native_secure = 1;
+            }
+            if (bounded_string_eq(text, n, "opertur.secure-trial-a") ||
+                bounded_string_eq(text, n, "opertur.secure-trial-b")) {
+                mode = BOOT_UEFI_DISK;
+                native_secure = 1;
+                update_trial = bounded_string_eq(text, n, "opertur.secure-trial-b");
+            }
             if (bounded_string_eq(text, n, "opertur.diag-panic")) mode = BOOT_DIAG_PANIC;
         } else if (tag->type == MB2_FRAMEBUFFER_TAG) {
             copy_framebuffer(tag);
@@ -171,6 +186,7 @@ err_t boot_info_parse(uint64_t address) {
 int boot_info_has_mmap(void) { return count != 0; }
 int boot_info_is_efi(void) { return efi64; }
 int boot_info_native_secure(void) { return native_secure; }
+int boot_info_update_trial(void) { return update_trial; }
 const void* boot_info_acpi_rsdp(void) { return rsdp_size ? rsdp : NULL; }
 
 int boot_info_mmap(hal_mmap_entry_t* out, int max) {

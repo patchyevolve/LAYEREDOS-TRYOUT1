@@ -12,16 +12,18 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def package(efi, output):
+def package(efi, output, *, installer=False):
     with tempfile.TemporaryDirectory(prefix="opertur-secure-iso-", dir=output.parent) as tmp:
         d = Path(tmp)
         tree = d / "tree"
         tree.mkdir()
         (tree / "README.txt").write_text(
+            "OPERtur Secure Boot NVMe installer for disposable QEMU VMs only.\n" if installer else
             "OPERtur Secure Boot diagnostics. UEFI only. No installer or disk writes.\n")
         esp = d / "esp.img"
         with esp.open("wb") as out:
-            out.truncate(16 * 1024 * 1024)
+            # El Torito's 16-bit sector count cannot describe a 32 MiB ESP.
+            out.truncate((24 if installer else 16) * 1024 * 1024)
         run("mformat", "-i", str(esp), "-v", "OPERTURSB", "::")
         run("mmd", "-i", str(esp), "::/EFI", "::/EFI/BOOT")
         run("mcopy", "-i", str(esp), str(efi), "::/EFI/BOOT/BOOTX64.EFI")

@@ -53,7 +53,7 @@ int pkg_repo_fetch(const struct pkg_repo_config *cfg, const uint8_t *ca, size_t 
         int fd = connect_repo(cfg);
         if (fd < 0) break;
         n = opertur_https_fetch(fd, cfg->host, ca, ca_len, request, (size_t)length,
-                               response, cap + 8192, &flags);
+                               response, cap + 8192, &flags, NULL);
         close(fd);
         if (!flags && attempt == 0 &&
             (n == MBEDTLS_ERR_SSL_INTERNAL_ERROR || n == MBEDTLS_ERR_SSL_TIMEOUT)) {

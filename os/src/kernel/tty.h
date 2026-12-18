@@ -83,7 +83,9 @@ typedef struct tty {
 
 extern tty_t tty_console;
 
+struct process_t;
 void tty_init(void);
+int tty_bind_stdio(struct process_t* proc);
 void tty_input_push(char c);
 char tty_getchar(void);
 

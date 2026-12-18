@@ -5,6 +5,7 @@
 #include "hal.h"
 #include "vfs.h"
 #include "net.h"
+#include "fcntl.h"
 
 tty_t tty_console;
 
@@ -80,6 +81,25 @@ static void tty_signal_worker(void* data) {
     tty_dispatch_signals();
 }
 
+/* Caller holds vfs_global_lock. Every live descriptor owns a reference. */
+static void tty_install_stdio(vfs_fd_t* table) {
+    vfs_node_t* node=&tty_console.node;
+    for (int i=0;i<3;i++) {
+        table[i]=(vfs_fd_t){.node=node,.flags=i?O_WRONLY:O_RDONLY,.used=1};
+        __sync_fetch_and_add(&node->refcount,1);
+    }
+}
+
+int tty_bind_stdio(process_t* proc) {
+    if (!proc || tty_console.node.fs!=&tty_fs) return ERR_INVAL;
+    cpu_flags_t flags;
+    spinlock_acquire(&vfs_global_lock,&flags);
+    int busy=proc->fds[0].used || proc->fds[1].used || proc->fds[2].used;
+    if (!busy) tty_install_stdio(proc->fds);
+    spinlock_release(&vfs_global_lock,flags);
+    return busy?ERR_BUSY:ERR_OK;
+}
+
 void tty_init(void) {
     tty_t* t = &tty_console;
 
@@ -116,20 +136,15 @@ void tty_init(void) {
     n->fs    = &tty_fs;
     n->private_data = t;
 
-    /* Wire FDs 0/1/2 to the console TTY (kernel fd table + init process) */
-    vfs_fd_t* ft = vfs_get_fd_table();
-    for (int i = 0; i < 3; i++) {
-        ft[i].node   = &tty_console.node;
-        ft[i].offset = 0;
-        ft[i].flags  = 0;
-        ft[i].used   = 1;
-    }
-
-    /* Also set up init process fds for user-space programs */
-    process_t* init_proc = process_find(1);
-    if (init_proc) {
-        kmemcpy(init_proc->fds, ft, sizeof(vfs_fd_t) * 3);
-    }
+    /* stderr and stdout are real writable descriptors, not exceptions
+     * to VFS access checks. Each installed slot holds a TTY reference. */
+    vfs_fd_t* ft=vfs_get_fd_table();
+    process_t* init_proc=process_find(1);
+    cpu_flags_t flags;
+    spinlock_acquire(&vfs_global_lock,&flags);
+    tty_install_stdio(ft);
+    if (init_proc && init_proc->fds!=ft) tty_install_stdio(init_proc->fds);
+    spinlock_release(&vfs_global_lock,flags);
 
     kprintf("[TTY] Console terminal initialised\n");
 }
@@ -151,9 +166,9 @@ void tty_input_push(char c) {
             t->sig_pending = sig;
             t->sig_pgid = t->fg_pgid;
             spinlock_release(&t->state_lock, _sf);
-            /* Schedule work only if the previous item completed */
-            if (t->sig_work.state == 2)
-                work_queue_schedule(&system_wq, &t->sig_work);
+            /* The queue coalesces pending posts and preserves one rerun
+             * if the worker is still draining the mailbox. */
+            work_queue_schedule(&system_wq, &t->sig_work);
             return; /* consume the byte — don't push to buffer */
         }
     }
@@ -435,12 +450,7 @@ int64_t tty_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_
         }
     }
 
-    const char* p = (const char*)buf;
-    for (uint64_t i = 0; i < count; i++) {
-        char c = p[i];
-        if (c == '\n') kputchar('\r');
-        kputchar(c);
-    }
+    kconsole_write(buf, (size_t)count);
     return (int64_t)count;
 }
 

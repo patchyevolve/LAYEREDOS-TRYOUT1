@@ -12,6 +12,15 @@ revision=$2; archive=$(realpath -- "$3"); ca=$(realpath -- "$4")
 [[ $(sha256sum "$ca" | cut -d' ' -f1) = e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12 ]]
 iso="$out/opertur-network-$revision.iso"
 [[ ! -e "$iso" ]]
+if [[ -n "${OPERTUR_OS_UPDATE_SEED:-}" ]]; then
+    [[ "${OPERTUR_AB_LAYOUT:-0}" == 1 && -n "${OPERTUR_UEFI_CERT:-}" ]]
+    export OPERTUR_OS_UPDATE_SEED="$(realpath -e -- "$OPERTUR_OS_UPDATE_SEED")"
+fi
+if [[ -n "${OPERTUR_UEFI_CERT:-}" || -n "${OPERTUR_UEFI_KEY:-}" ]]; then
+    [[ -n "${OPERTUR_UEFI_CERT:-}" && -n "${OPERTUR_UEFI_KEY:-}" ]]
+    export OPERTUR_UEFI_CERT="$(realpath -e -- "$OPERTUR_UEFI_CERT")"
+    export OPERTUR_UEFI_KEY="$(realpath -e -- "$OPERTUR_UEFI_KEY")"
+fi
 cd "$(dirname "$0")/.."
 repo="$PWD"
 export TMPDIR="$out"
@@ -25,7 +34,9 @@ cmake -S "$m" -B "$b" -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DUSE_SHARED_MB
  -DCMAKE_C_FLAGS="${flags[*]}" -DMBEDTLS_USER_CONFIG_FILE="$p/mbedtls_user.h" \
  -DTF_PSA_CRYPTO_USER_CONFIG_FILE="$p/psa_user.h"
 cmake --build "$b" --target mbedtls -j2
-make -j2 rootfs build/kernel.elf build/kernel-uefi.elf build/pkg-c.elf build/serviced-c.elf build/init-c.elf build/dns-fixture-c.elf build/ipv6-route-fixture-c.elf build/session-console-c.elf libc
+build_type=${BUILD:-debug}
+if [[ "${OPERTUR_AB_LAYOUT:-0}" == 1 ]]; then build_type=${BUILD:-release}; fi
+make -j2 BUILD="$build_type" SOURCE_REV="$revision" rootfs build/kernel.elf build/kernel-uefi.elf build/pkg-c.elf build/serviced-c.elf build/init-c.elf build/dns-fixture-c.elf build/ipv6-route-fixture-c.elf build/session-console-c.elf libc
 flags+=(-I"$m/include" -I"$m/tf-psa-crypto/include" -I"$m/tf-psa-crypto/drivers/builtin/include" -I"$b/tf-psa-crypto/include"
  "-DMBEDTLS_USER_CONFIG_FILE=\"$p/mbedtls_user.h\"" "-DTF_PSA_CRYPTO_USER_CONFIG_FILE=\"$p/psa_user.h\"")
 for unit in platform https_client https_get self_relocate; do
@@ -65,7 +76,24 @@ fi
 strip --strip-all "$out/pkg.elf"
 [[ "$(stat -c %s "$out/pkg.elf")" -le 1310720 ]]
 
+if [[ "${OPERTUR_AB_LAYOUT:-0}" == 1 ]]; then
+    cc -O2 -Wall -Wextra -Werror "${flags[@]}" -c "$p/os_update_client.c" -o "$src/os_update_client.o"
+    ld -nostdlib -pie -e _tls_entry -z stack-size=131072 --no-dynamic-linker -z max-page-size=0x1000 \
+       -o "$out/os-update.elf" build/lib/libuser/crt0.o "$src"/{os_update_client,pkg_signature,pkg_repo_format,pkg_repo_fetch,https_client,platform,self_relocate,tls_entry}.o \
+       --start-group "$b/library/"{libmbedtls.a,libmbedx509.a} "$b/tf-psa-crypto/core/libtfpsacrypto.a" \
+       build/libuser/{libc,libtls}.a "$(cc -print-libgcc-file-name)" --end-group
+    [[ -z "$(nm -u "$out/os-update.elf")" ]]
+    if readelf -d "$out/os-update.elf" | grep NEEDED; then exit 1; fi
+    strip --strip-all "$out/os-update.elf"
+    [[ "$(stat -c %s "$out/os-update.elf")" -le 1048576 ]]
+    verifier=$(sha256sum "$out/os-update.elf" | cut -d' ' -f1)
+    printf '%s\n' "$verifier" > "$out/OS_VERIFIER_SHA256"
+    make -j2 BUILD="$build_type" SOURCE_REV="$revision" OPERTUR_OS_VERIFIER_HASH="$verifier" \
+        OPERTUR_OS_VERIFIER_ELF="$out/os-update.elf" build/kernel.elf build/kernel-uefi.elf
+fi
+
 python3 -B - "$iso" "$revision" "$ca" "$m" <<'PY'
+import os
 import sys
 from pathlib import Path
 sys.path.insert(0, "tools")
@@ -81,16 +109,40 @@ msg = (
     "The bundle does not carry Firefox-specific policy constraints.\n"
 ).encode()
 extra = {"stage8-build.txt": msg,
-         "init.autostart": b"enabled\n",
-         "init.default": b"# Safe default: configure services in /etc/init.conf.\n",
          "https-get.elf": (iso.parent/"https-get.elf").read_bytes(),
          "pkg.elf": (iso.parent/"pkg.elf").read_bytes(),
          "ca-bundle.pem": ca.read_bytes(), "mbedtls-license.txt": (mbed/"LICENSE").read_bytes()}
-for name in ("serviced", "init", "dns-fixture", "ipv6-route-fixture", "session-console"):
+if os.environ.get("OPERTUR_OS_UPDATE_SEED"):
+    profile = Path(os.environ["OPERTUR_OS_UPDATE_SEED"])
+    for name, ceiling in (("os-update.conf", 1024), ("os-update-ca.der", 262144),
+                          ("os-update-key.der", 1024)):
+        contents = (profile/name).read_bytes()
+        if not 0 < len(contents) <= ceiling:
+            raise ValueError(f"invalid OS update profile: {name}")
+        extra[name] = contents
+    if os.environ.get("OPERTUR_TEST_PKG_SEED") == "1":
+        for name in ("pkg-repo.conf", "pkg-publisher.der"):
+            contents = (profile/name).read_bytes()
+            if not 0 < len(contents) <= 1024:
+                raise ValueError(f"invalid package test profile: {name}")
+            extra[name] = contents
+from stage8_init_image import native_init_seed
+extra.update(native_init_seed(work, recovery_only=os.environ.get("OPERTUR_RECOVERY_CONSOLE") == "1"))
+for name in ("dns-fixture", "ipv6-route-fixture"):
     extra[name + ".elf"] = (work / (name + "-c.elf")).read_bytes()
 root = iso.with_suffix(".sfs")
 # The maintained TLS client and CA store need a larger installer seed.
-build_boot_sfs(work, root, extra, total_blocks=8192)
+build_boot_sfs(work, root, extra, total_blocks=12288 if os.environ.get("OPERTUR_AB_LAYOUT") == "1" else 8192)
 build(work/"kernel.elf", root, iso, Path("boot/grub.cfg").resolve(), uefi_kernel=work/"kernel-uefi.elf")
+if os.environ.get("OPERTUR_UEFI_CERT"):
+    from mk_secure_install_iso import build as build_secure
+    secure = iso.parent / f"opertur-secure-install-{sys.argv[2]}.iso"
+    if secure.exists():
+        raise FileExistsError(secure)
+    build_secure(work/"kernel-uefi.elf", root, secure,
+                 Path(os.environ["OPERTUR_UEFI_CERT"]), Path(os.environ["OPERTUR_UEFI_KEY"]),
+                 updates=os.environ.get("OPERTUR_AB_LAYOUT") == "1",
+                 efi_copy=iso.parent/"signed-installer.efi" if os.environ.get("OPERTUR_VERIFY_MEDIA") == "1" else None,
+                 slot_output=iso.parent/"os-update.efi" if os.environ.get("OPERTUR_AB_LAYOUT") == "1" else None)
 PY
 (cd "$out" && sha256sum "$(basename "$iso")" > "$(basename "$iso").sha256")

@@ -1,3 +1,4 @@
+#include "epoll.h"
 #include "kernel.h"
 #include "eventbus.h"
 #include "hal.h"
@@ -57,7 +58,8 @@ static unsigned service_type(event_type_t type) {
     switch (type) {
     case EV_PROCESS_DIED: return OP_EVENT_PROCESS_EXIT;
     case EV_PROCESS_CREATED: return OP_EVENT_PROCESS_FORK;
-    case EV_OOM_KILL: return OP_EVENT_ALLOC_PRESSURE;
+    case EV_ALLOC_PRESSURE: return OP_EVENT_ALLOC_PRESSURE;
+    case EV_POWER_REQUEST: return OP_EVENT_POWER_REQUEST;
     default: return 0;
     }
 }
@@ -119,7 +121,12 @@ static int service_poll(vfs_node_t* node, int events, int* revents) {
     return 0;
 }
 
-static vfs_file_ops_t service_ops = {.read = service_read, .poll = service_poll};
+static const void* service_poll_source(vfs_node_t* node) {
+    const struct service_event_reader* reader=node->private_data;
+    return reader->mask&OP_EVENT_ACTIVITY?&activity_seq:&service_seq;
+}
+static vfs_file_ops_t service_ops={.read=service_read,.poll=service_poll,
+                                   .poll_identity=service_poll_source};
 static vfs_fs_t service_fs = {.name = "service-events", .ops = &service_ops};
 
 int kernel_service_event_open(unsigned mask, unsigned flags) {
@@ -130,7 +137,7 @@ int kernel_service_event_open(unsigned mask, unsigned flags) {
     if (mask & OP_EVENT_ACTIVITY) {
         if (!flags) return ERR_PERM;
         if (mask & ~OP_EVENT_ACTIVITY) return ERR_INVAL;
-    } else if (mask & ~(child_types | (flags ? OP_EVENT_ALLOC_PRESSURE : 0))) {
+    } else if (mask & ~(child_types | (flags ? OP_EVENT_ALLOC_PRESSURE|OP_EVENT_POWER_REQUEST : 0))) {
         return ERR_INVAL;
     }
     struct service_event_reader* reader = kmalloc(sizeof(*reader));
@@ -169,7 +176,8 @@ int kernel_service_event_open(unsigned mask, unsigned flags) {
 
 void eventbus_publish_activity(unsigned type, uint64_t a1, uint64_t a2,
                                uint64_t a3, uint64_t a4) {
-    if (!bus_initialized || (type != OP_EVENT_FS_NAME && type != OP_EVENT_DEVICE_LINK))
+    if (!bus_initialized || !(type & OP_EVENT_ACTIVITY) || (type & ~OP_EVENT_ACTIVITY) ||
+        (type & (type - 1)))
         return;
     cpu_flags_t flags;
     spinlock_acquire(&eventbus_lock, &flags);
@@ -178,6 +186,7 @@ void eventbus_publish_activity(unsigned type, uint64_t a1, uint64_t a2,
     };
     ++activity_seq;
     spinlock_release(&eventbus_lock, flags);
+    epoll_signal_source(&activity_seq);
 }
 
 void eventbus_child_exit(uint64_t parent, uint64_t child, int status) {
@@ -251,7 +260,8 @@ err_t eventbus_publish(event_type_t type, uint64_t a1, uint64_t a2,
     }
 
     event_count++;
-    spinlock_release(&eventbus_lock, _sflags);
+    spinlock_release(&eventbus_lock,_sflags);
+    if (published) epoll_signal_source(&service_seq);
     return ERR_OK;
 }
 

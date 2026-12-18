@@ -4,6 +4,7 @@
 #include "hal.h"
 #include "smp.h"
 #include "acpi.h"
+#include "swap.h"
 
 
 static uint64_t kernel_pml4 = 0;
@@ -107,7 +108,8 @@ err_t vmm_map_page(uint64_t pml4_phys, uint64_t virt, uint64_t phys,
     if (virt & 0xFFF) return ERR_INVAL;
     if (phys & 0xFFF) return ERR_INVAL;
 
-    page_entry_t* pt = get_entry(pml4_phys, virt, 4, 1, flags);
+    uint64_t path_flags=flags|((flags&PAGE_PROT_NONE)?PAGE_USER:0);
+    page_entry_t* pt = get_entry(pml4_phys, virt, 4, 1, path_flags);
     if (!pt) return ERR_NOMEM;
 
     *pt = (phys & ~0xFFFULL) | (flags & (0xFFF | PAGE_NX)) | PAGE_PRESENT;
@@ -131,7 +133,79 @@ void vmm_flush_tlb_page(uint64_t virt) {
 }
 
 /* Leaf PTE permissions include NX above the physical-address field. */
-#define VMM_PTE_PHYS_MASK 0x000ffffffffff000ULL
+
+
+typedef struct {
+    vmm_user_range_fn visit;
+    void* arg;
+    uint64_t first,last;
+    unsigned mode;
+} user_scan_t;
+
+static int add_user_extent(user_scan_t* scan,uint64_t start,uint64_t end,unsigned mode) {
+    if (scan->first<scan->last) {
+        if (scan->last==start && scan->mode==mode) { scan->last=end; return 0; }
+        int stop=scan->visit(scan->first,scan->last,scan->mode,scan->arg);
+        if (stop) return stop;
+    }
+    scan->first=start;
+    scan->last=end;
+    scan->mode=mode;
+    return 0;
+}
+
+static int scan_user_level(uint64_t phys,unsigned shift,uint64_t base,unsigned inheritance,
+                           user_scan_t* scan) {
+    const page_entry_t* p=(const page_entry_t*)PHYS_TO_VIRT(phys);
+    /* Entries 255 and up are the PID stamp and shared kernel mappings. */
+    unsigned limit=shift==39?255:512;
+    uint64_t width=1ULL<<shift;
+    for (unsigned i=0;i<limit;i++) {
+        page_entry_t e=p[i];
+        if (!(e&PAGE_USER) && !(shift==12 && (e&PAGE_PROT_NONE))) continue;
+        int present=(e&PAGE_PRESENT)!=0;
+        if (!present && (shift!=12 || !(e&SWAP_PTE_MARKER))) continue;
+        unsigned mode=inheritance;
+        if (e&PAGE_PROT_NONE) mode=0;
+        if (!(e&PAGE_WRITE)) mode&=~VMM_VIEW_WRITE;
+        if (e&PAGE_NX) mode&=~VMM_VIEW_EXEC;
+        uint64_t start=base+i*width;
+        int stop;
+        if (shift==12 || (present && shift<39 && (e&PAGE_HUGE))) {
+            if (present) mode|=VMM_VIEW_RESIDENT;
+            stop=add_user_extent(scan,start,start+width,mode);
+        } else {
+            stop=scan_user_level(e&PAGE_PHYS_MASK,shift-9,start,mode,scan);
+        }
+        if (stop) return stop;
+    }
+    return 0;
+}
+
+int vmm_user_ranges(uint64_t pml4_phys,vmm_user_range_fn visit,void* arg) {
+    if (!pml4_phys || !visit) return ERR_INVAL;
+    user_scan_t scan={.visit=visit,.arg=arg};
+    int result=scan_user_level(pml4_phys,39,0,VMM_VIEW_READ|VMM_VIEW_WRITE|VMM_VIEW_EXEC,&scan);
+    if (result) return result;
+    return scan.first<scan.last ? visit(scan.first,scan.last,scan.mode,arg) : 0;
+}
+
+int vmm_user_page_phys(uint64_t pml4_phys,uint64_t address,uint64_t* out) {
+    if (!pml4_phys || !out || address>=255ULL*(1ULL<<39)) return ERR_FAULT;
+    uint64_t table=pml4_phys;
+    for (unsigned shift=39;;shift-=9) {
+        const page_entry_t* p=(const page_entry_t*)PHYS_TO_VIRT(table);
+        page_entry_t e=p[(address>>shift)&511];
+        if ((e&(PAGE_USER|PAGE_PRESENT))!=(PAGE_USER|PAGE_PRESENT)) return ERR_FAULT;
+        table=e&PAGE_PHYS_MASK;
+        if (shift==12 || (shift<39 && (e&PAGE_HUGE))) {
+            uint64_t mask=(1ULL<<shift)-1;
+            *out=(table&~mask)|(address&mask);
+            return ERR_OK;
+        }
+    }
+}
+
 
 err_t vmm_duplicate_user_pages(uint64_t dst_pml4, uint64_t src_pml4) {
     cpu_flags_t flags = hal_save_irq();
@@ -160,7 +234,7 @@ err_t vmm_duplicate_user_pages(uint64_t dst_pml4, uint64_t src_pml4) {
                                     ((uint64_t)pdpt_idx << 30) |
                                     ((uint64_t)pd_idx << 21) |
                                     ((uint64_t)pt_idx << 12);
-                    uint64_t src_phys = src_pt[pt_idx] & VMM_PTE_PHYS_MASK;
+                    uint64_t src_phys = src_pt[pt_idx] & PAGE_PHYS_MASK;
                     uint64_t flags2 = src_pt[pt_idx] & (0xFFFULL | PAGE_NX);
                     if (flags2 & PAGE_FILE_OWNED) {
                         err_t ret = vmm_map_page(dst_pml4, virt, src_phys, flags2);
@@ -198,7 +272,7 @@ void vmm_free_user_pages(uint64_t pml4_phys) {
         for (int pdpt_idx = 0; pdpt_idx < 512; pdpt_idx++) {
             if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) continue;
             if (pdpt[pdpt_idx] & PAGE_HUGE) {
-                pmm_free_pages(pdpt[pdpt_idx] & VMM_PTE_PHYS_MASK & ~0x3FFFFFFFULL, 262144);
+                pmm_free_pages(pdpt[pdpt_idx] & PAGE_PHYS_MASK & ~0x3FFFFFFFULL, 262144);
                 continue;
             }
             uint64_t pd_phys = pdpt[pdpt_idx] & ~0xFFFULL;
@@ -206,14 +280,14 @@ void vmm_free_user_pages(uint64_t pml4_phys) {
             for (int pd_idx = 0; pd_idx < 512; pd_idx++) {
                 if (!(pd[pd_idx] & PAGE_PRESENT)) continue;
                 if (pd[pd_idx] & PAGE_HUGE) {
-                    pmm_free_pages(pd[pd_idx] & VMM_PTE_PHYS_MASK & ~0x1FFFFFULL, 512);
+                    pmm_free_pages(pd[pd_idx] & PAGE_PHYS_MASK & ~0x1FFFFFULL, 512);
                     continue;
                 }
                 uint64_t pt_phys = pd[pd_idx] & ~0xFFFULL;
                 page_entry_t* pt = (page_entry_t*)PHYS_TO_VIRT(pt_phys);
                 for (int pt_idx = 0; pt_idx < 512; pt_idx++) {
                     if (!(pt[pt_idx] & PAGE_PRESENT)) continue;
-                    uint64_t page_phys = pt[pt_idx] & VMM_PTE_PHYS_MASK;
+                    uint64_t page_phys = pt[pt_idx] & PAGE_PHYS_MASK;
                     if (!(pt[pt_idx] & PAGE_FILE_OWNED)) pmm_free_page(page_phys);
                 }
                 pmm_free_page(pt_phys);

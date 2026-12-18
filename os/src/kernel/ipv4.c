@@ -6,6 +6,7 @@
 #include "nic.h"
 #include "igmp.h"
 #include "net_ns.h"
+#include "loopback.h"
 
 #define IPV4_TTL_DEFAULT 64
 #define IPV4_ID_INIT     0x4000
@@ -42,9 +43,29 @@ static uint16_t ipv4_htons(uint16_t v) {
     return __builtin_bswap16(v);
 }
 
+int ipv4_is_loopback(ipv4_addr_t addr) { return addr.bytes[0]==127; }
+ipv4_addr_t ipv4_pick_source(ipv4_addr_t dst) {
+    return ipv4_is_loopback(dst) ? ipv4_from_bytes(127,0,0,1) : OUR_IPV4;
+}
+
+static void ipv4_dispatch_pkt(uint8_t,ipv4_addr_t,ipv4_addr_t,const uint8_t*,uint32_t);
+
+static void ipv4_loop_receive(const uint8_t* source,const uint8_t* destination,
+                              uint8_t protocol,const uint8_t* data,uint32_t length) {
+    ipv4_addr_t src,dst;
+    kmemcpy(src.bytes,source,4);
+    kmemcpy(dst.bytes,destination,4);
+    ipv4_dispatch_pkt(protocol,src,dst,data,length);
+}
+
 int ipv4_send_from(ipv4_addr_t src, ipv4_addr_t dst, uint8_t protocol,
                    const uint8_t* data, uint32_t len) {
     if (!ipv4_initialized) return ERR_NOSYS;
+
+    if (len>ETH_MTU-IPV4_HDR_LEN) return ERR_INVAL;
+    if (ipv4_is_loopback(src) != ipv4_is_loopback(dst)) return ERR_INVAL;
+    if (ipv4_is_loopback(dst))
+        return loopback_enqueue(ipv4_loop_receive,4,src.bytes,dst.bytes,protocol,data,len);
 
     uint8_t buf[IPV4_HDR_LEN + len];
     ipv4_hdr_t* hdr = (ipv4_hdr_t*)buf;
@@ -97,7 +118,7 @@ int ipv4_send_from(ipv4_addr_t src, ipv4_addr_t dst, uint8_t protocol,
 
 int ipv4_send(ipv4_addr_t dst, uint8_t protocol,
               const uint8_t* data, uint32_t len) {
-    return ipv4_send_from(OUR_IPV4, dst, protocol, data, len);
+    return ipv4_send_from(ipv4_pick_source(dst), dst, protocol, data, len);
 }
 
 void ipv4_set_addr(ipv4_addr_t addr) {
@@ -156,6 +177,7 @@ static void ipv4_eth_handler(const uint8_t* src_mac, uint16_t type,
     kmemcpy(src.bytes, hdr->src, 4);
     kmemcpy(dst.bytes, hdr->dst, 4);
 
+    if (ipv4_is_loopback(src) || ipv4_is_loopback(dst)) return;
     int is_mcast = (dst.bytes[0] & 0xF0) == 0xE0;
     ipv4_addr_t bcast = ipv4_from_bytes(255, 255, 255, 255);
     if (!is_mcast && !ipv4_addr_equal(dst, OUR_IPV4) && !ipv4_addr_equal(dst, bcast)) return;

@@ -324,6 +324,21 @@ uint64_t hal_get_kernel_stack(void) {
     return 0;
 }
 
+_Static_assert(sizeof(int_frame_t) == 176 &&
+               __builtin_offsetof(int_frame_t, vector) == 120 &&
+               __builtin_offsetof(int_frame_t, cs) == 144, "user fault entry ABI");
+
+/* Called on IST2 with interrupts masked, before the normal fault handler.
+ * A user frame belongs to the running thread; a shared IST never does. */
+uint64_t hal_user_fault_stack(void) {
+    thread_t* t = current_thread;
+    uint64_t top = hal_get_kernel_stack();
+    if (!t || !t->kernel_stack || top != (uint64_t)t->kernel_stack + t->kernel_stack_size ||
+        (top & 15) || t->kernel_stack_size < sizeof(int_frame_t))
+        kpanic("user page fault without an owned kernel stack");
+    return top;
+}
+
 void hal_enable_irqs(void) {
     // Unmask timer IRQ0, UART IRQ4, ATA IRQ14+15
     uint16_t mask = inb(PIC1_DATA) | (inb(PIC2_DATA) << 8);
@@ -528,12 +543,11 @@ void interrupt_handler(int_frame_t* frame) {
         return;
     }
 
-    /* Track interrupt count for IPI delivery debugging */
-    if (smp_enabled && (vec == IPI_VEC_RESCHEDULE || vec == IPI_VEC_TLB_SHOOTDOWN
-                        || vec == IPI_VEC_PANIC)) {
+    /* Count delivered hardware interrupts and IPIs, not traps or syscalls. */
+    if (vec >= 32 && vec != 0x80) {
         int cpu = smp_cpu_id();
         if (cpu >= 0 && cpu < nr_cpus && per_cpu_data[cpu])
-            per_cpu_data[cpu]->irq_count++;
+            __atomic_fetch_add(&per_cpu_data[cpu]->irq_count, 1, __ATOMIC_RELAXED);
     }
 
     /* IPI handlers — these vectors must not map through IRQ handlers */
@@ -580,6 +594,7 @@ void interrupt_handler(int_frame_t* frame) {
     }
 
     if (vec == IPI_VEC_PANIC) {
+        kconsole_emergency();
         kprintf("[SMP] PANIC IPI received on CPU %d\n", smp_cpu_id());
         for (;;) asm volatile("cli; hlt");
     }
@@ -659,6 +674,7 @@ void interrupt_handler(int_frame_t* frame) {
             }
             for (;;) { asm volatile("cli; hlt"); }
         } else {
+            kconsole_emergency();
             if (opertur_diag_build) {
                 diag_console_fault(14, fault_rip, err, cr2);
                 kprintf("KERNEL PAGE FAULT: rip=%lx address=%lx error=%lx\n", fault_rip, cr2, err);
@@ -727,6 +743,7 @@ void interrupt_handler(int_frame_t* frame) {
     }
 
     if (vec == 13) {
+        kconsole_emergency();
         if (opertur_diag_build) diag_console_fault(vec, frame->rip, frame->error_code, 0);
         kprintf("GP FAULT rip=%lx error=%lu cpu=%d\n", frame->rip, frame->error_code, smp_cpu_id());
         if (current_thread) {
@@ -740,6 +757,7 @@ void interrupt_handler(int_frame_t* frame) {
     }
 
     if (vec == 8) {
+        kconsole_emergency();
         if (opertur_diag_build) {
             diag_console_fault(vec, frame->rip, frame->error_code, 0);
             diag_console_panic("Double fault (kernel mode)");
@@ -748,6 +766,7 @@ void interrupt_handler(int_frame_t* frame) {
         for (;;) { asm volatile("cli; hlt"); }
     }
 
+    kconsole_emergency();
     if (opertur_diag_build) diag_console_fault(vec, frame->rip, frame->error_code, 0);
     kprintf("UNHANDLED INTERRUPT vec=%lu rip=%lx cpu=%d\n", (uint64_t)vec, frame->rip, smp_cpu_id());
     if (current_thread) {

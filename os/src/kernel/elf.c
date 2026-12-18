@@ -35,6 +35,7 @@ static err_t elf_map_segment(process_t* proc, const elf64_phdr_t* ph,
     uint64_t pgfl   = PAGE_USER;
 
     if (ph->flags & PF_W) pgfl |= PAGE_WRITE;
+    if (!(ph->flags&PF_X)) pgfl|=PAGE_NX;
 
     if (memsz > ~vaddr) return ERR_INVAL;
     uint64_t seg_start = vaddr;
@@ -51,14 +52,14 @@ static err_t elf_map_segment(process_t* proc, const elf64_phdr_t* ph,
         if (existing_pte && (*existing_pte & PAGE_PRESENT)) {
             /* Page already mapped by a previous segment (e.g. .rodata shares
              * a page with .bss).  Reuse it — don't allocate a new page. */
-            if (pgfl & PAGE_WRITE)
-                *existing_pte |= PAGE_WRITE;
+            if (pgfl & PAGE_WRITE) *existing_pte |= PAGE_WRITE;
+            if (!(pgfl&PAGE_NX)) *existing_pte &= ~PAGE_NX;
             /* Zero-fill the BSS portion (seg_start+filesz .. seg_end) */
             uint64_t z_start = max_u64(page, seg_start + filesz);
             uint64_t z_end   = min_u64(page + PAGE_SIZE, seg_end);
             if (z_start < z_end) {
                 uint64_t page_off = z_start - page;
-                uint64_t phys     = *existing_pte & ~0xFFFULL;
+                uint64_t phys= *existing_pte & 0x000ffffffffff000ULL;
                 kmemset((void*)(PHYS_TO_VIRT(phys) + page_off), 0, z_end - z_start);
             }
             vmm_flush_tlb_page(page);
@@ -71,7 +72,7 @@ static err_t elf_map_segment(process_t* proc, const elf64_phdr_t* ph,
             for (uint64_t p = alloc_start; p < alloc_end; p += PAGE_SIZE) {
                 page_entry_t* pte = vmm_walk_pagetable(cr3, p);
                 if (pte && (*pte & PAGE_PRESENT)) {
-                    pmm_free_page(*pte & ~0xFFFULL);
+                    pmm_free_page(*pte & 0x000ffffffffff000ULL);
                     *pte = 0;
                 }
             }
@@ -103,7 +104,7 @@ static err_t elf_map_segment(process_t* proc, const elf64_phdr_t* ph,
             for (uint64_t p = alloc_start; p < alloc_end; p += PAGE_SIZE) {
                 page_entry_t* pte2 = vmm_walk_pagetable(cr3, p);
                 if (pte2 && (*pte2 & PAGE_PRESENT)) {
-                    pmm_free_page(*pte2 & ~0xFFFULL);
+                    pmm_free_page(*pte2 & 0x000ffffffffff000ULL);
                     *pte2 = 0;
                 }
             }
@@ -151,6 +152,18 @@ err_t elf_load(process_t* proc, const void* elf_data, size_t elf_len) {
         ph = (const elf64_phdr_t*)((uint8_t*)ph + hdr->phentsize);
     }
 
+    uint64_t first=~0ULL,last=0;
+    ph=(const elf64_phdr_t*)((const uint8_t*)elf_data+hdr->phoff);
+    for (uint16_t i=0;i<hdr->phnum;i++)
+        if (ph[i].type==PT_LOAD && ph[i].memsz) {
+            uint64_t start=ph[i].vaddr+base_offset,end=start+ph[i].memsz;
+            first=min_u64(first,start&PAGE_MASK);
+            last=max_u64(last,(end+PAGE_SIZE-1)&PAGE_MASK);
+        }
+    if (first<last) {
+        proc->user_code_start=first;
+        proc->user_code_size=last-first;
+    }
     proc->entry_point = hdr->entry + base_offset;
     return ERR_OK;
 }
@@ -185,6 +198,18 @@ err_t elf_load_fixed(process_t* proc, const void* elf_data, size_t elf_len, uint
         ph = (const elf64_phdr_t*)((uint8_t*)ph + hdr->phentsize);
     }
 
+    uint64_t first=~0ULL,last=0;
+    ph=(const elf64_phdr_t*)((const uint8_t*)elf_data+hdr->phoff);
+    for (uint16_t i=0;i<hdr->phnum;i++)
+        if (ph[i].type==PT_LOAD && ph[i].memsz) {
+            uint64_t start=ph[i].vaddr+base,end=start+ph[i].memsz;
+            first=min_u64(first,start&PAGE_MASK);
+            last=max_u64(last,(end+PAGE_SIZE-1)&PAGE_MASK);
+        }
+    if (first<last) {
+        proc->interpreter_start=first;
+        proc->interpreter_size=last-first;
+    }
     proc->entry_point = hdr->entry + base;
     return ERR_OK;
 }

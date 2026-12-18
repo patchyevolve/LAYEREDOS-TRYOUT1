@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from test_bios_iso import Guest
+from test_guest_console import recover_guest
 from test_sized_install import verify_layout
 
 MIB = 1024 * 1024
@@ -43,27 +44,35 @@ def test(a, work):
     code = a.ovmf / "OVMF_CODE.fd"
     vars_file = work / "vars.fd"
     qemu = work / "qemu-profile"
+    extra = (["-machine", "q35,smm=off", "-bios", str(a.ovmf/"OVMF.qemuvars.fd"),
+              "-device", f"uefi-vars-x64,jsonfile={vars_file},force-secure-boot=on"]
+             if a.secure_vars else [])
     qemu.write_text(
         "#!/usr/bin/env python3\n"
         "import os, sys\n"
         "a = sys.argv[1:]\n"
         f"a[a.index('-smp') + 1] = {str(a.cpus)!r}\n"
         f"q = {a.qemu!r}\n"
-        "os.execv(q, [q, '-cpu', 'qemu64,+rdrand', *a])\n"
+        f"extra = {extra!r}\n"
+        "os.execv(q, [q, '-cpu', 'qemu64,+rdrand', *a, *extra])\n"
     )
     qemu.chmod(0o700)
 
     def guest(log, media=None):
-        shutil.copyfile(a.ovmf / "OVMF_VARS.fd", vars_file)
+        shutil.copyfile(a.secure_vars or a.ovmf / "OVMF_VARS.fd", vars_file)
         return Guest(log, str(qemu), disk, media, nvme=True,
                      nvme_serial="opertur-install", memory=a.ram_mib,
-                     firmware=(code, vars_file), stay_on_shutdown=False,
+                     firmware=None if a.secure_vars else (code, vars_file), stay_on_shutdown=False,
                      accel="tcg,thread=" + a.tcg_threads)
 
     path = a.logs / "install.log"
     with path.open("wb") as log, guest(log, a.iso) as vm:
-        vm.wait_for(b"The highlighted entry", 90)
-        vm.send(b"n")
+        if a.secure_vars:
+            vm.wait_for(b"[BOOT] Loader: native UEFI (Secure Boot enforced by loader)", 120)
+            vm.wait_for(f"[BOOT] Source revision: {a.revision}".encode())
+        else:
+            vm.wait_for(b"The highlighted entry", 90)
+            vm.send(b"n")
         vm.wait_for(b"Type exactly INSTALL UEFI nvme0", 150)
         vm.send(b"INSTALL UEFI nvme0\r")
         vm.wait_for(b"Installation complete. Power off, remove the ISO", 480)
@@ -78,9 +87,24 @@ def test(a, work):
     for n in (1, 2):
         path = a.logs / f"cold-{n}.log"
         with path.open("wb") as log, guest(log) as vm:
+            if a.secure_vars:
+                vm.wait_for(b"[BOOT] Loader: native UEFI (Secure Boot enforced by loader)",120)
+                vm.wait_for(b"[BOOT] Firmware: UEFI (serial disk mode)")
             vm.wait_for(b"[SFS] Mounted on 'nvme0p2'", 140)
-            vm.wait_for(b"OS> ", 80)
-            command(vm, "version", b"OPERtur")
+            if a.secure_vars:
+                vm.wait_for(b"ready as PID 1", 150)
+            else:
+                vm.wait_for(b"OS> ", 80)
+            vm.send(b"echo INSTALL_PROFILE_READY\r")
+            vm.wait_for(b"\r\nINSTALL_PROFILE_READY\r\n", 45)
+            recover_guest(vm, 60)
+            revision = f"Source revision: {a.revision}".encode() if a.secure_vars else b"OPERtur"
+            command(vm, "version", revision)
+            if a.secure_vars:
+                state = command(vm, "cat /proc/1/status", b"Pid:\t1")
+                assert b"Threads:\t1" in state and any(
+                    marker in state for marker in (b"State:\tR (running)",b"State:\tS (sleeping)")),state
+
             info = command(vm, "df")
             match = re.search(rb"(?m)^nvme0p2\s+(\d+)\s+(\d+)\s+(\d+)", info)
             total = (sb[2] - sb[6]) // 2
@@ -109,7 +133,13 @@ def main():
     p.add_argument("--ram-mib", type=int, default=1024)
     p.add_argument("--disk-mib", type=int, default=2048)
     p.add_argument("--tcg-threads", choices=("multi", "single"), default="multi")
+    p.add_argument("--secure-vars", type=Path, help="enrolled disposable UEFI variables JSON")
+    p.add_argument("--revision", help="exact expected source revision for the Secure Boot image")
     a = p.parse_args()
+    if a.secure_vars:
+        if not a.revision:
+            p.error("--secure-vars requires --revision")
+        a.secure_vars = a.secure_vars.resolve(strict=True)
     a.qemu = shutil.which(a.qemu)
     if not a.qemu:
         p.error("QEMU executable not found")

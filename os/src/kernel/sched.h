@@ -2,9 +2,7 @@
 #define SCHED_H
 
 #include "types.h"
-#ifdef CONFIG_SMP
 #include "smp.h"
-#endif
 
 #define THREAD_NAME_MAX   64
 #define THREAD_STACK_SIZE 32768
@@ -125,6 +123,7 @@ thread_t* thread_create(void (*func)(void*), void* arg,
 void  thread_yield(void);
 void  thread_exit(int exit_code);
 void  thread_sleep(uint64_t ms);
+void  thread_sleep_monotonic(uint64_t ns);
 err_t  thread_join(thread_t* t, int* exit_code);
 void  sched_add_thread(thread_t* t);
 void  all_threads_add(thread_t* t);
@@ -146,6 +145,12 @@ unsigned sched_test_timed_waiters(const void* key);
 void  sched_wake(wait_queue_t* wq);
 void  sched_wake_one(wait_queue_t* wq);
 void  schedule(void);
+typedef struct {
+    uint64_t busy_ns, idle_ns;
+    cpu_identity_t identity;
+} sched_cpu_stats_t;
+
+int sched_read_cpu(int cpu, sched_cpu_stats_t* out);
 uint64_t sched_get_switch_count(void);
 uint64_t sched_get_yield_count(void);
 void  idle_thread(void* arg);

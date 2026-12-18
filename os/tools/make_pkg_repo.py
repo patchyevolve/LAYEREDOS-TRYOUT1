@@ -19,6 +19,38 @@ META = re.compile(rb"\[package\]\nname=([a-z0-9][a-z0-9-]{0,31})\n"
                   rb"(?:require=[a-z0-9][a-z0-9-]{0,31}\nversion=[a-z0-9][a-z0-9.-]{0,23}\n){0,4}))?")
 
 
+SYS_META = re.compile(
+    rb"\[package\]\nname=([a-z0-9][a-z0-9-]{0,31})\n"
+    rb"version=([a-z0-9][a-z0-9.-]{0,23})\nformat=system\n\[files\]\n")
+SYS_PART = re.compile(rb"[a-z0-9](?:[a-z0-9._-]*[a-z0-9_-])?")
+
+def system_plan(raw):
+    match = SYS_META.match(raw)
+    if not match or not raw.endswith(b"\n"):
+        raise ValueError("invalid system package header")
+    if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){0,3}", match[2]):
+        raise ValueError("system package version must be numeric")
+    rows = raw[match.end():-1].split(b"\n")
+    if not 1 <= len(rows) <= 8:
+        raise ValueError("expected 1–8 system file assignments")
+    names = set()
+    targets = set()
+    for row in rows:
+        name, delim, dest = row.partition(b"=")
+        parts = dest.split(b"/")
+        if (not delim or not 1 <= len(name) <= 32 or not SYS_PART.fullmatch(name)
+                or name in names or len(dest) >= 160 or not 4 <= len(parts) <= 8
+                or parts[:2] != [b"", b"usr"] or parts[2] not in (b"bin", b"lib", b"share")
+                or any(not 1 <= len(x) <= 56 or not SYS_PART.fullmatch(x) for x in parts[3:])):
+            raise ValueError("invalid or duplicate system path assignment")
+        if any(dest == prior or dest.startswith(prior+b"/") or prior.startswith(dest+b"/")
+               for prior in targets):
+            raise ValueError("conflicting system paths")
+        names.add(name)
+        targets.add(dest)
+    return match, {b"data/"+name for name in names}
+
+
 def read_package(path):
     with path.open("rb") as stream:
         data = stream.read(128 * 1024 + 1)
@@ -26,11 +58,24 @@ def read_package(path):
         raise ValueError(f"{path}: package does not fit the bounded USTAR profile")
     with tarfile.open(fileobj=BytesIO(data), mode="r:") as tar:
         meta = tar.next()
-        if not meta or meta.name != "metadata.ini" or not meta.isfile() or meta.size > 1024:
+        if not meta or meta.name != "metadata.ini" or not meta.isfile() or meta.size > 2048:
             raise ValueError(f"{path}: missing package metadata")
-        match = META.fullmatch(tar.extractfile(meta).read())
-        if not match:
-            raise ValueError(f"{path}: invalid package name or version")
+        raw = tar.extractfile(meta).read()
+        if SYS_META.match(raw):
+            match, expected = system_plan(raw)
+            members = set()
+            while (entry := tar.next()) is not None:
+                name = entry.name.encode("ascii")
+                if (entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or entry.pax_headers
+                        or entry.size <= 0 or name not in expected or name in members):
+                    raise ValueError(f"{path}: invalid system package member {name!r}")
+                members.add(name)
+            if expected != members:
+                raise ValueError(f"{path}: missing system package members")
+        else:
+            match = META.fullmatch(raw)
+            if not match:
+                raise ValueError(f"{path}: invalid package name or version")
     name, version = (value.decode("ascii") for value in match.groups())
     return name, version, data
 

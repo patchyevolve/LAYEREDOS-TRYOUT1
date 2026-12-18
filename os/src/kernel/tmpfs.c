@@ -380,6 +380,8 @@ err_t tmpfs_mount(vfs_fs_t** out_fs) {
     kstrncpy(fs->vfs_fs.name, "tmpfs", sizeof(fs->vfs_fs.name) - 1);
     fs->vfs_fs.root = &fs->root_node;
     fs->vfs_fs.ops = &tmpfs_ops;
+    fs->vfs_fs.mappable=1;
+    fs->vfs_fs.watch_content = 1;
 
     kmemset(&fs->root_node, 0, sizeof(fs->root_node));
     kstrncpy(fs->root_node.name, "/", VFS_MAX_NAME - 1);

@@ -2,6 +2,7 @@
 #include <signalfd.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/time.h>
 
 static volatile int was_delivered;
 static void on_sigterm(int sig) { if (sig == SIGTERM) was_delivered = 1; }
@@ -32,8 +33,35 @@ static int check(void) {
     return 0;
 }
 
+static int blocking(void) {
+    sigset_t both,child_only,original;
+    struct signalfd_siginfo data;
+    if (sigemptyset(&both) || sigemptyset(&child_only) || sigaddset(&both,SIGTERM) ||
+        sigaddset(&both,SIGCHLD) || sigaddset(&child_only,SIGCHLD) ||
+        sigprocmask(SIG_BLOCK,&both,&original)) return 21;
+    int probe=signalfd(-1,&both,SFD_NONBLOCK);
+    if (probe<0 || kill(getpid(),SIGTERM) || signalfd(probe,&child_only,0)!=probe ||
+        read(probe,&data,sizeof data)>=0 || errno!=EAGAIN ||
+        signalfd(probe,&both,0)!=probe || read(probe,&data,sizeof data)!=sizeof data ||
+        data.ssi_signo!=SIGTERM || close(probe)) return 22;
+    int fd=signalfd(-1,&child_only,0),status=-1;
+    if (fd<0) return 23;
+    int child=fork();
+    if (child<0) return 24;
+    if (!child) {
+        const struct timespec pause={0,65000000};
+        if (nanosleep(&pause,NULL)) _exit(90);
+        _exit(23);
+    }
+    if (read(fd,&data,sizeof data)!=sizeof data || data.ssi_signo!=SIGCHLD ||
+        waitpid(child,&status,0)!=child || status!=23 || close(fd) ||
+        sigprocmask(SIG_SETMASK,&original,NULL) || was_delivered) return 25;
+    return 0;
+}
+
 int main(void) {
     int step = check();
+    if (!step) step=blocking();
     if (step) printf("SIGNALFD-GATE FAIL %d\n", step);
     else puts("SIGNALFD-GATE PASS");
     return step;

@@ -19,6 +19,8 @@
 #define O_TRUNC   01000
 #define O_APPEND  02000
 #define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+#define VFS_FD_CLOEXEC 1
 
 /* FS flags returned by stat */
 #define VFS_FS_FLAG_LOCKED 1
@@ -72,6 +74,7 @@ extern int vfs_access_check(vfs_node_t* node, int want_write);
 
 #include "file_info.h"
 
+enum { VFS_POLL_READ, VFS_POLL_WRITE, VFS_POLL_TERMINAL, VFS_POLL_EPOCHS };
 typedef struct vfs_file_ops {
     int     (*open)(vfs_node_t* node);
     int     (*close)(vfs_node_t* node);
@@ -93,6 +96,9 @@ typedef struct vfs_file_ops {
     int     (*readlink)(vfs_node_t* node, char* buf, uint64_t size);
     int     (*ioctl)(vfs_node_t* node, uint64_t request, void* argp);
     int     (*poll)(vfs_node_t* node, int events, int* revents);
+    int     (*poll_edge)(vfs_node_t* node, int events, int* revents, uint64_t* epochs);
+    const void* (*poll_identity)(vfs_node_t* node); /* nonlocking opaque key */
+    int poll_driven;          /* producer calls epoll_signal_source(private_data) */
     uint64_t (*get_page)(vfs_node_t* node, uint64_t offset);
     int64_t (*append)(vfs_node_t* node, const void* buf, uint64_t count, uint64_t* offset);
 } vfs_file_ops_t;
@@ -101,24 +107,41 @@ typedef struct vfs_fs {
     char            name[16];
     vfs_node_t*     root;
     vfs_file_ops_t* ops;
+    int             read_only;
+    int             watch_content;
+    int             mappable; /* finite, seekable storage backing */
 } vfs_fs_t;
+
+typedef struct vfs_path_label vfs_path_label_t;
 
 typedef struct vfs_fd {
     vfs_node_t* node;
     uint64_t    offset;
     int         flags;
     int         used;
+    unsigned    fd_flags;
+    uint64_t    opened_path;
+    uint64_t    open_cookie;
+    vfs_path_label_t* path_label;
 } vfs_fd_t;
 
 err_t vfs_init(void);
 err_t vfs_mount(const char* path, vfs_fs_t* fs);
 vfs_node_t* vfs_find(const char* path);
 void vfs_put_node(vfs_node_t* node);
+void vfs_hold_path_label(vfs_path_label_t* label);
+void vfs_drop_path_label(vfs_path_label_t* label);
+/* The caller must hold the owning FD table lock or a label reference. */
+const char* vfs_path_label_text(const vfs_path_label_t* label);
 vfs_node_t* vfs_find_nofollow(const char* path);
 int  vfs_open(const char* path, int flags);
 int  vfs_close(int fd);
+void vfs_close_on_exec(void);
+int  vfs_dup_fd(int source, int target, int minfd);
+int  vfs_fcntl_fd(int fd, int cmd, long arg);
 int64_t vfs_read(int fd, void* buf, uint64_t count);
 int64_t vfs_write(int fd, const void* buf, uint64_t count);
+int64_t vfs_write_checked(int fd,const void* buf,uint64_t count,int* missing);
 int64_t vfs_lseek(int fd, int64_t offset, int whence);
 int  vfs_register_fs(vfs_fs_t* fs);
 int  vfs_create(const char* path, int is_dir);
@@ -136,6 +159,11 @@ int  vfs_symlink(const char* target, const char* linkpath);
 int  vfs_readlink(const char* path, char* buf, uint64_t size);
 int  vfs_ioctl(int fd, uint64_t request, void* argp);
 int  vfs_poll(int fd, int events, int* revents);
+uint64_t vfs_poll_cookie(int fd,const vfs_node_t* exclude_fs);
+int vfs_poll_matches(int fd,uint64_t cookie);
+const void* vfs_poll_source(int fd,uint64_t cookie);
+int vfs_poll_expected(int fd,uint64_t cookie,int events,int* revents,uint64_t* epochs);
+int vfs_poll_edge(int fd, int events, int* revents, uint64_t epochs[VFS_POLL_EPOCHS]);
 vfs_fd_t* vfs_get_fd_table(void);
 int vfs_dir_name_at(int fd, uint32_t index, char name[OP_DIR_NAME_CAP]);
 

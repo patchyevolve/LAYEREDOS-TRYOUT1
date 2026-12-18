@@ -106,6 +106,7 @@ ISR_NOERR 79
 ISR_NOERR 128
 
 .extern interrupt_handler
+.extern hal_user_fault_stack
 .extern need_reschedule
 .extern schedule
 .extern boot_complete
@@ -127,8 +128,25 @@ isr_common_handler:
     pushq %rbx
     pushq %rax
 
-    movq %rsp, %rdi
     cld
+    /* #PF enters on the CPU's IST2. A user fault may block or schedule:
+     * move its whole frame to the current thread's own unused ring-0
+     * stack before entering any C fault handler. Keep kernel faults on
+     * the emergency IST; their handler never resumes execution. */
+    cmpq $14, 120(%rsp)
+    jne .Lenter_handler
+    testb $3, 144(%rsp)
+    jz .Lenter_handler
+    movq %rsp, %r12
+    call hal_user_fault_stack
+    leaq -176(%rax), %rdi
+    movq %rdi, %rsp
+    movq %r12, %rsi
+    movl $22, %ecx
+    rep movsq
+
+.Lenter_handler:
+    movq %rsp, %rdi
     call interrupt_handler
 
     movl boot_complete(%rip), %eax

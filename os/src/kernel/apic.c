@@ -223,9 +223,13 @@ void apic_send_ipi(uint32_t apic_id_dest, uint8_t vector, uint32_t delivery_mode
         icr |= vector | delivery_mode | APIC_ICR_DEST_SHORT;
         apic_write_msr(0x830, icr);
     } else {
-        apic_write(APIC_REG_ICR1, apic_id_dest << 24);
+        /* The destination-high and command-low registers are one local
+         * operation: an interrupt on this CPU must not replace the target. */
+        cpu_flags_t irq=hal_save_irq();
+        apic_write(APIC_REG_ICR1,apic_id_dest<<24);
         asm volatile("mfence" ::: "memory");
-        apic_write(APIC_REG_ICR0, vector | delivery_mode | APIC_ICR_DEST_SHORT);
+        apic_write(APIC_REG_ICR0,vector|delivery_mode|APIC_ICR_DEST_SHORT);
+        hal_restore_irq(irq);
         /* Delivery status wait skipped for cross-CPU IPIs — on real hardware
          * the delivery completes in microseconds and we don't write ICR0 again
          * until the next IPI. On KVM the delivery status never clears for

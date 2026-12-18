@@ -459,7 +459,7 @@ void smp_test_ap_preemption(void) {
 void smp_send_reschedule(int cpu) {
     if (cpu < 0 || cpu >= nr_cpus) return;
     /* Set the target CPU's need_reschedule flag first */
-    per_cpu_data[cpu]->need_reschedule = 1;
+    __atomic_store_n(&per_cpu_data[cpu]->need_reschedule,1,__ATOMIC_RELEASE);
     mb();
     /* If target is self, IPI is not strictly needed (flag already set),
      * but send it anyway to test the path. If target is different CPU,

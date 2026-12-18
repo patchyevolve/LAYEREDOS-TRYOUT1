@@ -7,6 +7,7 @@
 #include "e1000.h"
 #include "icmpv6.h"
 #include "net_ns.h"
+#include "loopback.h"
 
 #define IPV6_HOP_LIMIT 64
 
@@ -29,6 +30,21 @@ int ipv6_register_handler(uint8_t next_header, ipv6_handler_t handler) {
     return ERR_NOSPACE;
 }
 
+static const uint8_t loop6[16]={ [15]=1 };
+
+int ipv6_is_loopback(const uint8_t* addr) { return !kmemcmp(addr,loop6,16); }
+int ipv6_owns_address(const uint8_t* addr) {
+    return ipv6_is_loopback(addr) || !kmemcmp(addr,LINK_LOCAL,16) ||
+           (ipv6_has_global_addr() && !kmemcmp(addr,GLOBAL_IPV6,16));
+}
+
+static void ipv6_dispatch_pkt(const uint8_t* src,const uint8_t* dst,uint8_t next,
+                              const uint8_t* payload,uint32_t payload_len) {
+    for (int i=0;i<IPV6_DISPATCH_SLOTS;i++)
+        if (ipv6_dispatch[i].handler && ipv6_dispatch[i].next_header==next)
+            ipv6_dispatch[i].handler(src,dst,next,payload,payload_len);
+}
+
 static void ipv6_eth_handler(const uint8_t* src_mac, uint16_t type,
                               const uint8_t* data, uint32_t len) {
     (void)type;
@@ -38,6 +54,8 @@ static void ipv6_eth_handler(const uint8_t* src_mac, uint16_t type,
     const ipv6_hdr_t* hdr = (const ipv6_hdr_t*)data;
     uint32_t ver_tc = __builtin_bswap32(hdr->ver_tc_flow);
     if ((ver_tc >> 28) != 6) return;
+
+    if (ipv6_is_loopback(hdr->src) || ipv6_is_loopback(hdr->dst)) return;
 
     int dst_is_ll = (kmemcmp(hdr->dst, LINK_LOCAL, 16) == 0);
     int dst_is_global = (ipv6_has_global_addr() && kmemcmp(hdr->dst, GLOBAL_IPV6, 16) == 0);
@@ -56,12 +74,7 @@ static void ipv6_eth_handler(const uint8_t* src_mac, uint16_t type,
         payload_len = len - IPV6_HDR_LEN;
     }
 
-    for (int i = 0; i < IPV6_DISPATCH_SLOTS; i++) {
-        if (ipv6_dispatch[i].handler &&
-            ipv6_dispatch[i].next_header == next) {
-            ipv6_dispatch[i].handler(hdr->src, hdr->dst, next, payload, payload_len);
-        }
-    }
+    ipv6_dispatch_pkt(hdr->src,hdr->dst,next,payload,payload_len);
 }
 
 static int ipv6_link_local(const uint8_t* addr) {
@@ -69,13 +82,18 @@ static int ipv6_link_local(const uint8_t* addr) {
 }
 
 void ipv6_pick_source(const uint8_t* dst, uint8_t* out) {
+    if (ipv6_is_loopback(dst)) { kmemcpy(out,loop6,16); return; }
     int local = ipv6_link_local(dst) || (dst[0] == 0xff && (dst[1] & 0x0f) <= 2);
     kmemcpy(out, !local && ipv6_has_global_addr() ? GLOBAL_IPV6 : LINK_LOCAL, 16);
 }
 
-int ipv6_send(const uint8_t* dst, uint8_t next_header,
-              const uint8_t* data, uint32_t len) {
+int ipv6_send_from(const uint8_t* src,const uint8_t* dst,uint8_t next_header,
+                   const uint8_t* data,uint32_t len) {
     if (!ipv6_initialized) return ERR_NOSYS;
+    if (len>ETH_MTU-IPV6_HDR_LEN) return ERR_INVAL;
+    if (ipv6_is_loopback(src) != ipv6_is_loopback(dst)) return ERR_INVAL;
+    if (ipv6_is_loopback(dst))
+        return loopback_enqueue(ipv6_dispatch_pkt,16,src,dst,next_header,data,len);
 
     uint8_t buf[IPV6_HDR_LEN + len];
     ipv6_hdr_t* hdr = (ipv6_hdr_t*)buf;
@@ -87,7 +105,7 @@ int ipv6_send(const uint8_t* dst, uint8_t next_header,
     hdr->hop_limit = next_header == IPV6_NEXT_ICMPV6 && len >= 1 &&
         data[0] >= 133 && data[0] <= 137 ? 255 : IPV6_HOP_LIMIT;
 
-    ipv6_pick_source(dst, hdr->src);
+    kmemcpy(hdr->src,src,16);
     kmemcpy(hdr->dst, dst, 16);
     kmemcpy(buf + IPV6_HDR_LEN, data, len);
 
@@ -116,6 +134,12 @@ int ipv6_send(const uint8_t* dst, uint8_t next_header,
     }
 
     return ERR_OK;
+}
+
+int ipv6_send(const uint8_t* dst,uint8_t next_header,const uint8_t* data,uint32_t len) {
+    uint8_t source[16];
+    ipv6_pick_source(dst,source);
+    return ipv6_send_from(source,dst,next_header,data,len);
 }
 
 void ipv6_get_lladdr(uint8_t* addr_out) {

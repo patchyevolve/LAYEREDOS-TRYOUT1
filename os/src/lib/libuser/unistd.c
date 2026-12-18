@@ -420,6 +420,12 @@ int readlink(const char* path, char* buf, size_t size) {
     return (int)ret;
 }
 
+int mkdir(const char* path) {
+    long ret = __syscall1(SYS_MKDIR, (long)path);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
 int rmdir(const char* path) {
     long ret = __syscall1(SYS_RMDIR, (long)path);
     if (ret < 0) { errno = (int)(-ret); return -1; }

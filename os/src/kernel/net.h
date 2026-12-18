@@ -52,7 +52,8 @@ typedef struct {
 } ip_mreq_t;
 
 /* Socket table size per namespace */
-#define NET_MAX_SOCKETS 32
+/* Network sockets still use namespace-local slots, not VFS descriptors.
+ * Keep their user-visible handles out of the VFS/stdio descriptor range. */
 
 /* sockaddr_storage must be large enough for sockaddr_in6 */
 #define SOCKADDR_MAX sizeof(sockaddr_in6_t)
@@ -118,7 +119,6 @@ typedef int (*sock_op_getsockopt_t)(struct socket* s, int level, int optname,
 
 typedef int (*sock_op_getsockname_t)(struct socket* s, sockaddr_t* addr, socklen_t* len);
 typedef int (*sock_op_getpeername_t)(struct socket* s, sockaddr_t* addr, socklen_t* len);
-typedef int (*sock_op_ioctl_t)(struct socket* s, uint64_t request, void* argp);
 typedef int (*sock_op_poll_t)(struct socket* s, int events, int* revents);
 
 typedef struct sock_ops {
@@ -135,19 +135,17 @@ typedef struct sock_ops {
     sock_op_getsockopt_t  getsockopt;
     sock_op_getsockname_t getsockname;
     sock_op_getpeername_t getpeername;
-    sock_op_ioctl_t       ioctl;
     sock_op_poll_t        poll;
+    int (*poll_edge)(struct socket* s,int events,int* revents,uint64_t* epochs);
 } sock_ops_t;
 
 typedef struct socket {
     int          refcount;
-    int          fd;        /* -1 = not registered; >=0 fd in net_sockets[] */
     int          family;    /* AF_INET or AF_INET6 */
     int          type;      /* SOCK_STREAM or SOCK_DGRAM */
     int          state;     /* SS_* */
     sock_ops_t*  ops;       /* protocol-specific operations */
     void*        proto;     /* points to tcp_conn_t or udp_endpoint_t */
-    void*        owner;     /* process that owns this socket */
     int          recv_timeout; /* receive timeout (milliseconds) */
     int          send_timeout; /* send timeout (milliseconds) */
     int          ipv6only;  /* IPV6_V6ONLY flag (default 0 = dual-stack) */
@@ -168,7 +166,6 @@ int  sock_listen(socket_t* s, int backlog);
 socket_t* sock_accept(socket_t* s, sockaddr_t* addr, socklen_t* len);
 int  sock_send(socket_t* s, const uint8_t* buf, uint32_t len);
 int  sock_recv(socket_t* s, uint8_t* buf, uint32_t size);
-int  sock_close(socket_t* s);
 
 /* UDP-specific (connectionless) operations */
 int  sock_sendto(socket_t* s, const uint8_t* buf, uint32_t len,
@@ -176,16 +173,21 @@ int  sock_sendto(socket_t* s, const uint8_t* buf, uint32_t len,
 int  sock_recvfrom(socket_t* s, uint8_t* buf, uint32_t size,
                    sockaddr_t* src_addr, socklen_t* addrlen);
 
-/* Internal: register/unregister socket in process table (returns fd) */
-int  sock_register(socket_t* s);
-socket_t* sock_lookup(int fd);
-int  sock_unregister(int fd);
+/* Register transfers the allocation's reference on success.
+ * sock_lookup_hold keeps a descriptor live across a blocking operation. */
+struct vfs_node;
+int sock_register(socket_t* s);
+socket_t* sock_lookup_hold(int fd,struct vfs_node** hold);
+socket_t* sock_lookup(int fd); /* borrowed, kernel fixtures only */
+int sock_unregister(int fd);
+void sock_validate_fd_table(void);
 
 int  sock_setsockopt(socket_t* s, int level, int optname, const void* optval, socklen_t optlen);
 int  sock_getsockopt(socket_t* s, int level, int optname, void* optval, socklen_t* optlen);
 int  sock_getsockname(socket_t* s, sockaddr_t* addr, socklen_t* len);
 int  sock_getpeername(socket_t* s, sockaddr_t* addr, socklen_t* len);
-int  sock_ioctl(socket_t* s, uint64_t request, void* argp);
+void sock_set_nonblocking(socket_t* s,int enabled);
+int sock_is_nonblocking(const socket_t* s);
 int  sock_poll(socket_t* s, int events, int* revents);
 
 /* Init */

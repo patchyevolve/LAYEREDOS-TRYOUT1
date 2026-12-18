@@ -11,6 +11,8 @@ struct int_frame;
 #define MAX_PROCESSES 256
 #define PROCESS_NAME_MAX 64
 #define MAX_FDS 128
+#define PROC_CMDLINE_CAP 2048
+#define PROC_EXEC_PATH_CAP 512
 
 typedef uint64_t pid_t;
 
@@ -26,6 +28,9 @@ typedef struct process_t {
     pid_t service_group;
     int service_force_exit;
     char name[PROCESS_NAME_MAX];
+    char exe_path[PROC_EXEC_PATH_CAP];
+    char cmdline[PROC_CMDLINE_CAP];
+    unsigned cmdline_size;
 
     // Memory management
     uint64_t cr3; // Page table base
@@ -34,6 +39,9 @@ typedef struct process_t {
     uint64_t mmap_brk;  // next mmap hint (grows upward from 0x40000000)
     uint64_t user_code_start;
     uint64_t user_code_size;
+    uint64_t interpreter_start, interpreter_size;
+    uint64_t stack_base, stack_limit;
+    int memory_ready;
 
     // Threads
     list_head_t threads;        /* head of per-process thread list */
@@ -95,7 +103,8 @@ err_t process_prepare_image(process_t* image, const void* elf_data, size_t elf_l
                             process_image_start_t* start);
 err_t process_exec(process_t* proc, const void* elf_data, size_t elf_len);
 err_t process_exec_argv(process_t* proc, const void* elf_data, size_t elf_len,
-                        int argc, char* const argv[]);
+                        int argc, char* const argv[], const char* exe);
+void process_set_launch(process_t* proc, const char* exe, int argc, char* const argv[]);
 err_t process_exit(process_t* proc, int exit_code);
 void process_reap(process_t* proc);
 int process_exit_ready(const process_t* proc);
@@ -104,6 +113,9 @@ void process_detach_thread(thread_t* thread);
 int64_t process_wait_peek(pid_t parent, pid_t wanted, int options, int* status, int* exited);
 int process_reap_child(pid_t parent, pid_t pid);
 process_t* process_find(pid_t pid);
+/* Keep the PID slot stable for a bounded, nonblocking read-only callback. */
+void process_release_vfs_refs(process_t* proc);
+int process_inspect(pid_t pid, int (*inspect)(const process_t*, void*), void* data);
 pid_t process_get_current_pid(void);
 uint64_t aslr_rand(void);
 int signal_from_user(int signo);

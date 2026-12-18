@@ -40,6 +40,9 @@ static int subscriptions(void) {
     struct service_event e;
     if (service_event_open(OP_EVENT_PROCESS_EXIT, OP_EVENT_SYSTEM) >= 0 || errno != EPERM)
         return 11;
+    if (service_event_open(OP_EVENT_POWER_REQUEST,OP_EVENT_SYSTEM)>=0 || errno!=EPERM ||
+        service_event_open(OP_EVENT_POWER_REQUEST,0)>=0 || errno!=EINVAL)
+        return 23;
     if (service_event_open(OP_EVENT_ALLOC_PRESSURE, 0) >= 0 || errno != EINVAL)
         return 12;
     int fd = service_event_open(OP_EVENT_PROCESS_EXIT | OP_EVENT_PROCESS_FORK, 0);

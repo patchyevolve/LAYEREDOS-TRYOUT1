@@ -8,6 +8,8 @@ extern uint64_t _text_start, _text_end, _rodata_start, _rodata_end;
 extern uint64_t _data_start, _data_end, _bss_start, _bss_end, _kernel_end;
 
 void kconsole_set_serial_only(void);
+void kconsole_write(const char* buf, size_t len);
+void kconsole_emergency(void);
 void kputchar(char c);
 void kputs(const char* s);
 void kprintf(const char* fmt, ...);
@@ -34,6 +36,7 @@ int kvsnprintf(char* buf, size_t size, const char* fmt, __builtin_va_list ap);
 
 int copy_from_user(void* dst, const void* src, size_t n);
 int copy_to_user(void* dst, const void* src, size_t n);
+int check_user_write(const void* dst,size_t n);
 int strncpy_from_user(void* dst, const void* src, size_t max);
 
 #endif

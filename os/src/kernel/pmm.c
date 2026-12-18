@@ -50,25 +50,29 @@ static spinlock_t    cpu_cache_lock[MAX_CPUS];
 /* ------------------------------------------------------------------ */
 /*  OOM handling                                                      */
 /* ------------------------------------------------------------------ */
-static void pmm_oom_kill_worker(void* arg) {
-    (void)arg;
-    kprintf("[OOM] Out of memory! Killing current process...\n");
-    eventbus_publish(EV_OOM_KILL, 0, 0, 0, 0);
-    if (current_thread && current_thread->proc) {
-        process_exit(current_thread->proc, -12);
-        thread_exit(-12);
-    }
-    oom_scheduled = 0;
+static uint32_t failed_request_pages;
+
+static void pmm_pressure_worker(void* actor) {
+    uint64_t pid = (uint64_t)(uintptr_t)actor;
+    /* Allocation callers may hold kmalloc_lock; defer compaction. */
+    kmalloc_compact();
+    uint64_t free_pages=pmm_free_pages_count();
+    kprintf("[OOM] Allocation of %u pages failed (PID %llu, free at delivery: %llu)\n",
+            failed_request_pages,(unsigned long long)pid,(unsigned long long)free_pages);
+    /* Kernel workers are not the process whose allocation failed. A
+     * diagnostic task can report pressure without guessing a kill target. */
+    eventbus_publish(EV_ALLOC_PRESSURE,pid,failed_request_pages,free_pages, 0);
+    __atomic_store_n(&oom_scheduled, 0, __ATOMIC_RELEASE);
 }
 
-static void pmm_oom_kill(void) {
-    if (!oom_scheduled) {
-        kmalloc_compact();
-        oom_scheduled = 1;
-        oom_work_item.func = pmm_oom_kill_worker;
-        oom_work_item.data = NULL;
-        work_queue_schedule(&system_wq, &oom_work_item);
-    }
+static void pmm_report_oom(uint32_t pages) {
+    if (!__sync_bool_compare_and_swap(&oom_scheduled, 0, 1)) return;
+    failed_request_pages=pages;
+    oom_work_item.func = pmm_pressure_worker;
+    oom_work_item.data = current_thread && current_thread->proc
+        ? (void*)(uintptr_t)current_thread->proc->pid : NULL;
+    if (work_queue_schedule(&system_wq, &oom_work_item))
+        __atomic_store_n(&oom_scheduled, 0, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,7 +524,7 @@ uint64_t pmm_alloc_page(void) {
             }
         }
         spinlock_release(&pmm_global_lock, flags);
-        pmm_oom_kill();
+        pmm_report_oom(1);
         return 0;
     }
 
@@ -553,7 +557,11 @@ static void remove_from_node_lists(uint64_t first, uint32_t count) {
 }
 
 uint64_t pmm_alloc_pages(uint32_t count) {
-    if (count == 0) return 0;
+    if (!count) return 0;
+    if (count>total_page_count) {
+        pmm_report_oom(count);
+        return 0;
+    }
 
     cpu_flags_t flags;
     spinlock_acquire(&pmm_global_lock, &flags);
@@ -594,7 +602,11 @@ uint64_t pmm_alloc_pages(uint32_t count) {
         }
     }
 
-    if (found < count) { spinlock_release(&pmm_global_lock, flags); return 0; }
+    if (found<count) {
+        spinlock_release(&pmm_global_lock,flags);
+        pmm_report_oom(count);
+        return 0;
+    }
 
     for (uint32_t j = 0; j < count; j++) {
         bitmap_set(first + j);
@@ -875,6 +887,47 @@ static void parse_mb_mmap(uint64_t mb_info) {
     }
 }
 
+/* GRUB/UEFI can place the kernel and boot payload near a firmware
+ * reservation. Early PMM metadata needs a complete RAM extent mapped by
+ * the bootstrap direct map; do not assume the first adjacent pages fit. */
+static uint64_t pmm_find_boot_ram(uint64_t min_addr, uint64_t bytes,
+                                  uint64_t module_start, uint64_t module_end) {
+    const uint64_t bootstrap_end = 1ULL << 30;
+    uint64_t limit = total_memory < bootstrap_end ? total_memory : bootstrap_end;
+    if (!bytes || min_addr >= limit || bytes > limit - min_addr) return 0;
+    if (!boot_info_has_mmap()) {
+        if (module_start && min_addr < module_end && min_addr + bytes > module_start)
+            min_addr = (module_end + PAGE_SIZE - 1) & PAGE_MASK;
+        return min_addr < limit && bytes <= limit - min_addr ? min_addr : 0;
+    }
+    hal_mmap_entry_t map[MAX_MMAP_ENTRIES];
+    int count = hal_get_mmap_entries(map, MAX_MMAP_ENTRIES);
+    uint64_t best = 0;
+    for (int i = 0; i < count; i++) {
+        if (map[i].type != 1 || map[i].end <= min_addr || map[i].start >= limit) continue;
+        uint64_t base = map[i].start > min_addr ? map[i].start : min_addr;
+        uint64_t end = map[i].end < limit ? map[i].end : limit;
+        base = (base + PAGE_SIZE - 1) & PAGE_MASK;
+        while (base < end && bytes <= end - base && (!best || base < best)) {
+            uint64_t next = 0;
+            if (module_start && base < module_end && base + bytes > module_start)
+                next = module_end;
+            for (int j = 0; j < count; j++) {
+                if (map[j].type != 1 && base < map[j].end &&
+                    base + bytes > map[j].start && map[j].end > next)
+                    next = map[j].end;
+            }
+            if (!next) {
+                best = base;
+                break;
+            }
+            if (next >= end) break;
+            base = (next + PAGE_SIZE - 1) & PAGE_MASK;
+        }
+    }
+    return best;
+}
+
 err_t pmm_init(uint64_t mem_size_phys, uint64_t mb_info_phys) {
     spinlock_init(&pmm_global_lock, "pmm_global_lock");
     /* Per-node free lists are zero-initialized by BSS clearing in boot.S. */
@@ -900,16 +953,21 @@ err_t pmm_init(uint64_t mem_size_phys, uint64_t mb_info_phys) {
     /* Boot modules remain resident through the installer. Do not place
      * page ownership metadata over RAM holding a GRUB-supplied payload. */
     extern uint64_t _kernel_end_phys;
-    uint64_t owner_base = ((uint64_t)&_kernel_end_phys + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint64_t owner_preferred = ((uint64_t)&_kernel_end_phys + PAGE_SIZE - 1) & PAGE_MASK;
     uint64_t owner_bytes = total_page_count * sizeof(uint64_t);
     uint64_t owner_pages = (owner_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     uint64_t mod_start = boot_info_module_start(), mod_end = boot_info_module_end();
-    if (mod_start && owner_base < mod_end && owner_base + owner_pages * PAGE_SIZE > mod_start)
-        owner_base = (mod_end + PAGE_SIZE - 1) & PAGE_MASK;
-    uint64_t owner_end = owner_base + owner_pages * PAGE_SIZE;
-    if (owner_end > total_memory ||
-        (boot_info_has_mmap() && !boot_info_range_is_ram(owner_base, owner_end)))
+    uint64_t owner_base = pmm_find_boot_ram(owner_preferred, owner_pages * PAGE_SIZE,
+                                          mod_start, mod_end);
+    if (!owner_base) {
+        kprintf("[PMM] No early RAM extent for %llu owner pages after %llx\n",
+                (unsigned long long)owner_pages, (unsigned long long)owner_preferred);
         return ERR_NOMEM;
+    }
+    uint64_t owner_end = owner_base + owner_pages * PAGE_SIZE;
+    if (owner_base != owner_preferred)
+        kprintf("[PMM] Owner array placed after firmware reservations at %llx\n",
+                (unsigned long long)owner_base);
     kmemset((void*)PHYS_TO_VIRT(owner_base), 0, owner_pages * PAGE_SIZE);
     page_owner = (uint64_t*)(PHYS_TO_VIRT(owner_base));
 

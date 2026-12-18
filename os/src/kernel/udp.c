@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "udp.h"
+#include "epoll.h"
 #include "ipv4.h"
 #include "ipv6.h"
 #include "route.h"
@@ -17,55 +18,68 @@
 
 static uint16_t udp_htons(uint16_t v) { return __builtin_bswap16(v); }
 
-static uint16_t udp_checksum_v4(const void* udp_pkt, uint32_t udp_len,
-                                 ipv4_addr_t src, ipv4_addr_t dst) {
-    uint32_t sum = 0;
-    const uint16_t* p;
-
-    p = (const uint16_t*)src.bytes;
-    for (int i = 0; i < 2; i++) sum += __builtin_bswap16(p[i]);
-    p = (const uint16_t*)dst.bytes;
-    for (int i = 0; i < 2; i++) sum += __builtin_bswap16(p[i]);
-    sum += (uint16_t)17;
-    sum += udp_len;
-
-    p = (const uint16_t*)udp_pkt;
-    for (uint32_t i = 0; i < udp_len / 2; i++) sum += __builtin_bswap16(p[i]);
-    if (udp_len & 1)
-        sum += (uint16_t)((const uint8_t*)udp_pkt)[udp_len - 1] << 8;
-
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return __builtin_bswap16(~sum & 0xFFFF);
+/* Work in network byte order for every word of the pseudo-header and
+ * payload. Only the final scalar is converted for storage in the header. */
+static uint32_t udp_sum_bytes(uint32_t sum, const uint8_t* data, uint32_t len) {
+    while (len >= 2) {
+        sum += ((uint32_t)data[0] << 8) | data[1];
+        data += 2;
+        len -= 2;
+    }
+    if (len) sum += (uint32_t)data[0] << 8;
+    return sum;
 }
 
-static uint16_t udp_checksum_v6(const void* udp_pkt, uint32_t udp_len,
-                                 const uint8_t* src, const uint8_t* dst) {
-    uint32_t sum = 0;
-    const uint16_t* p;
-
-    p = (const uint16_t*)src;
-    for (int i = 0; i < 8; i++) sum += __builtin_bswap16(p[i]);
-    p = (const uint16_t*)dst;
-    for (int i = 0; i < 8; i++) sum += __builtin_bswap16(p[i]);
-    sum += udp_len;
-    sum += (uint16_t)17;
-
-    p = (const uint16_t*)udp_pkt;
-    for (uint32_t i = 0; i < udp_len / 2; i++) sum += __builtin_bswap16(p[i]);
-    if (udp_len & 1)
-        sum += (uint16_t)((const uint8_t*)udp_pkt)[udp_len - 1] << 8;
-
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return __builtin_bswap16(~sum & 0xFFFF);
+static uint16_t udp_finish_checksum(uint32_t sum) {
+    while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
+    return udp_htons((uint16_t)~sum);
 }
 
-int udp_sendto(int af, const void* dst_ip, uint16_t dst_port,
-               uint16_t src_port,
-               const uint8_t* data, uint32_t len) {
+static uint16_t udp_checksum_v4(const void* data, uint32_t len,
+                                ipv4_addr_t src, ipv4_addr_t dst) {
+    uint32_t sum = udp_sum_bytes(len + 17, src.bytes, sizeof src.bytes);
+    sum = udp_sum_bytes(sum, dst.bytes, sizeof dst.bytes);
+    return udp_finish_checksum(udp_sum_bytes(sum, data, len));
+}
+
+static uint16_t udp_checksum_v6(const void* data, uint32_t len,
+                                const uint8_t* src, const uint8_t* dst) {
+    uint32_t sum = udp_sum_bytes((len >> 16) + (len & 0xffffU) + 17, src, 16);
+    sum = udp_sum_bytes(sum, dst, 16);
+    return udp_finish_checksum(udp_sum_bytes(sum, data, len));
+}
+
+#ifdef NET_SELF_TEST
+int udp_test_wire_checksums(void) {
+    /* Independent expected wire values for an odd-length "hello" datagram.
+     * This catches endian mistakes that local send/receive can share. */
+    uint8_t datagram[] = {0x04,0xd2,0x27,0x0f,0,13,0,0,'h','e','l','l','o'};
+    ipv4_addr_t src = {.bytes={192,0,2,1}}, dst = {.bytes={198,51,100,2}};
+    const uint8_t src6[16]={0x20,1,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1};
+    const uint8_t dst6[16]={0x20,1,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,2};
+    if (udp_htons(udp_checksum_v4(datagram,sizeof datagram,src,dst)) != 0xa3e9 ||
+        udp_htons(udp_checksum_v6(datagram,sizeof datagram,src6,dst6)) != 0x34ac) return 0;
+    datagram[6]=0xa3;
+    datagram[7]=0xe9;
+    if (udp_checksum_v4(datagram,sizeof datagram,src,dst)) return 0;
+    datagram[6]=0x34;
+    datagram[7]=0xac;
+    return !udp_checksum_v6(datagram,sizeof datagram,src6,dst6);
+}
+#endif
+
+int udp_sendto(int af,const void* dst_ip,uint16_t dst_port,
+               uint16_t src_port,const uint8_t* data,uint32_t len) {
+    return udp_sendto_from(af,NULL,dst_ip,dst_port,src_port,data,len);
+}
+
+int udp_sendto_from(int af,const uint8_t* source,const void* dst_ip,uint16_t dst_port,
+                    uint16_t src_port,const uint8_t* data,uint32_t len) {
     if (!udp_initialized) return ERR_NOSYS;
 
+    if (len > UDP_DGRAM_MAX_SIZE) return ERR_INVAL;
     uint32_t total = UDP_HDR_LEN + len;
-    uint8_t buf[total];
+    uint8_t buf[UDP_HDR_LEN + UDP_DGRAM_MAX_SIZE];
     udp_hdr_t* hdr = (udp_hdr_t*)buf;
 
     hdr->src_port = udp_htons(src_port);
@@ -77,16 +91,27 @@ int udp_sendto(int af, const void* dst_ip, uint16_t dst_port,
     int e;
     if (af == AF_INET) {
         ipv4_addr_t dst = *(const ipv4_addr_t*)dst_ip;
-        ipv4_addr_t my_ip = ipv4_get_addr();
+        ipv4_addr_t my_ip=ipv4_pick_source(dst);
+        const uint8_t zero[4]={0};
+        if (source && kmemcmp(source,zero,4)) {
+            kmemcpy(my_ip.bytes,source,4);
+            if (!ipv4_is_loopback(my_ip) && !ipv4_addr_equal(my_ip,ipv4_get_addr())) return ERR_INVAL;
+        }
         hdr->checksum = udp_checksum_v4(buf, total, my_ip, dst);
-        e = ipv4_send(dst, 17, buf, total);
+        if (!hdr->checksum) hdr->checksum = 0xffff;
+        e = ipv4_send_from(my_ip,dst,17,buf,total);
     } else {
         uint8_t my_ip[16];
-        ipv6_pick_source((const uint8_t*)dst_ip, my_ip);
+        const uint8_t zero[16]={0};
+        if (source && kmemcmp(source,zero,16)) {
+            if (!ipv6_owns_address(source)) return ERR_INVAL;
+            kmemcpy(my_ip,source,16);
+        }
+        else ipv6_pick_source(dst_ip,my_ip);
         hdr->checksum = udp_checksum_v6(buf, total, my_ip,
                                          (const uint8_t*)dst_ip);
         if (!hdr->checksum) hdr->checksum = 0xffff;
-        e = ipv6_send((const uint8_t*)dst_ip, 17, buf, total);
+        e = ipv6_send_from(my_ip,dst_ip,17,buf,total);
     }
 
     if (e != ERR_OK) return e;
@@ -168,6 +193,28 @@ udp_endpoint_t* udp_find_endpoint(int af, uint16_t port) {
     return NULL;
 }
 
+void udp_endpoint_watch(udp_endpoint_t* ep,const void* owner) {
+    if (!ep) return;
+    cpu_flags_t flags;
+    spinlock_acquire(&udp_lock,&flags);
+    ep->poll_owner=owner;
+    if (ep->q_count) epoll_signal_source(owner);
+    spinlock_release(&udp_lock,flags);
+}
+
+int udp_endpoint_ready(udp_endpoint_t* ep,uint64_t* epoch) {
+    if (!ep) {
+        if (epoch) *epoch=0;
+        return 0;
+    }
+    cpu_flags_t flags;
+    spinlock_acquire(&udp_lock,&flags);
+    int ready=ep->used && ep->q_count>0;
+    if (epoch) *epoch=ep->ready_epoch;
+    spinlock_release(&udp_lock,flags);
+    return ready;
+}
+
 void udp_unbind_endpoint(udp_endpoint_t* ep) {
     if (!ep) return;
     cpu_flags_t flags;
@@ -195,7 +242,10 @@ void udp_endpoint_enqueue(udp_endpoint_t* ep, int af, const void* src_ip,
     kmemcpy(d->data, data, d->len);
 
     ep->q_tail = (ep->q_tail + 1) % UDP_DGRAM_QUEUE_SIZE;
-    ep->q_count++;
+    if (ep->q_count++==0) {
+        if (++ep->ready_epoch==0) ++ep->ready_epoch;
+        epoll_signal_source(ep->poll_owner);
+    }
 }
 
 int udp_endpoint_dequeue(udp_endpoint_t* ep, uint8_t* buf, uint32_t size,
@@ -231,7 +281,11 @@ int udp_endpoint_dequeue(udp_endpoint_t* ep, uint8_t* buf, uint32_t size,
         if (hpet_present) {
             if (hpet_ns() >= hpet_deadline)
                 return ERR_TIMEOUT;
-            thread_yield();
+            /* The early DHCP path still needs polling before the dedicated
+             * NIC worker starts. A yield leaves us runnable, keeping BSP
+             * fully busy even with no packets. Pace polls without delaying
+             * empty/nonblocking receives or changing the deadline clock. */
+            thread_sleep(1);
         } else {
             /* APIC/PIT fallback: decrement timeout in ~10ms steps */
             if (timeout_ms <= 0)
@@ -248,6 +302,9 @@ static void udp_handle_common(int af, const void* src_ip, const void* dst_ip,
                                const uint8_t* data, uint32_t len) {
     if (len < UDP_HDR_LEN) return;
     const udp_hdr_t* hdr = (const udp_hdr_t*)data;
+    uint32_t udp_len = udp_htons(hdr->length);
+    if (udp_len < UDP_HDR_LEN || udp_len > len) return;
+    len = udp_len;
 
     /* Validate checksum:
      * Standard validation: compute checksum over pseudo-header + full UDP segment
@@ -292,6 +349,10 @@ static void udp_handle_common(int af, const void* src_ip, const void* dst_ip,
         if (udp_endpoints[i].used &&
             udp_endpoints[i].af == af &&
             udp_endpoints[i].port == dst_port) {
+            const uint8_t zero[16]={0};
+            unsigned width=af==AF_INET?4:16;
+            if (kmemcmp(udp_endpoints[i].addr,zero,width) &&
+                kmemcmp(udp_endpoints[i].addr,dst_ip,width)) continue;
             udp_endpoint_enqueue(&udp_endpoints[i], af, src_ip,
                                   src_port, payload, payload_len);
             return;

@@ -16,12 +16,13 @@ typedef struct shm_object {
     int       refcount;
     int       deleted;
     int       mapped;
-    uint32_t  owner, mode;
+    uint32_t  owner, group, mode;
     int       sys_id, sys_key;
     spinlock_t lock;
 } shm_object_t;
 
 void   shm_init(void);
+vfs_node_t* shm_create_anonymous(uint64_t size);
 int    sys_shm_open(const char* name, int oflag, int mode);
 int    sys_shm_unlink(const char* name);
 

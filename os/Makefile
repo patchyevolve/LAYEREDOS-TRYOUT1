@@ -49,7 +49,7 @@ ifeq ($(RELEASE),1)
 KERNEL_CFLAGS += -fomit-frame-pointer
 USER_CFLAGS   += -fomit-frame-pointer
 OPT_FLAGS      = -Os -DNDEBUG
-POST_LD        = $(OBJCOPY) --strip-all --discard-all build/kernel.elf build/kernel.elf
+POST_LD        = $(OBJCOPY) --strip-all --discard-all $@ $@
 else
 KERNEL_CFLAGS += -fno-omit-frame-pointer
 USER_CFLAGS   += -fno-omit-frame-pointer
@@ -69,6 +69,7 @@ CFLAGS  += $(shell [ $(ENABLE_PROCESS_TEST) -eq 1 ] && echo "-DPROCESS_SELF_TEST
 CFLAGS  += $(shell [ $(ENABLE_SECURITY_TEST) -eq 1 ] && echo "-DSECURITY_SELF_TEST")
 CFLAGS  += $(shell [ $(ENABLE_LOCKDEP) -eq 1 ] && echo "-DCONFIG_LOCKDEP")
 ASFLAGS = $(CFLAGS)
+DEPFLAGS = -MMD -MP
 LDFLAGS = -nostdlib -z max-page-size=0x1000 -T linker.ld
 
 LIBGCC := $(shell $(CC) -print-libgcc-file-name 2>/dev/null)
@@ -148,36 +149,52 @@ KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
 all: $(KERNEL_ELF) $(LIBC_A) $(LTLSA) $(DYNSO_BINS)
 
+# Make does not otherwise detect switches between release/debug or changes
+# to CONFIG_* flags in the same output directory. Do not stamp the current
+# time: same-mode rebuilds should remain incremental.
+BUILD_CONFIG_FILE := $(BUILD_DIR)/.compile-config
+export OPERTUR_COMPILE_CONFIG = $(BUILD)|$(CC)|$(AS)|$(LD)|$(OBJCOPY)|$(AR)|$(CFLAGS)|$(ASFLAGS)|$(USER_CFLAGS)|$(OPT_FLAGS)|$(LDFLAGS)|$(LIBGCC)
+.PHONY: FORCE_COMPILE_CONFIG
+$(BUILD_CONFIG_FILE): FORCE_COMPILE_CONFIG tools/stamp_compile_config.py
+	@mkdir -p "$(@D)"
+	@python3 tools/stamp_compile_config.py "$@"
+
 # ============================================================
 # Generic pattern rules (applies to kernel AND boot .S / kernel-only .c)
 # ============================================================
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.S
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.S Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
+	$(AS) $(ASFLAGS) $(DEPFLAGS) -c $< -o $@
+
+# Retain these objects beside their generated .d files. Otherwise the
+# next invocation discovers a .d for a Make-deleted intermediate and
+# recompiles an unchanged application once more.
+.SECONDARY: $(patsubst $(SRC_DIR)/boot/%.c,$(BUILD_DIR)/boot/%.o,$(wildcard $(SRC_DIR)/boot/*-c.c))
+.DELETE_ON_ERROR:
 
 # User C programs in src/boot/ use user-space flags (override generic pattern)
-$(BUILD_DIR)/boot/%-c.o: $(SRC_DIR)/boot/%-c.c
+$(BUILD_DIR)/boot/%-c.o: $(SRC_DIR)/boot/%-c.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 # ============================================================
 # libc (user-space library)
 # ============================================================
 
 # Compile libc .c files
-$(BUILD_DIR)/lib/libuser/%.o: $(SRC_DIR)/lib/libuser/%.c
+$(BUILD_DIR)/lib/libuser/%.o: $(SRC_DIR)/lib/libuser/%.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Compile libuser .S files
-$(BUILD_DIR)/lib/libuser/%.o: $(SRC_DIR)/lib/libuser/%.S
+$(BUILD_DIR)/lib/libuser/%.o: $(SRC_DIR)/lib/libuser/%.S Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Archive into libc.a
 $(LIBC_A): $(LIBC_OBJS)
@@ -194,9 +211,9 @@ LTLSSRCS = $(wildcard $(LIBSRC_LIBTLS)/*.c)
 LTLSOBJS = $(patsubst $(LIBSRC_LIBTLS)/%.c, $(BUILD_DIR)/libtls/%.o, $(LTLSSRCS))
 LTLSA    = $(BUILD_DIR)/libuser/libtls.a
 
-$(BUILD_DIR)/libtls/%.o: $(LIBSRC_LIBTLS)/%.c
+$(BUILD_DIR)/libtls/%.o: $(LIBSRC_LIBTLS)/%.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(LTLSA): $(LTLSOBJS)
 	@mkdir -p $(dir $@)
@@ -246,6 +263,18 @@ $(KERNEL_ELF): $(LINK_OBJS) linker.ld
 ROOT_SFS = $(BUILD_DIR)/root.sfs
 
 VERSION_HEADER := $(SRC_DIR)/include/opertur_version.h
+BUILD_ID_HEADER := $(BUILD_DIR)/kernel/opertur_build_id.h
+.PHONY: FORCE_BUILD_ID
+$(BUILD_ID_HEADER): FORCE_BUILD_ID tools/build_identity.py
+	@mkdir -p $(@D)
+	@OPERTUR_SOURCE_REV="$(SOURCE_REV)" python3 tools/build_identity.py $@
+$(BUILD_DIR)/kernel/main.o $(BUILD_DIR)/kernel/shell.o $(BUILD_DIR)/kernel/procfs.o: $(BUILD_ID_HEADER)
+OS_VERIFIER_HEADER := $(BUILD_DIR)/kernel/opertur_os_verifier.h
+$(OS_VERIFIER_HEADER): FORCE_BUILD_ID tools/os_verifier_identity.py
+	@mkdir -p $(@D)
+	@OPERTUR_OS_VERIFIER_HASH="$(OPERTUR_OS_VERIFIER_HASH)" OPERTUR_OS_VERIFIER_ELF="$(OPERTUR_OS_VERIFIER_ELF)" python3 tools/os_verifier_identity.py $@
+$(BUILD_DIR)/kernel/boot_update.o $(BUILD_DIR)/kernel/os_verifier_blob.o: $(OS_VERIFIER_HEADER)
+
 $(addprefix $(BUILD_DIR)/kernel/,main.o shell.o syscall.o procfs.o sysfs.o): $(VERSION_HEADER)
 $(ROOT_SFS): $(SECURE_BOOT_ELFS) tools/mksfs.py tools/version_info.py $(VERSION_HEADER)
 	@echo "[SFS] Building root filesystem image..."
@@ -359,9 +388,9 @@ SO_CFLAGS = $(USER_CFLAGS)
 # ld.so — compiled with -fPIE so internal refs are RIP-relative
 LDSO_CFLAGS = $(SO_CFLAGS) -fPIE -fvisibility=hidden -fno-stack-protector
 
-$(BUILD_DIR)/lib/ldso/ldso.o: $(SRC_DIR)/lib/ldso/ldso.c
+$(BUILD_DIR)/lib/ldso/ldso.o: $(SRC_DIR)/lib/ldso/ldso.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(LDSO_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(LDSO_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Link as ET_DYN (position-independent executable) with vaddr=0
 $(BUILD_DIR)/ld.so: $(BUILD_DIR)/lib/ldso/ldso.o
@@ -369,9 +398,9 @@ $(BUILD_DIR)/ld.so: $(BUILD_DIR)/lib/ldso/ldso.o
 	$(LD) -nostdlib -pie --no-dynamic-linker -z max-page-size=0x1000 -o $@ $<
 
 # libdyn.so — test shared library (export all symbols)
-$(BUILD_DIR)/lib/ldso/libdyn.o: $(SRC_DIR)/lib/ldso/libdyn.c
+$(BUILD_DIR)/lib/ldso/libdyn.o: $(SRC_DIR)/lib/ldso/libdyn.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(SO_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -fno-stack-protector -c $< -o $@
+	$(CC) $(SO_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) -fno-stack-protector $(DEPFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/lib/ldso/libdyn.so: $(BUILD_DIR)/lib/ldso/libdyn.o
 	$(LD) -nostdlib -shared -z max-page-size=0x1000 -o $@ $<
@@ -381,9 +410,9 @@ $(BUILD_DIR)/libdyn.so: $(BUILD_DIR)/lib/ldso/libdyn.so
 	cp $< $@
 
 # hello-dyn.elf — dynamically-linked test program with PT_INTERP
-$(BUILD_DIR)/boot/hello-dyn.o: $(SRC_DIR)/boot/hello-dyn.c
+$(BUILD_DIR)/boot/hello-dyn.o: $(SRC_DIR)/boot/hello-dyn.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) -O2 -g -c $< -o $@
+	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/hello-dyn.elf: $(BUILD_DIR)/boot/hello-dyn.o $(BUILD_DIR)/libdyn.so $(LIBC_A)
 	@mkdir -p $(dir $@)
@@ -495,11 +524,11 @@ test-security:
 
 .PHONY: rootfs iso iso-bios iso-diag
 
-$(BUILD_DIR)/kernel/diagnostic_console.o: $(SRC_DIR)/kernel/diagnostic_font.inc
+$(BUILD_DIR)/kernel/diagnostic_console.o: $(SRC_DIR)/kernel/diagnostic_font.inc $(BUILD_CONFIG_FILE)
 
-$(BUILD_DIR)/diag/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S
+$(BUILD_DIR)/diag/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S $(BUILD_CONFIG_FILE)
 	@mkdir -p $(@D)
-	$(AS) $(ASFLAGS) -DOPERTUR_DIAG_BOOT -c $< -o $@
+	$(AS) $(ASFLAGS) -DOPERTUR_DIAG_BOOT $(DEPFLAGS) -c $< -o $@
 
 DIAG_LINK_OBJS = $(filter-out $(BUILD_DIR)/boot/multiboot_head.o,$(LINK_OBJS)) $(BUILD_DIR)/diag/multiboot_head.o
 
@@ -510,9 +539,9 @@ iso-diag: $(BUILD_DIR)/kernel-diag.elf
 	python3 tools/mk_diag_iso.py $< opertur-uefi-diag.iso boot/grub-diag.cfg
 rootfs: $(ROOT_SFS)
 
-$(BUILD_DIR)/uefi/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S
+$(BUILD_DIR)/uefi/multiboot_head.o: $(SRC_DIR)/boot/multiboot_head.S $(BUILD_CONFIG_FILE)
 	@mkdir -p $(@D)
-	$(AS) $(ASFLAGS) -DOPERTUR_UEFI_FB -c $< -o $@
+	$(AS) $(ASFLAGS) -DOPERTUR_UEFI_FB $(DEPFLAGS) -c $< -o $@
 
 UEFI_LINK_OBJS = $(filter-out $(BUILD_DIR)/boot/multiboot_head.o,$(LINK_OBJS)) $(BUILD_DIR)/uefi/multiboot_head.o
 
@@ -552,3 +581,14 @@ $(BUILD_DIR)/opertur-diag-unsigned.efi: $(BUILD_DIR)/kernel-diag.elf $(SRC_DIR)/
 iso-diag-secure: $(BUILD_DIR)/opertur-diag-unsigned.efi
 	@test -n "$(SIGN_CERT)" && test -n "$(SIGN_KEY)" || { echo "Set SIGN_CERT and SIGN_KEY to the owner-controlled PEM signing credentials"; exit 1; }
 	python3 tools/mk_secure_diag_iso.py $< opertur-uefi-diag-secure.iso --certificate "$(SIGN_CERT)" --key "$(SIGN_KEY)"
+
+.PHONY: iso-install-secure
+iso-install-secure: $(BUILD_DIR)/kernel-uefi.elf $(ROOT_SFS)
+	@test -n "$(SIGN_CERT)" && test -n "$(SIGN_KEY)" || { echo "Set SIGN_CERT and SIGN_KEY to the owner-controlled PEM signing credentials"; exit 1; }
+	python3 -B tools/mk_secure_install_iso.py --kernel "$<" --rootfs "$(ROOT_SFS)" \
+		--output opertur-uefi-install-secure.iso --cert "$(SIGN_CERT)" --key "$(SIGN_KEY)" \
+		--cc "$(EFI_CC)" --ld "$(LD)"
+
+# Follow included headers, including generated kernel headers. Keep this
+# below the default goal so an included compile rule cannot replace it.
+-include $(wildcard $(BUILD_DIR)/*.d $(BUILD_DIR)/*/*.d $(BUILD_DIR)/*/*/*.d)

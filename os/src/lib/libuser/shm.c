@@ -13,6 +13,6 @@ void* shmat(int id, const void* address, int flags) {
     return (void*)result(__syscall3(SYS_SHMAT, id, (long)address, flags));
 }
 int shmdt(const void* address) { return (int)result(__syscall1(SYS_SHMDT, (long)address)); }
-int shmctl(int id, int command, struct shmid_ds* info) {
+int shmctl(int id,int command,void* info) {
     return (int)result(__syscall3(SYS_SHMCTL, id, command, (long)info));
 }

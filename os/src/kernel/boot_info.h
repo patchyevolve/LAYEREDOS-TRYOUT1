@@ -3,10 +3,11 @@
 
 #include "types.h"
 #include "hal.h"
+#include "boot_limits.h"
 
 #define MULTIBOOT2_MAGIC 0x36D76289UL
 #define NATIVE_EFI_DIAG_MAGIC 0x3653424FUL
-#define BOOT_IDENTITY_LIMIT (1024ULL * 1024 * 1024)
+#define BOOT_IDENTITY_LIMIT OPERTUR_BOOT_DIRECT_LIMIT
 
 enum boot_mode {
     BOOT_NORMAL,
@@ -31,6 +32,7 @@ err_t boot_info_parse(uint64_t address);
 int boot_info_has_mmap(void);
 int boot_info_is_efi(void);
 int boot_info_native_secure(void);
+int boot_info_update_trial(void);
 const void* boot_info_acpi_rsdp(void);
 int boot_info_mmap(hal_mmap_entry_t* out, int max);
 int boot_info_range_is_ram(uint64_t start, uint64_t end);

@@ -157,7 +157,7 @@
 |-------|-|
 | **imports** | sched.h, process.h, kmalloc.h, sync.h |
 | **exports** | `net_ns_alloc()`, `net_ns_release()`, `net_ns_copy()`, `net_ns_init()`, `init_net_ns` |
-| **locks (defined)** | none (initializes `sockets_lock`, `tcp_lock`, `udp_lock`, `arp_lock`, `ndp_lock`, `route_lock`, `igmp_lock` via spinlock_init in net_ns_t) |
+| **locks (defined)** | none (initializes `tcp_lock`, `udp_lock`, `arp_lock`, `ndp_lock`, `route_lock`, `igmp_lock` via spinlock_init in net_ns_t) |
 | **shared** | `init_net_ns` — the default namespace (global) |
 | **inits after** | kmalloc_init, sched_init |
 | **notes** | Every per-namespace lock (tcp_lock, udp_lock, etc.) is a field of `net_ns_t`. Macros like `get_current_ns()->tcp_lock` expand to namespace-specific instances. Dynamic namespaces allocate arrays on heap; init_net_ns uses static globals. |
@@ -169,12 +169,12 @@
 | Field | |
 |-------|-|
 | **imports** | tcp.h, udp.h, ipv4.h, ipv6.h, igmp.h, unix.h, process.h, sched.h, kmalloc.h, net_ns.h |
-| **exports** | `sock_socket()`, `sock_bind()`, `sock_connect()`, `sock_listen()`, `sock_accept()`, `sock_send()`, `sock_recv()`, `sock_sendto()`, `sock_recvfrom()`, `sock_setsockopt()`, `sock_getsockopt()`, `sock_getsockname()`, `sock_getpeername()`, `sock_poll()`, `sock_close()`, `socket_alloc()`, `socket_release()`, `sock_register()`, `sock_unregister()`, `sock_lookup()`, `net_init()` |
-| **locks (defined)** | uses `sockets_lock` from current namespace (net_ns_t field) |
-| **order** | `sockets_lock` → tcp/udp ops (which may acquire per-protocol locks). `sockets_lock` → `unix_named_lock` (via AF_UNIX bind). |
-| **shared** | per-namespace: `net_sockets[32]`, `sockets_lock`, `socket_count` |
+| **exports** | `sock_socket()`, `sock_bind()`, `sock_connect()`, `sock_listen()`, `sock_accept()`, `sock_send()`, `sock_recv()`, `sock_sendto()`, `sock_recvfrom()`, `sock_setsockopt()`, `sock_getsockopt()`, `sock_getsockname()`, `sock_getpeername()`, `sock_poll()`, `socket_alloc()`, `socket_release()`, `sock_register()`, `sock_unregister()`, `sock_lookup_hold()`, `net_init()` |
+| **locks (defined)** | uses `vfs_global_lock` only for process descriptor lookup and publication |
+| **order** | Take a vnode reference under `vfs_global_lock`, then release it before any protocol callback or sleep. Named Unix enqueue locks name registry before listener queue; last descriptor releases the vnode outside VFS lock. |
+| **shared** | per-process VFS fd slots and reference-counted socket vnodes |
 | **inits after** | tcp_init, udp_init, route_init, arp_init, ndp_init, unix_init |
-| **notes** | `sock_close()` calls `sock_unregister(s->fd)` before `socket_release()` to prevent dangling pointer in fd table. `af_to_user()` translates kernel AF values (4,6) to POSIX values (2,10). |
+| **notes** | `sock_register()` transfers the allocation reference on success. Fork and dup inherit the vnode; ordinary descriptor close and exit release it. A transient I/O reference keeps the object alive. Reads and writes update the offset only if the open cookie still matches. |
 
 ---
 
@@ -407,6 +407,7 @@ cache_lock (alone)
 process_lock (alone)
 sched_queue_lock (alone after ABBA fix — never → join_queue.lock)
 all_threads_lock → sched_queue_lock
+work_queue.lock → condition wait registration (never execute callbacks under the queue lock)
 
 rcu_lock (alone)
 eventbus_lock (alone)

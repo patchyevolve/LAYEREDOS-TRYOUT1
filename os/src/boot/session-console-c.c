@@ -74,7 +74,7 @@ static void run(char **args) {
 
 int main(void) {
     if (signal(SIGINT, SIG_IGN) == SIG_ERR || setpgid(0, 0) || console_claim()) return 1;
-    puts("OPERtur native console (exit returns to recovery)");
+    puts("OPERtur native console (type recovery for the kernel shell)");
     char line[LINE], *args[ARGS + 1];
     for (;;) {
         if (write(1, "USER> ", 6) != 6) return 1;
@@ -86,15 +86,18 @@ int main(void) {
         int argc = split(line, args);
         if (argc < 0) { puts("too many arguments"); continue; }
         if (!argc) continue;
-        if (!strcmp(args[0], "exit")) return 0;
+        if (argc == 1 && (!strcmp(args[0], "exit") || !strcmp(args[0], "recovery"))) return 0;
         if (argc == 1 && (!strcmp(args[0], "poweroff") || !strcmp(args[0], "reboot"))) {
             int op = !strcmp(args[0], "reboot") ? OP_POWER_CONSOLE_REBOOT : OP_POWER_CONSOLE_OFF;
             if (__syscall1(SYS_INIT_POWER, op) == 0) return 0; /* Release the TTY and let PID 1 reap us. */
             puts("power request refused; use recovery shell");
             continue;
         }
-        if (!strcmp(args[0], "help")) puts("help version pwd cd echo cat run exit poweroff reboot");
-        else if (!strcmp(args[0], "version")) puts("OPERtur userspace console");
+        if (!strcmp(args[0], "help")) puts("help version pwd cd echo cat logread run recovery exit poweroff reboot");
+        else if (!strcmp(args[0], "version")) {
+            puts("OPERtur userspace console");
+            show("/proc/version");
+        }
         else if (!strcmp(args[0], "pwd") && argc == 1) {
             char cwd[LINE];
             if (!getcwd(cwd, sizeof cwd)) puts("pwd: failed");
@@ -108,6 +111,9 @@ int main(void) {
             puts("");
         }
         else if (!strcmp(args[0], "cat") && argc == 2) show(args[1]);
+        else if (!strcmp(args[0], "logread") && argc == 1) show("/services.log");
+        else if (!strcmp(args[0], "logread") && argc == 2 && !strcmp(args[1], "previous"))
+            show("/services.log.1");
         else if (!strcmp(args[0], "run") && argc >= 2) run(args + 1);
         else puts("unknown command or arguments (try help)");
     }

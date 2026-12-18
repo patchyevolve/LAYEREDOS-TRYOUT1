@@ -15,9 +15,10 @@
 #define INT_MAX   2147483647
 #define UINT_MAX  4294967295U
 
-#define LONG_MIN  (-2147483647L - 1L)
-#define LONG_MAX  2147483647L
-#define ULONG_MAX 4294967295UL
+/* Use the compiler ABI; long is 64-bit in OPERtur's x86-64 userland. */
+#define LONG_MAX  __LONG_MAX__
+#define LONG_MIN  (-LONG_MAX - 1L)
+#define ULONG_MAX (2UL * (unsigned long)LONG_MAX + 1UL)
 
 #define LLONG_MIN (-9223372036854775807LL - 1LL)
 #define LLONG_MAX 9223372036854775807LL

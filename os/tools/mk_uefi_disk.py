@@ -27,11 +27,11 @@ menuentry "Boot installed OPERtur" {
 """
 
 
-def build_uefi_disk(kernel, rootfs, disk, efi_modules):
+def build_uefi_disk(kernel, rootfs, disk, efi_modules, *, signed_efi=None, slot_payload=None):
     standalone = shutil.which("grub2-mkstandalone") or shutil.which("grub-mkstandalone")
     tools = (standalone, shutil.which("mkfs.fat"), shutil.which("mmd"),
              shutil.which("mcopy"), shutil.which("sfdisk"))
-    if not all(tools):
+    if not all(tools[1:]) or (signed_efi is None and not standalone):
         raise ValueError("UEFI install needs grub-mkstandalone, dosfstools, mtools and sfdisk")
     standalone, mkfat, mmd, mcopy, sfdisk = tools
     sfs_bytes = rootfs.stat().st_size
@@ -43,17 +43,22 @@ def build_uefi_disk(kernel, rootfs, disk, efi_modules):
         config = scratch / "grub.cfg"
         config.write_text(EFI_CONFIG)
         fallback = scratch / "BOOTX64.EFI"
-        subprocess.run([
-            standalone, "-d", str(efi_modules), "-O", "x86_64-efi",
-            "--install-modules=boot fat memdisk tar multiboot2 normal part_gpt echo all_video",
-            "--modules=boot fat memdisk tar multiboot2 normal part_gpt echo all_video",
-            "-o", str(fallback), f"boot/grub/grub.cfg={config}", f"boot/kernel.elf={kernel.resolve()}",
-        ], check=True)
+        if signed_efi is not None:
+            shutil.copyfile(signed_efi, fallback)
+        else:
+            subprocess.run([
+                standalone, "-d", str(efi_modules), "-O", "x86_64-efi",
+                "--install-modules=boot fat memdisk tar multiboot2 normal part_gpt echo all_video",
+                "--modules=boot fat memdisk tar multiboot2 normal part_gpt echo all_video",
+                "-o", str(fallback), f"boot/grub/grub.cfg={config}", f"boot/kernel.elf={kernel.resolve()}",
+            ], check=True)
 
         esp = scratch / "esp.fat"
+        esp_fat_bytes = 6 * 1024 * 1024 if slot_payload else ESP_SECTORS * SECTOR
         with esp.open("wb") as f:
-            f.truncate(ESP_SECTORS * SECTOR)
-        subprocess.run([mkfat, "-F", "32", "-n", "OPERTUR_EFI", str(esp)], check=True)
+            f.truncate(esp_fat_bytes)
+        fat_flags = ["-F", "16", "-s", "1"] if slot_payload else ["-F", "32"]
+        subprocess.run([mkfat, *fat_flags, "-n", "OPERTUR_EFI", str(esp)], check=True)
         subprocess.run([mmd, "-i", str(esp), "::/EFI", "::/EFI/BOOT"], check=True)
         subprocess.run([mcopy, "-i", str(esp), str(fallback), "::/EFI/BOOT/BOOTX64.EFI"], check=True)
 
@@ -69,4 +74,7 @@ def build_uefi_disk(kernel, rootfs, disk, efi_modules):
                 f.seek(start * SECTOR, os.SEEK_SET)
                 with image.open("rb") as source:
                     shutil.copyfileobj(source, f)
+        if slot_payload:
+            from os_update import initialize
+            initialize(disk, slot_payload)
         subprocess.run([sfdisk, "--verify", str(disk)], check=True)

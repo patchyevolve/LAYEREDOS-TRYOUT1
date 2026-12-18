@@ -29,7 +29,7 @@ int main(int argc, char **argv, char **env) {
     const char *role = NULL;
     for (int i = 0; env && env[i]; ++i)
         if (!strncmp(env[i], "ROLE=", 5)) role = env[i] + 5;
-    if (!role || argc != 2 ||
+    if (!role || (argc != 2 && argc != 3) ||
         (strcmp(role, "alpha") && strcmp(role, "beta") &&
          strcmp(role, "gamma") && strcmp(role, "independent"))) return 2;
     if (signal(SIGTERM, stop) == SIG_ERR || append("start", role)) return 3;
@@ -50,7 +50,15 @@ int main(int argc, char **argv, char **env) {
         int fd = open(argv[1], O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0 || close(fd) || append("ready", role)) return 5;
     }
+    if (argc == 3) {
+        static const unsigned char line[512] = "WATCHDOG FIXTURE: one full read then silence";
+        if (!provider || write(1, line, sizeof line) != sizeof line) return 9;
+    }
     while (!stopping) {
+        if (argc == 3 && !present("/tmp/deps.hang")) {
+            int fd = open(argv[2], O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd >= 0 ? close(fd) : errno != EEXIST) return 10;
+        }
         if (provider && present("/tmp/deps.fail")) {
             if (unlink("/tmp/deps.fail") || append("fail", role)) return 6;
             return 42;

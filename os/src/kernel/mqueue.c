@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "mqueue.h"
+#include "epoll.h"
 #include "fcntl.h"
 #include "hal.h"
 #include "kmalloc.h"
@@ -12,10 +13,13 @@
 #define MQ_COUNT 16
 #define MQ_NAME 32
 #define ABI_SIGUSR1 17
+#define MQ_PRIORITIES 32
+#define MQ_DEFAULT_MSG_SIZE 256U
 
 struct message {
-    unsigned len, priority;
-    uint8_t data[OP_MQ_MSG_MAX];
+    struct message* next;
+    unsigned len,priority;
+    uint8_t data[];
 };
 struct msg_queue {
     char name[MQ_NAME + 1];
@@ -24,11 +28,14 @@ struct msg_queue {
     unsigned waiting_readers;
     uint64_t notify_pid;
     struct mq_open_desc* notify_desc;
-    struct message msg[OP_MQ_DEPTH_MAX];
+    struct message* head[MQ_PRIORITIES];
+    struct message* tail[MQ_PRIORITIES];
+    uint32_t ready_priorities;
+    unsigned read_key,write_key;
 };
 struct mq_open_desc {
     struct msg_queue* queue;
-    int nonblock;
+    int nonblock,access;
 };
 static struct msg_queue queues[MQ_COUNT];
 static spinlock_t mq_lock;
@@ -51,6 +58,31 @@ static struct msg_queue* lookup(const char* name) {
     return NULL;
 }
 
+/* Neither open descriptions nor a namespace name may disappear while a
+ * waiter pins the queue. Detached messages are freed outside the lock. */
+static struct message* retire_locked(struct msg_queue* q) {
+    if (q->linked || q->refs) return NULL;
+    struct message* list=NULL;
+    for (unsigned p=0;p<MQ_PRIORITIES;p++) {
+        if (q->head[p]) {
+            q->tail[p]->next=list;
+            list=q->head[p];
+        }
+        q->head[p]=q->tail[p]=NULL;
+    }
+    q->count=0;
+    q->ready_priorities=0;
+    return list;
+}
+
+static void release_messages(struct message* m) {
+    while (m) {
+        struct message* next=m->next;
+        kfree(m);
+        m=next;
+    }
+}
+
 static void queue_release(void* ptr) {
     struct mq_open_desc* desc = ptr;
     struct msg_queue* q = desc->queue;
@@ -58,7 +90,9 @@ static void queue_release(void* ptr) {
     spinlock_acquire(&mq_lock, &flags);
     if (q->notify_desc == desc) { q->notify_pid = 0; q->notify_desc = NULL; }
     --q->refs;
-    spinlock_release(&mq_lock, flags);
+    struct message* retired=retire_locked(q);
+    spinlock_release(&mq_lock,flags);
+    release_messages(retired);
     kfree(desc);
 }
 
@@ -67,12 +101,18 @@ static int mq_poll(vfs_node_t* node, int events, int* revents) {
     struct msg_queue* q = desc->queue;
     cpu_flags_t flags;
     spinlock_acquire(&mq_lock, &flags);
-    *revents = ((q->count ? POLLIN : 0) | (q->count < q->depth ? POLLOUT : 0)) & events;
+    int ready=(desc->access!=O_WRONLY && q->count?POLLIN:0)|
+              (desc->access!=O_RDONLY && q->count<q->depth?POLLOUT:0);
+    *revents=ready&events;
     spinlock_release(&mq_lock, flags);
     return 0;
 }
 
-static vfs_file_ops_t queue_ops = {.poll = mq_poll};
+static const void* queue_poll_source(vfs_node_t* node) {
+    const struct mq_open_desc* desc=node->private_data;
+    return desc->queue;
+}
+static vfs_file_ops_t queue_ops={.poll=mq_poll,.poll_identity=queue_poll_source};
 static vfs_fs_t queue_fs = {.name = "mqueue", .ops = &queue_ops};
 
 static int add_descriptor(vfs_node_t* node, int mode) {
@@ -131,7 +171,8 @@ int kernel_mq_open(const char* name, int flags, uint32_t mode, const mq_params_t
                     q->owner = self->euid;
                     q->mode = mode & 0600;
                     q->depth = attr ? (unsigned)attr->maxmsg : 8;
-                    q->msg_size = attr ? (unsigned)attr->msgsize : OP_MQ_MSG_MAX;
+                    q->msg_size=attr?(unsigned)attr->msgsize:MQ_DEFAULT_MSG_SIZE;
+                    q->ready_priorities=0;
                     kstrncpy(q->name, name, MQ_NAME);
                     q->name[MQ_NAME] = 0;
                     created = 1;
@@ -148,7 +189,8 @@ int kernel_mq_open(const char* name, int flags, uint32_t mode, const mq_params_t
     }
     if (q) {
         desc->queue = q;
-        desc->nonblock = !!(flags & O_NONBLOCK);
+        desc->nonblock=!!(flags&O_NONBLOCK);
+        desc->access=access;
         node->private_data = desc;
         q->refs++;
         result = add_descriptor(node, access);
@@ -170,8 +212,13 @@ int kernel_mq_unlink(const char* name) {
     spinlock_acquire(&mq_lock, &flags);
     struct msg_queue* q = lookup(name);
     int ret = !q ? ERR_NOENT : self->euid && self->euid != q->owner ? ERR_PERM : 0;
-    if (ret == 0) q->linked = 0;
-    spinlock_release(&mq_lock, flags);
+    struct message* retired=NULL;
+    if (!ret) {
+        q->linked=0;
+        retired=retire_locked(q);
+    }
+    spinlock_release(&mq_lock,flags);
+    release_messages(retired);
     return ret;
 }
 
@@ -188,93 +235,137 @@ static vfs_node_t* pin_queue(int fd, int write) {
     return node;
 }
 
-static int wait_retry(int nonblock, uint64_t start, uint64_t wait_ms) {
-    if (nonblock) return ERR_AGAIN;
-    process_t* self = current_thread ? current_thread->proc : NULL;
-    if (self && (__atomic_load_n(&self->pending_signals, __ATOMIC_RELAXED) &
-                 ~__atomic_load_n(&self->blocked_signals, __ATOMIC_RELAXED))) return ERR_INTR;
-    if (wait_ms != (uint64_t)-1 && hal_timer_get_ns() - start >= wait_ms * 1000000ULL)
-        return ERR_TIMEOUT;
-    /* No held table or queue lock while allowing the peer to make progress. */
-    thread_sleep(5);
-    return 0;
-}
-
-int kernel_mq_send(int fd, const void* data, unsigned length, unsigned priority,
-                   uint64_t wait_ms) {
-    if (priority > 31) return ERR_INVAL;
-    vfs_node_t* node = pin_queue(fd, 1);
-    if (!node) return ERR_BADFD;
-    struct mq_open_desc* desc = node->private_data;
-    struct msg_queue* q = desc->queue;
-    uint64_t start = hal_timer_get_ns();
-    int ret;
-    uint64_t notify = 0;
-    for (;;) {
-        cpu_flags_t flags;
-        spinlock_acquire(&mq_lock, &flags);
-        int nonblock = desc->nonblock;
-        if (length > q->msg_size) ret = ERR_INVAL;
-        else if (q->count == q->depth) ret = ERR_AGAIN;
-        else {
-            if (!q->count && !q->waiting_readers && q->notify_pid) {
-                notify = q->notify_pid;
-                q->notify_pid = 0;
-                q->notify_desc = NULL;
-            }
-            struct message* m = &q->msg[q->count++];
-            m->len = length;
-            m->priority = priority;
-            kmemcpy(m->data, data, length);
-            ret = 0;
-        }
-        spinlock_release(&mq_lock, flags);
-        if (ret != ERR_AGAIN || (ret = wait_retry(nonblock, start, wait_ms))) break;
+/* Peers wake this exact wait site after releasing mq_lock. A bounded
+ * signal check also covers processes without a signal-interruptible wait. */
+static int wait_queue_locked(const struct mq_open_desc* desc,const void* key,
+                             uint64_t start,uint64_t wait_ms,cpu_flags_t flags) {
+    if (desc->nonblock) { spinlock_release(&mq_lock,flags); return ERR_AGAIN; }
+    process_t* self=current_thread?current_thread->proc:NULL;
+    if (self && (__atomic_load_n(&self->pending_signals,__ATOMIC_RELAXED) &
+                 ~__atomic_load_n(&self->blocked_signals,__ATOMIC_RELAXED))) {
+        spinlock_release(&mq_lock,flags);
+        return ERR_INTR;
     }
-    if (notify) signal_send(notify, SIGUSR1);
-    vfs_put_node(node);
-    return ret;
+    uint64_t now=hal_timer_get_ns(),deadline=now+20000000ULL;
+    int final_deadline=0;
+    if (wait_ms!=(uint64_t)-1) {
+        uint64_t end=start+wait_ms*1000000ULL;
+        if (sched_deadline_reached(now,end)) {
+            spinlock_release(&mq_lock,flags);
+            return ERR_TIMEOUT;
+        }
+        if (sched_deadline_reached(deadline,end)) {
+            deadline=end;
+            final_deadline=1;
+        }
+    }
+    int ret=sched_block_until_unlock(key,deadline,&mq_lock,flags);
+    /* A late peer cannot convert the expiry of a real deadline into
+     * success. Only the periodic signal-liveness check may retry. */
+    return ret==ERR_TIMEOUT&&!final_deadline?0:ret;
 }
 
-int kernel_mq_receive(int fd, void* data, unsigned size, unsigned* priority,
-                      uint64_t wait_ms) {
-    vfs_node_t* node = pin_queue(fd, 0);
+int kernel_mq_send(int fd,const void* data,unsigned length,unsigned priority,uint64_t wait_ms) {
+    if (priority>=MQ_PRIORITIES || length>OP_MQ_MSG_MAX) return ERR_INVAL;
+    vfs_node_t* node=pin_queue(fd,1);
     if (!node) return ERR_BADFD;
-    struct mq_open_desc* desc = node->private_data;
-    struct msg_queue* q = desc->queue;
-    uint64_t start = hal_timer_get_ns();
-    int ret, waiting = 0;
+    struct mq_open_desc* desc=node->private_data;
+    struct msg_queue* q=desc->queue;
+    struct message* pending=NULL;
+    uint64_t start=hal_timer_get_ns(),notify=0;
+    int result=0;
     for (;;) {
         cpu_flags_t flags;
-        spinlock_acquire(&mq_lock, &flags);
-        int nonblock = desc->nonblock;
-        if (size < q->msg_size) ret = ERR_INVAL;
-        else if (!q->count) ret = ERR_AGAIN;
-        else {
-            unsigned best = 0;
-            for (unsigned i = 1; i < q->count; ++i)
-                if (q->msg[i].priority > q->msg[best].priority) best = i;
-            struct message* m = &q->msg[best];
-            ret = (int)m->len;
-            *priority = m->priority;
-            kmemcpy(data, m->data, m->len);
-            for (unsigned i = best + 1; i < q->count; ++i)
-                kmemcpy(&q->msg[i - 1], &q->msg[i], sizeof q->msg[i]);
-            --q->count;
+        spinlock_acquire(&mq_lock,&flags);
+        if (length>q->msg_size) {
+            spinlock_release(&mq_lock,flags);
+            result=ERR_INVAL;
+            break;
         }
-        if (ret == ERR_AGAIN && !nonblock && !waiting) { ++q->waiting_readers; waiting = 1; }
-        if (ret != ERR_AGAIN && waiting) { --q->waiting_readers; waiting = 0; }
-        spinlock_release(&mq_lock, flags);
-        if (ret != ERR_AGAIN || (ret = wait_retry(nonblock, start, wait_ms))) break;
+        if (q->count==q->depth) {
+            result=wait_queue_locked(desc,&q->write_key,start,wait_ms,flags);
+            if (result) break;
+            continue;
+        }
+        if (!pending) {
+            spinlock_release(&mq_lock,flags);
+            pending=kmalloc(sizeof *pending+length);
+            if (!pending) { result=ERR_NOMEM; break; }
+            pending->next=NULL;
+            pending->len=length;
+            pending->priority=priority;
+            if (length) kmemcpy(pending->data,data,length);
+            continue;
+        }
+        if (!q->count && !q->waiting_readers && q->notify_pid) {
+            notify=q->notify_pid;
+            q->notify_pid=0;
+            q->notify_desc=NULL;
+        }
+        if (q->tail[priority]) q->tail[priority]->next=pending;
+        else q->head[priority]=pending;
+        q->tail[priority]=pending;
+        q->ready_priorities|=1U<<priority;
+        q->count++;
+        pending=NULL;
+        spinlock_release(&mq_lock,flags);
+        epoll_signal_source(q);
+        sched_wake_timed(&q->read_key);
+        break;
+    }
+    if (pending) kfree(pending);
+    if (notify) signal_send(notify,SIGUSR1);
+    vfs_put_node(node);
+    return result;
+}
+
+int kernel_mq_receive(int fd,void* data,unsigned size,unsigned* priority,uint64_t wait_ms) {
+    vfs_node_t* node=pin_queue(fd,0);
+    if (!node) return ERR_BADFD;
+    struct mq_open_desc* desc=node->private_data;
+    struct msg_queue* q=desc->queue;
+    uint64_t start=hal_timer_get_ns();
+    int result=0,waiting=0;
+    for (;;) {
+        cpu_flags_t flags;
+        spinlock_acquire(&mq_lock,&flags);
+        if (size<q->msg_size) {
+            spinlock_release(&mq_lock,flags);
+            result=ERR_INVAL;
+            break;
+        }
+        if (!q->count) {
+            if (!waiting && !desc->nonblock) { ++q->waiting_readers; waiting=1; }
+            result=wait_queue_locked(desc,&q->read_key,start,wait_ms,flags);
+            if (result) break;
+            continue;
+        }
+        if (waiting) { --q->waiting_readers; waiting=0; }
+        unsigned best=31U-__builtin_clz(q->ready_priorities);
+        struct message* m=q->head[best];
+        q->head[best]=m->next;
+        if (!q->head[best]) {
+            q->tail[best]=NULL;
+            q->ready_priorities&=~(1U<<best);
+        }
+        q->count--;
+        spinlock_release(&mq_lock,flags);
+        epoll_signal_source(q);
+        sched_wake_timed(&q->write_key);
+        result=(int)m->len;
+        *priority=m->priority;
+        if (m->len) kmemcpy(data,m->data,m->len);
+        kfree(m);
+        break;
     }
     if (waiting) {
         cpu_flags_t flags;
-        spinlock_acquire(&mq_lock, &flags);
+        spinlock_acquire(&mq_lock,&flags);
         --q->waiting_readers;
-        spinlock_release(&mq_lock, flags);
+        spinlock_release(&mq_lock,flags);
     }
     vfs_put_node(node);
-    return ret;
+    return result;
 }
 
 int kernel_mq_attr(int fd, const mq_params_t* change, mq_params_t* old) {
@@ -286,8 +377,13 @@ int kernel_mq_attr(int fd, const mq_params_t* change, mq_params_t* old) {
     cpu_flags_t flags;
     spinlock_acquire(&mq_lock, &flags);
     *old = (mq_params_t){desc->nonblock ? O_NONBLOCK : 0, q->depth, q->msg_size, q->count};
-    if (change) desc->nonblock = !!(change->flags & O_NONBLOCK);
-    spinlock_release(&mq_lock, flags);
+    int changed=change && desc->nonblock!=!!(change->flags&O_NONBLOCK);
+    if (change) desc->nonblock=!!(change->flags&O_NONBLOCK);
+    spinlock_release(&mq_lock,flags);
+    if (changed) {
+        sched_wake_timed(&q->read_key);
+        sched_wake_timed(&q->write_key);
+    }
     vfs_put_node(node);
     return 0;
 }

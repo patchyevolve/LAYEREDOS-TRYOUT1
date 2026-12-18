@@ -1,15 +1,18 @@
+#include "opertur_build_id.h"
 #include "opertur_version.h"
 #include "kernel.h"
 #include "boot_info.h"
 #include "diagnostic_console.h"
 #include "kmsg.h"
 #include "install.h"
+#include "boot_update.h"
 #include "hal.h"
 #include "pmm.h"
 #include "vmm.h"
 #include "sched.h"
 #include "shell.h"
 #include "eventbus.h"
+#include "usb_presence.h"
 #include "watchdog.h"
 #include "rcu.h"
 #include "lockdep.h"
@@ -33,6 +36,7 @@
 #include "tmpfs.h"
 #include "devfs.h"
 #include "procfs.h"
+#include "pkgview.h"
 #include "tty.h"
 #include "pty.h"
 #include "elf.h"
@@ -50,6 +54,7 @@
 #include "ndp.h"
 #include "route.h"
 #include "ipv4.h"
+#include "loopback.h"
 #include "ipv6.h"
 #include "icmp.h"
 #include "icmpv6.h"
@@ -70,7 +75,6 @@
 #include "gpt.h"
 
 static uint64_t mb_info_phys = 0;
-#define BOOT_TOTAL_STEPS 16
 static int boot_step = 0;
 volatile int boot_complete = 0;
 
@@ -79,11 +83,7 @@ volatile int boot_complete = 0;
 static void boot_report(const char* desc) {
     boot_step++;
     if (boot_info_is_efi()) diag_console_stage((unsigned)boot_step, desc);
-    if (opertur_diag_build) {
-        kprintf("[BOOT] Step %d: %s\n", boot_step, desc);
-    } else {
-        kprintf("[BOOT] Step %d/%d: %s\n", boot_step, BOOT_TOTAL_STEPS, desc);
-    }
+    kprintf("[BOOT] Step %d: %s\n", boot_step, desc);
 }
 
 static void on_tcp_echo_recv(tcp_conn_t* c, const uint8_t* d, uint32_t l) {
@@ -171,6 +171,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
                 opertur_diag_build ? "diagnostic" :
                 mode == BOOT_LIVE ? "live" : mode == BOOT_UEFI_DISK ? "disk" : "installer");
 
+    kprintf("[BOOT] Source revision: %s\n", OPERTUR_SOURCE_REV);
     boot_report("Layer 1 (HAL) - GDT, IDT, UART, Timer, PIC");
     kprintf("[BOOT] Detected memory: %llu MB\n", mem_size / (1024 * 1024));
 
@@ -361,6 +362,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     udp_init();
     tcp_init();
     net_init();
+    loopback_init();
     dns_init();
 
     /* Phase 10: DHCP + SLAAC */
@@ -413,6 +415,8 @@ void kmain(uint64_t magic, uint64_t mb_info) {
         if (root_dev) {
             kprintf("[BOOT] Found SFS on '%s', mounting...\n", root_dev->name);
             booted_from_disk = sfs_mount(root_dev) == ERR_OK;
+            if (booted_from_disk && kstrcmp(root_dev->name, "nvme0p2") == 0)
+                boot_update_root_ready();
         }
         if (!booted_from_disk) {
             if (mode == BOOT_UEFI_DISK) kpanic("Missing or unreadable installed SFS on IDE or NVMe");
@@ -430,6 +434,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     devfs_mount();
     procfs_mount();
     sysfs_mount();
+    if (pkgview_mount()) kprintf("[PKG] System path view unavailable\n");
     shm_init();
 
 #ifdef KERNEL_SELF_TEST
@@ -634,37 +639,9 @@ void kmain(uint64_t magic, uint64_t mb_info) {
         }
     }
 
-    /* Spawn init-user early — this used to hang on SMP, but CLI in kputchar fixes it */
-    {
-        extern char _binary_build_user_program_elf_start[];
-        extern char _binary_build_user_program_elf_end[];
-        process_t* uproc = process_create("init-user", 1);
-        if (uproc) {
-            size_t elf_len = (uint64_t)_binary_build_user_program_elf_end
-                           - (uint64_t)_binary_build_user_program_elf_start;
-            err_t e = process_exec(uproc, _binary_build_user_program_elf_start, elf_len);
-            if (e == ERR_OK) {
-                kprintf("[BOOT] User process spawned, pid=%d\n", uproc->pid);
-            }
-        }
-    }
-
-    kprintf("[BOOT] Auto-test: ELF load test...\n");
-    {
-        extern char _binary_build_user_program_elf_start[];
-        extern char _binary_build_user_program_elf_end[];
-        process_t* test_proc = process_create("test", 0);
-        if (test_proc) {
-            size_t elf_len = (uint64_t)_binary_build_user_program_elf_end
-                           - (uint64_t)_binary_build_user_program_elf_start;
-            err_t e = elf_load(test_proc, _binary_build_user_program_elf_start, elf_len);
-            if (e == ERR_OK) {
-                kprintf("  ELF load OK, entry=%llx\n", test_proc->entry_point);
-            } else {
-                kprintf("  ELF load failed: %d\n", e);
-            }
-        }
-    }
+    /* Boot must not leave development probes runnable or reserve a PID.
+     * Explicit acceptance fixtures run the installed hello ELF and reap it. */
+    usb_presence_start();
 
     /* ---- Start NIC poll thread before network services ---- */
     {

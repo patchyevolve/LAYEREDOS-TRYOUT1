@@ -11,11 +11,12 @@ typedef enum {
     EV_PROCESS_CREATED,
     EV_DEVICE_READY,
     EV_DEVICE_FAILED,
-    EV_OOM_KILL,
+    EV_ALLOC_PRESSURE,
     EV_WATCHDOG,
     EV_MODE_CHANGE,
     EV_TIMER_SKEW,
     EV_USER_EVENT,
+    EV_POWER_REQUEST,
     EV_MAX
 } event_type_t;
 
