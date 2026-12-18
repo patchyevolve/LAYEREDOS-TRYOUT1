@@ -99,10 +99,12 @@ int main(void) {
     if (watch>=0) puts("INIT: monitoring kernel events and child exits");
     int supervised = stopping ? -1 : start_program("/serviced.elf", "--system");
     if (supervised < 0) puts("INIT: supervisor unavailable; remaining as reaper");
-    int console_enabled = trusted_file("/init.console");
-    int console = console_enabled && !stopping ? start_program("/session-console.elf", NULL) : -1;
+    int login = trusted_file("/init.login");
+    int console_enabled = login || trusted_file("/init.console");
+    const char *console_path = login ? "/login-console.elf" : "/session-console.elf";
+    int console = console_enabled && !stopping ? start_program((char*)console_path, NULL) : -1;
     if (console_enabled && console < 0) puts("INIT: native console unavailable; use recovery shell");
-    int requested = 0, power = 0;
+    int requested = 0, power = 0, login_restart = 0;
     unsigned fallback_polls=0;
     int64_t power_deadline=-1;
     const struct timespec pause = {0, 25000000};
@@ -121,7 +123,9 @@ int main(void) {
                 printf("INIT: supervisor exited %d; remaining as reaper\n", status);
             } else if (child == console) {
                 console = -1;
-                printf("INIT: console service exited %d; use recovery shell\n", status);
+                login_restart = login && status == 0;
+                printf(login ? "INIT: login service exited %d\n" :
+                               "INIT: console service exited %d; use recovery shell\n", status);
             } else {
                 printf("INIT: reaped adopted child %d exit %d\n", child, status);
             }
@@ -132,6 +136,13 @@ int main(void) {
             int64_t now=elapsed_ns();
             power_deadline=now<0?-1:now+100000000000LL;
             fallback_polls=0;
+        }
+        if (login_restart && !power && !stopping) {
+            long restart = __syscall0(SYS_CONSOLE_RESTART);
+            if (restart != 1) {
+                login_restart = 0;
+                if (restart == 0) console = start_program((char*)console_path, NULL);
+            }
         }
         for (int i = 0; event_fd >= 0 && i < 24; ++i) {
             struct service_event event;

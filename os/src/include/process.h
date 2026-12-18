@@ -24,6 +24,7 @@ typedef struct process_t {
     pid_t pid;
     pid_t ppid;
     pid_t pgid;
+    pid_t console_domain;             /* admitted session ID; inherited by fork */
     pid_t service_owner;
     pid_t service_group;
     int service_force_exit;
@@ -128,6 +129,7 @@ void signal_deliver_custom(process_t* proc, struct int_frame* frame);
 void process_iterate(void (*cb)(process_t* proc, void* arg), void* arg);
 int  process_count(void);
 int process_init_running(void);
+int process_console_domain_drained(pid_t domain);
 int process_services_live(void);
 
 /* waitpid options */

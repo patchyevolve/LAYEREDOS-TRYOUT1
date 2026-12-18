@@ -66,6 +66,32 @@ poweroff. It is not a fresh-installer qualification. Run from `os/`:
 ```sh
 make -j2 rootfs build/kernel-uefi.elf build/init-c.elf build/serviced-c.elf \
     build/session-console-c.elf build/console-signal-c.elf \
-    build/pipe-lifetime-c.elf build/console-failure-c.elf
+    build/pipe-lifetime-c.elf build/console-failure-c.elf \
+    build/recovery-stdio-c.elf build/login-handoff-test-c.elf
 python3 -B tools/test_stage8_default_console.py NEW_OUTPUT_DIRECTORY
 ```
+
+
+The opt-in v3 login fixtures also check that missing or exiting login
+services fall back to diagnostics, and that the admitted test console
+can irreversibly enter a normal account. The fixture verifies identity,
+capability and descriptor transfer; it is not a password authenticator
+and must not be included in release media.
+
+An additional opt-in SFS v3 fixture tests real local password authentication:
+
+```sh
+bash tools/build_login_console.sh NEW_CRYPTO_DIR /path/to/mbedtls-4.1.2.tar.bz2
+make -j2 rootfs build/kernel-uefi.elf build/init-c.elf build/serviced-c.elf \
+    build/session-console-c.elf build/login-session-probe-c.elf
+python3 -B tools/test_login_console.py NEW_CRYPTO_DIR/login-console.elf NEW_LOGIN_TEST_DIR
+```
+
+This fixture provisions two random, per-run credentials in a mode-0600
+verifier database on a disposable signed disk. It covers masked input,
+incorrect credentials, clean UID/GID and environment, cross-account file
+access, cold persistence, and a second login after the old session drains.
+If an old process remains after logout, the console waits, then exposes
+diagnostics only rather than accepting a new password. First-boot
+provisioning is not part of this fixture. The production seed does not add a
+login marker, passwords, or test users.

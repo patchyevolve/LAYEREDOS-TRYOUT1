@@ -21,6 +21,11 @@ err_t journal_recover(block_dev_t* bdev, uint32_t start, int* was_dirty);
 err_t journal_start_txn(block_dev_t* bdev, uint32_t start, uint32_t* seq);
 err_t journal_log(block_dev_t* bdev, uint32_t start, uint32_t seq, uint32_t block, const void* data);
 err_t journal_commit(block_dev_t* bdev, uint32_t start, uint32_t seq);
+/* Publish one or two complete metadata sectors as one transaction. Caller
+ * must serialize journal access, and checkpoint before ordinary writes resume. */
+err_t journal_publish_metadata(block_dev_t* bdev, uint32_t start,
+                               const uint32_t* targets, const void* sectors,
+                               uint32_t count);
 err_t journal_checkpoint(block_dev_t* bdev, uint32_t start);
 
 #endif

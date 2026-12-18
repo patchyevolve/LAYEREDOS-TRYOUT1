@@ -7,6 +7,7 @@
 #include "kmalloc.h"
 #include "hal.h"
 #include "sync.h"
+#include "process.h"
 
 static int sfs_blocks_for_inodes(uint32_t count) {
     return (count + SFS_INODES_PER_BLOCK - 1) / SFS_INODES_PER_BLOCK;
@@ -44,51 +45,60 @@ static err_t sfs_read_block(sfs_fs_t* fs, uint32_t block, void* buf) {
 
 /* Journal-aware metadata write — logs then caches the write */
 static err_t sfs_write_meta(sfs_fs_t* fs, uint32_t block, const void* buf) {
+    if (fs->journal_failed) return ERR_IO;
+    err_t e = ERR_OK;
     if (fs->journal_active) {
-        err_t e = journal_log(fs->bdev, fs->journal_start,
-                              (uint32_t)fs->journal_seq, block, buf);
+        e = journal_log(fs->bdev, fs->journal_start,
+                        (uint32_t)fs->journal_seq, block, buf);
         if (e == ERR_NOSPACE) {
             e = journal_commit(fs->bdev, fs->journal_start, (uint32_t)fs->journal_seq);
-            if (e) return e;
-            e = journal_checkpoint(fs->bdev, fs->journal_start);
-            if (e) return e;
+            if (!e) e = journal_checkpoint(fs->bdev, fs->journal_start);
             uint32_t new_seq;
-            e = journal_start_txn(fs->bdev, fs->journal_start, &new_seq);
-            if (e) return e;
-            fs->journal_seq = (int)new_seq;
-            e = journal_log(fs->bdev, fs->journal_start,
-                            (uint32_t)fs->journal_seq, block, buf);
+            if (!e) e = journal_start_txn(fs->bdev, fs->journal_start, &new_seq);
+            if (!e) {
+                fs->journal_seq = (int)new_seq;
+                e = journal_log(fs->bdev, fs->journal_start, new_seq, block, buf);
+            }
         }
-        if (e) return e;
     }
-    return block_write(fs->bdev, block, 1, buf);
+    if (!e) e = block_write(fs->bdev, block, 1, buf);
+    if (e && fs->journal_active) fs->journal_failed = 1;
+    return e;
 }
 
-/* Transaction boundaries for FS operations */
+/* Explicit outer transaction: helpers never reacquire journal_lock.
+ * VFS namespace and SFS append locks may precede it; bitmap/cache locks
+ * may follow it. No spinlock is held across acquisition or media I/O here. */
 static err_t sfs_begin_op(sfs_fs_t* fs) {
-    if (!fs->journal_active) return ERR_OK;
-    if (fs->journal_nest > 0) {
-        fs->journal_nest++;
-        return ERR_OK;
+    err_t err = mutex_lock(&fs->journal_lock, (uint64_t)-1);
+    if (err) return err;
+    if (fs->journal_failed) { mutex_unlock(&fs->journal_lock); return ERR_IO; }
+    if (fs->journal_active) {
+        uint32_t seq;
+        err = journal_start_txn(fs->bdev, fs->journal_start, &seq);
+        if (err) { mutex_unlock(&fs->journal_lock); return err; }
+        fs->journal_seq = (int)seq;
     }
-    err_t e = journal_start_txn(fs->bdev, fs->journal_start,
-                                (uint32_t*)&fs->journal_seq);
-    if (e) return e;
-    fs->journal_nest = 1;
     return ERR_OK;
 }
 
-static err_t sfs_end_op(sfs_fs_t* fs) {
-    if (!fs->journal_active) return ERR_OK;
-    if (fs->journal_nest > 1) {
-        fs->journal_nest--;
-        return ERR_OK;
+/* Preserve success payloads and ordinary errors, but never report success
+ * after failed publication. A quarantined mount cannot start another
+ * transaction; this is not rollback and does not change on-disk replay. */
+static int64_t sfs_end_op(sfs_fs_t* fs, int64_t result) {
+    err_t err = ERR_OK;
+    if (fs->journal_active) {
+        if (result == ERR_IO) fs->journal_failed = 1;
+        if (fs->journal_failed) {
+            err = ERR_IO;
+        } else {
+            err = journal_commit(fs->bdev, fs->journal_start, (uint32_t)fs->journal_seq);
+            if (!err) err = journal_checkpoint(fs->bdev, fs->journal_start);
+            if (err) fs->journal_failed = 1;
+        }
     }
-    fs->journal_nest = 0;
-    err_t e = journal_commit(fs->bdev, fs->journal_start,
-                             (uint32_t)fs->journal_seq);
-    if (e) return e;
-    return journal_checkpoint(fs->bdev, fs->journal_start);
+    mutex_unlock(&fs->journal_lock);
+    return err ? err : result;
 }
 
 /* Keep the hint under the same lock as bitmap mutation. Sequential writes
@@ -138,7 +148,11 @@ static void sfs_bmap_free(sfs_fs_t* fs, uint32_t bmap_start, uint32_t idx) {
     uint32_t block = idx / (SFS_BLOCK_SIZE * 8);
     uint32_t bit = idx % (SFS_BLOCK_SIZE * 8);
     uint8_t buf[SFS_BLOCK_SIZE];
-    if (sfs_read_block(fs, bmap_start + block, buf) != ERR_OK) { mutex_unlock(&fs->bmap_lock); return; }
+    if (sfs_read_block(fs, bmap_start + block, buf) != ERR_OK) {
+        if (fs->journal_active) fs->journal_failed = 1;
+        mutex_unlock(&fs->bmap_lock);
+        return;
+    }
     buf[bit / 8] &= ~(1 << (bit % 8));
     if (sfs_write_meta(fs, bmap_start + block, buf) == ERR_OK &&
         bmap_start == fs->sb.block_bmap_start) {
@@ -154,15 +168,14 @@ static void sfs_bmap_free(sfs_fs_t* fs, uint32_t bmap_start, uint32_t idx) {
 
 static int sfs_alloc_inode(sfs_fs_t* fs) {
     int idx = sfs_bmap_alloc(fs, fs->sb.inode_bmap_start, fs->sb.total_inodes, NULL);
-    if (idx < 0) return -1;
+    if (idx < 0) return idx;
     sfs_inode_t inode;
     kmemset(&inode, 0, sizeof(inode));
-    uint32_t block = fs->sb.inode_table_start + idx / SFS_INODES_PER_BLOCK;
-    uint32_t off = idx % SFS_INODES_PER_BLOCK;
-    uint8_t buf[SFS_BLOCK_SIZE];
-    sfs_read_block(fs, block, buf);
-    kmemcpy(buf + off * sizeof(sfs_inode_t), &inode, sizeof(sfs_inode_t));
-    sfs_write_meta(fs, block, buf);
+    err_t err = sfs_write_inode(fs, idx, &inode);
+    if (err) {
+        sfs_bmap_free(fs, fs->sb.inode_bmap_start, (uint32_t)idx);
+        return err;
+    }
     return idx;
 }
 
@@ -208,23 +221,45 @@ static void sfs_init_block_owner(sfs_fs_t* fs) {
     }
 }
 
+void sfs_inode_decode(uint32_t magic, const uint8_t* sector, unsigned slot, sfs_inode_t* inode) {
+    kmemcpy(inode, sector + slot * SFS_DISK_INODE_SIZE, SFS_DISK_INODE_SIZE);
+    inode->uid = inode->gid = 0;
+    if (magic == SFS_MAGIC_OWNERS) {
+        const uint8_t* owner = sector + SFS_OWNER_TABLE_OFFSET + slot * 8;
+        kmemcpy(&inode->uid, owner, 4);
+        kmemcpy(&inode->gid, owner + 4, 4);
+    }
+}
+
+void sfs_inode_encode(uint32_t magic, uint8_t* sector, unsigned slot, const sfs_inode_t* inode) {
+    kmemcpy(sector + slot * SFS_DISK_INODE_SIZE, inode, SFS_DISK_INODE_SIZE);
+    if (magic == SFS_MAGIC_OWNERS) {
+        uint8_t* owner = sector + SFS_OWNER_TABLE_OFFSET + slot * 8;
+        kmemcpy(owner, &inode->uid, 4);
+        kmemcpy(owner + 4, &inode->gid, 4);
+    }
+}
+
 err_t sfs_read_inode(sfs_fs_t* fs, int inum, sfs_inode_t* inode) {
+    if (inum < 0 || (uint32_t)inum >= fs->sb.total_inodes) return ERR_INVAL;
     uint32_t block = fs->sb.inode_table_start + inum / SFS_INODES_PER_BLOCK;
     uint32_t off = inum % SFS_INODES_PER_BLOCK;
     uint8_t buf[SFS_BLOCK_SIZE];
     err_t e = sfs_read_block(fs, block, buf);
     if (e) return e;
-    kmemcpy(inode, buf + off * sizeof(sfs_inode_t), sizeof(sfs_inode_t));
+    sfs_inode_decode(fs->sb.magic, buf, off, inode);
     return ERR_OK;
 }
 
 err_t sfs_write_inode(sfs_fs_t* fs, int inum, const sfs_inode_t* inode) {
+    if (inum < 0 || (uint32_t)inum >= fs->sb.total_inodes) return ERR_INVAL;
+    if (fs->sb.magic != SFS_MAGIC_OWNERS && (inode->uid || inode->gid)) return ERR_NOSYS;
     uint32_t block = fs->sb.inode_table_start + inum / SFS_INODES_PER_BLOCK;
     uint32_t off = inum % SFS_INODES_PER_BLOCK;
     uint8_t buf[SFS_BLOCK_SIZE];
     err_t e = sfs_read_block(fs, block, buf);
     if (e) return e;
-    kmemcpy(buf + off * sizeof(sfs_inode_t), inode, sizeof(sfs_inode_t));
+    sfs_inode_encode(fs->sb.magic, buf, off, inode);
     return sfs_write_meta(fs, block, buf);
 }
 
@@ -334,7 +369,7 @@ static err_t sfs_write_block_data(sfs_fs_t* fs, sfs_inode_t* inode, uint32_t tar
     uint8_t tmp[SFS_BLOCK_SIZE];
     if (count < SFS_BLOCK_SIZE) {
         err_t e = sfs_read_data(fs, target_block, tmp);
-        if (e) kmemset(tmp, 0, SFS_BLOCK_SIZE);
+        if (e) return e;
     }
     kmemcpy(tmp + file_off, buf, count);
     return sfs_write_meta(fs, target_block, tmp);
@@ -414,15 +449,16 @@ static int64_t sfs_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_
     return done ? (int64_t)done : error;
 }
 
-static int64_t sfs_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_t offset) {
+/* Caller owns the mount journal transaction, including synthetic writes
+ * used to append dirents and populate symlink data. */
+static int64_t sfs_write_in_op(vfs_node_t* node, const void* buf, uint64_t count, uint64_t offset) {
     sfs_file_t* f = (sfs_file_t*)node->private_data;
     if (!f) return ERR_INVAL;
     if (!count) return 0;
     const uint64_t max_size = (uint64_t)SFS_MAX_BLOCKS(f->fs->sb.magic) * SFS_BLOCK_SIZE;
     if (offset >= max_size) return ERR_NOSPACE;
 
-    err_t error = sfs_begin_op(f->fs);
-    if (error) return error;
+    err_t error = ERR_OK;
     uint64_t done = 0;
     while (done < count && offset + done < max_size) {
         uint32_t file_block = (uint32_t)((offset + done) / SFS_BLOCK_SIZE);
@@ -439,6 +475,8 @@ static int64_t sfs_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, 
         done += chunk;
     }
 
+    if (error == ERR_IO) return error;
+
     /* Do not advance EOF for an unsuccessful write after a seek. Persist
      * any pointer metadata already allocated and report short progress. */
     if (done && offset + done > f->inode.size)
@@ -446,10 +484,19 @@ static int64_t sfs_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, 
     f->inode.mtime = (uint32_t)hal_timer_get_ticks();
     err_t save = sfs_write_inode(f->fs, f->inum, &f->inode);
     node->size = f->inode.size;
-    err_t commit = sfs_end_op(f->fs);
     if (save) return save;
-    if (commit) return commit;
     return done ? (int64_t)done : error ? error : ERR_NOSPACE;
+}
+
+static int64_t sfs_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_t offset) {
+    sfs_file_t* f = (sfs_file_t*)node->private_data;
+    if (!f) return ERR_INVAL;
+    if (!count) return 0;
+    if (f->inode.type != SFS_TYPE_FILE) return ERR_INVAL;
+    err_t err = sfs_begin_op(f->fs);
+    if (err) return err;
+    int64_t result = sfs_write_in_op(node, buf, count, offset);
+    return sfs_end_op(f->fs, result);
 }
 
 /* Independent opens cache separate inode copies. Choose EOF and write
@@ -475,7 +522,7 @@ static int64_t sfs_vfs_append(vfs_node_t* node, const void* buf,
     return ret;
 }
 
-static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
+static int sfs_readdir_in_op(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
     if (!node) return -1;
     sfs_file_t local_f;
     sfs_file_t* f = (sfs_file_t*)node->private_data;
@@ -545,6 +592,16 @@ static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
     return 0;
 }
 
+static int sfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out) {
+    if (!node || !node->fs) return ERR_INVAL;
+    sfs_fs_t* fs = container_of(node->fs, sfs_fs_t, vfs_fs);
+    err_t err = mutex_lock(&fs->journal_lock, (uint64_t)-1);
+    if (err) return err;
+    int ret = fs->journal_failed ? ERR_IO : sfs_readdir_in_op(node, index, out);
+    mutex_unlock(&fs->journal_lock);
+    return ret;
+}
+
 static int sfs_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
     if (!node || !st) return -1;
     sfs_file_t local_f;
@@ -562,13 +619,13 @@ static int sfs_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
     st->size  = inode.size;
     st->inode = f->inum;
     st->mode  = inode.mode | (inode.type << 16);
-    st->flags = node->flags;
+    st->flags = node->flags | (inode.type == SFS_TYPE_FILE ? OP_FILE_REGULAR : 0);
     st->atime = inode.atime;
     st->mtime = inode.mtime;
     st->ctime = inode.ctime;
     st->fs_flags = inode.flags;
-    st->uid  = 0;  /* SFS does not store uid; default to root */
-    st->gid  = 0;
+    st->uid  = inode.uid;
+    st->gid  = inode.gid;
     return 0;
 }
 
@@ -639,6 +696,10 @@ static int sfs_vfs_truncate(vfs_node_t* node, uint64_t size) {
         node->destructor = sfs_file_destructor;
         heap_alloced = 1;
     }
+    if (f->inode.type != SFS_TYPE_FILE) {
+        if (heap_alloced) { kfree(f); node->private_data = NULL; node->destructor = NULL; }
+        return ERR_INVAL;
+    }
     if (size >= f->inode.size) {
         if (heap_alloced) { kfree(f); node->private_data = NULL; node->destructor = NULL; }
         return 0;
@@ -666,8 +727,7 @@ static int sfs_vfs_truncate(vfs_node_t* node, uint64_t size) {
             err = sfs_write_inode(f->fs, f->inum, &f->inode);
             if (!err) node->size = f->inode.size;
         }
-        err_t end = sfs_end_op(f->fs);
-        if (!err) err = end;
+        err = (err_t)sfs_end_op(f->fs, err);
     }
     if (heap_alloced) { kfree(f); node->private_data = NULL; node->destructor = NULL; }
     return err;
@@ -681,19 +741,36 @@ static int sfs_vfs_chmod(vfs_node_t* node, uint32_t mode) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    /* mkdir/lookup can retain an empty inode snapshot after children are
-     * added; changing permissions must not replay that old directory. */
+    /* Refresh after acquiring journal_lock: another metadata update may
+     * have committed since path lookup, so only change the current mode. */
+    err_t err = sfs_begin_op(f->fs);
+    if (err) return err;
     sfs_inode_t current;
-    err_t err = sfs_read_inode(f->fs, f->inum, &current);
+    err = sfs_read_inode(f->fs, f->inum, &current);
+    if (!err && current.type == SFS_TYPE_FREE) err = ERR_NOENT;
+    if (!err) {
+        current.mode = mode & 0xFFFF;
+        err = sfs_write_inode(f->fs, f->inum, &current);
+    }
+    err = (err_t)sfs_end_op(f->fs, err);
     if (err) return err;
-    if (current.type == SFS_TYPE_FREE) return ERR_NOENT;
-    current.mode = mode & 0xFFFF;
-    err = sfs_begin_op(f->fs);
+    f->inode = current;
+    return ERR_OK;
+}
+
+static int sfs_update_lock_flag(sfs_file_t* f, int locked) {
+    err_t err = sfs_begin_op(f->fs);
     if (err) return err;
-    err = sfs_write_inode(f->fs, f->inum, &current);
-    err_t end = sfs_end_op(f->fs);
+    sfs_inode_t current;
+    err = sfs_read_inode(f->fs, f->inum, &current);
+    if (!err && current.type == SFS_TYPE_FREE) err = ERR_NOENT;
+    if (!err) {
+        if (locked) current.flags |= SFS_INODE_FLAG_LOCKED;
+        else current.flags &= ~SFS_INODE_FLAG_LOCKED;
+        err = sfs_write_inode(f->fs, f->inum, &current);
+    }
+    err = (err_t)sfs_end_op(f->fs, err);
     if (err) return err;
-    if (end) return end;
     f->inode = current;
     return ERR_OK;
 }
@@ -706,9 +783,7 @@ static int sfs_vfs_lock(vfs_node_t* node) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    f->inode.flags |= SFS_INODE_FLAG_LOCKED;
-    sfs_write_inode(f->fs, f->inum, &f->inode);
-    return 0;
+    return sfs_update_lock_flag(f, 1);
 }
 
 static int sfs_vfs_unlock(vfs_node_t* node) {
@@ -719,14 +794,13 @@ static int sfs_vfs_unlock(vfs_node_t* node) {
         if (sfs_temp_load(node, &local_f) != ERR_OK) return -1;
         f = &local_f;
     }
-    f->inode.flags &= ~SFS_INODE_FLAG_LOCKED;
-    sfs_write_inode(f->fs, f->inum, &f->inode);
-    return 0;
+    return sfs_update_lock_flag(f, 0);
 }
 
 static int sfs_vfs_rename(vfs_node_t* old_dir, const char* old_name,
                           vfs_node_t* new_dir, const char* new_name);
 static int sfs_vfs_link(vfs_node_t* dir, const char* name, vfs_node_t* target);
+static int sfs_vfs_rename_local(vfs_node_t* dir, const char* old_name, const char* new_name);
 static int sfs_vfs_symlink(vfs_node_t* dir, const char* name, const char* target);
 static int sfs_vfs_readlink(vfs_node_t* node, char* buf, uint64_t size);
 
@@ -741,6 +815,7 @@ static vfs_file_ops_t sfs_ops = {
     .unlink  = sfs_vfs_unlink,
     .link    = sfs_vfs_link,
     .rename  = sfs_vfs_rename,
+    .rename_local = sfs_vfs_rename_local,
     .stat    = sfs_vfs_stat,
     .truncate = sfs_vfs_truncate,
     .chmod   = sfs_vfs_chmod,
@@ -752,37 +827,35 @@ static vfs_file_ops_t sfs_ops = {
 
 static int sfs_lookup(sfs_fs_t* fs, int dir_inum, const char* name) {
     sfs_inode_t dir_inode;
-    if (sfs_read_inode(fs, dir_inum, &dir_inode) != ERR_OK) return -1;
-    if (dir_inode.type != SFS_TYPE_DIR) return -1;
+    err_t err = sfs_read_inode(fs, dir_inum, &dir_inode);
+    if (err) return err;
+    if (dir_inode.type != SFS_TYPE_DIR) return ERR_INVAL;
 
     uint32_t max_entries = dir_inode.size / sizeof(sfs_dirent_t);
-
     uint8_t* tmp = kmalloc(2 * SFS_BLOCK_SIZE);
-    if (!tmp) return -1;
+    if (!tmp) return ERR_NOMEM;
 
+    int result = ERR_NOENT;
     for (uint32_t i = 0; i < max_entries; i++) {
         uint32_t byte_off = i * sizeof(sfs_dirent_t);
         uint32_t bi = byte_off / SFS_BLOCK_SIZE;
         uint32_t off = byte_off % SFS_BLOCK_SIZE;
-
-        if (off + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE) {
-            int phys0 = sfs_inode_get_block(fs, &dir_inode, bi, 0);
-            if (phys0 < 0) { kfree(tmp); return -1; }
-            int phys1 = sfs_inode_get_block(fs, &dir_inode, bi + 1, 0);
-            if (phys1 < 0) { kfree(tmp); return -1; }
-            if (sfs_read_data(fs, (uint32_t)phys0, tmp) != ERR_OK) { kfree(tmp); return -1; }
-            if (sfs_read_data(fs, (uint32_t)phys1, tmp + SFS_BLOCK_SIZE) != ERR_OK) { kfree(tmp); return -1; }
-        } else {
-            int phys = sfs_inode_get_block(fs, &dir_inode, bi, 0);
-            if (phys < 0) { kfree(tmp); return -1; }
-            if (sfs_read_data(fs, (uint32_t)phys, tmp) != ERR_OK) { kfree(tmp); return -1; }
+        unsigned count = off + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE ? 2 : 1;
+        for (unsigned n = 0; n < count; n++) {
+            int phys = sfs_inode_get_block(fs, &dir_inode, bi + n, 0);
+            err = phys < 0 ? ERR_IO :
+                  sfs_read_data(fs, (uint32_t)phys, tmp + n * SFS_BLOCK_SIZE);
+            if (err) { result = err; goto done; }
         }
-        sfs_dirent_t* de = (sfs_dirent_t*)(tmp + off);
-        if (de->inode == 0) continue;
-        if (kstrcmp(de->name, name) == 0) { kfree(tmp); return (int)de->inode; }
+        const sfs_dirent_t* de = (const sfs_dirent_t*)(tmp + off);
+        if (de->inode && kstrcmp(de->name, name) == 0) {
+            result = (int)de->inode;
+            break;
+        }
     }
+done:
     kfree(tmp);
-    return -1;
+    return result;
 }
 
 static err_t sfs_add_dirent(sfs_fs_t* fs, int dir_inum, const char* name, int child_inum) {
@@ -794,7 +867,8 @@ static err_t sfs_add_dirent(sfs_fs_t* fs, int dir_inum, const char* name, int ch
     parent_file.fs = fs;
     parent_file.inum = dir_inum;
     parent_file.offset = 0;
-    sfs_read_inode(fs, dir_inum, &parent_file.inode);
+    err_t load = sfs_read_inode(fs, dir_inum, &parent_file.inode);
+    if (load) return load;
 
     if (parent_file.inode.type != SFS_TYPE_DIR) return ERR_INVAL;
 
@@ -808,7 +882,7 @@ static err_t sfs_add_dirent(sfs_fs_t* fs, int dir_inum, const char* name, int ch
     parent_node.fs = &fs->vfs_fs;
     parent_node.private_data = &parent_file;
 
-    int64_t ret = sfs_vfs_write(&parent_node, &de, sizeof(de), size);
+    int64_t ret = sfs_write_in_op(&parent_node, &de, sizeof(de), size);
     if (ret == sizeof(de)) return ERR_OK;
     if (ret > 0) {
         /* If a dirent crossed a sector boundary on a full volume, discard
@@ -822,7 +896,8 @@ static err_t sfs_add_dirent(sfs_fs_t* fs, int dir_inum, const char* name, int ch
 
 static err_t sfs_remove_dirent(sfs_fs_t* fs, int dir_inum, const char* name) {
     sfs_inode_t dir_inode;
-    if (sfs_read_inode(fs, dir_inum, &dir_inode) != ERR_OK) return ERR_INVAL;
+    err_t load = sfs_read_inode(fs, dir_inum, &dir_inode);
+    if (load) return load;
 
     uint32_t max_entries = dir_inode.size / sizeof(sfs_dirent_t);
     int found_idx = -1;
@@ -900,19 +975,31 @@ static err_t sfs_remove_dirent(sfs_fs_t* fs, int dir_inum, const char* name) {
     {
         uint8_t zbuf[SFS_BLOCK_SIZE];
         int zphys = sfs_inode_get_block(fs, &dir_inode, last_block, 0);
-        if (zphys >= 0 && sfs_read_data(fs, (uint32_t)zphys, zbuf) == ERR_OK) {
+        if (zphys < 0) return ERR_IO;
+        err_t err = sfs_read_data(fs, (uint32_t)zphys, zbuf);
+        if (err) return err;
+        {
             uint32_t clear_sz = sizeof(sfs_dirent_t);
             if (last_off + clear_sz > SFS_BLOCK_SIZE)
                 clear_sz = SFS_BLOCK_SIZE - last_off;
             kmemset(zbuf + last_off, 0, clear_sz);
-            sfs_write_meta(fs, (uint32_t)zphys, zbuf);
+            err = sfs_write_meta(fs, (uint32_t)zphys, zbuf);
+            if (err) return err;
         }
     }
 
     uint32_t new_size = dir_inode.size - sizeof(sfs_dirent_t);
     dir_inode.size = new_size;
-    sfs_write_inode(fs, dir_inum, &dir_inode);
+    return sfs_write_inode(fs, dir_inum, &dir_inode);
+}
 
+/* Capture the creator before publishing any directory entry. Legacy
+ * media cannot represent a non-root owner, so do not silently assign root. */
+static err_t sfs_set_creator(sfs_fs_t* fs, sfs_inode_t* inode) {
+    process_t* owner = current_thread ? current_thread->proc : NULL;
+    inode->uid = owner ? owner->euid : 0;
+    inode->gid = owner ? owner->egid : 0;
+    if (fs->sb.magic != SFS_MAGIC_OWNERS && (inode->uid || inode->gid)) return ERR_NOSYS;
     return ERR_OK;
 }
 
@@ -926,37 +1013,33 @@ static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
     }
     if (f->inode.type != SFS_TYPE_DIR) { kprintf("[CREATE] not a dir\n"); return -1; }
 
-    if (sfs_lookup(f->fs, f->inum, name) >= 0) { kprintf("[CREATE] exists\n"); return -1; }
+    int found = sfs_lookup(f->fs, f->inum, name);
+    if (found != ERR_NOENT) return found < 0 ? found : ERR_EXIST;
+    sfs_inode_t inode;
+    kmemset(&inode, 0, sizeof(inode));
+    err_t owner = sfs_set_creator(f->fs, &inode);
+    if (owner) return owner;
     err_t begin = sfs_begin_op(f->fs);
     if (begin != ERR_OK) return begin;
 
     int inum = sfs_alloc_inode(f->fs);
     if (inum < 0) {
         kprintf("[CREATE] alloc_inode failed\n");
-        sfs_end_op(f->fs);
-        return -1;
+        return (int)sfs_end_op(f->fs, inum);
     }
 
-    sfs_inode_t inode;
-    kmemset(&inode, 0, sizeof(inode));
     inode.type = (uint16_t)(is_dir ? SFS_TYPE_DIR : SFS_TYPE_FILE);
-    inode.mode = 0644;
+    inode.mode = is_dir && f->fs->sb.magic == SFS_MAGIC_OWNERS ? 0755 : 0644;
     inode.size = 0;
     uint64_t now = hal_timer_get_ticks();
     inode.atime = (uint32_t)now;
     inode.mtime = (uint32_t)now;
     inode.ctime = (uint32_t)now;
     inode.nlink = 1;
-    sfs_write_inode(f->fs, inum, &inode);
-
-    if (sfs_add_dirent(f->fs, f->inum, name, inum) != ERR_OK) {
-        sfs_free_inode(f->fs, inum);
-        sfs_end_op(f->fs);
-        return -1;
-    }
-
-    sfs_end_op(f->fs);
-    return inum;
+    err_t err = sfs_write_inode(f->fs, inum, &inode);
+    if (!err) err = sfs_add_dirent(f->fs, f->inum, name, inum);
+    if (err && !f->fs->journal_failed) sfs_free_inode(f->fs, inum);
+    return (int)sfs_end_op(f->fs, err ? err : inum);
 }
 
 static int sfs_vfs_unlink(vfs_node_t* dir, const char* name) {
@@ -969,103 +1052,146 @@ static int sfs_vfs_unlink(vfs_node_t* dir, const char* name) {
     }
 
     int inum = sfs_lookup(f->fs, f->inum, name);
-    if (inum < 0) return -1;
-    sfs_begin_op(f->fs);
+    if (inum < 0) return inum;
+    err_t begin = sfs_begin_op(f->fs);
+    if (begin) return begin;
 
     sfs_inode_t inode;
-    sfs_read_inode(f->fs, inum, &inode);
-
-    err_t e = sfs_remove_dirent(f->fs, f->inum, name);
-    if (e) { sfs_end_op(f->fs); return -1; }
-
-    if (inode.nlink > 1) {
+    err_t e = sfs_read_inode(f->fs, inum, &inode);
+    if (!e) e = sfs_remove_dirent(f->fs, f->inum, name);
+    if (!e && inode.nlink > 1) {
         inode.nlink--;
-        sfs_write_inode(f->fs, inum, &inode);
-        sfs_end_op(f->fs);
-        return 0;
+        e = sfs_write_inode(f->fs, inum, &inode);
+    } else if (!e) {
+        /* Last link: release both data and all levels of pointer blocks. */
+        e = sfs_trim_inode(f->fs, &inode, 0);
+        if (!e) sfs_free_inode(f->fs, inum);
     }
-
-    /* Last link: release both data and all levels of pointer blocks. */
-    e = sfs_trim_inode(f->fs, &inode, 0);
-    if (e) { sfs_end_op(f->fs); return e; }
-    sfs_free_inode(f->fs, inum);
-    sfs_end_op(f->fs);
-    return 0;
+    return (int)sfs_end_op(f->fs, e);
 }
 
-/* Remove a dirent by inum; returns 0 if found and removed, -1 if not found */
-static int sfs_remove_dirent_by_inum(sfs_fs_t* fs, int dir_inum, int target_inum) {
-    sfs_inode_t dir_inode;
-    if (sfs_read_inode(fs, dir_inum, &dir_inode) != ERR_OK) return -1;
-    uint32_t max_entries = dir_inode.size / sizeof(sfs_dirent_t);
-    uint8_t* tmp = kmalloc(2 * SFS_BLOCK_SIZE);
-    if (!tmp) return -1;
-    for (uint32_t i = 0; i < max_entries; i++) {
-        uint32_t byte_off = i * sizeof(sfs_dirent_t);
-        uint32_t bi = byte_off / SFS_BLOCK_SIZE;
-        uint32_t off = byte_off % SFS_BLOCK_SIZE;
-
-        int phys = sfs_inode_get_block(fs, &dir_inode, bi, 0);
-        if (phys < 0) { kfree(tmp); return -1; }
-        if (sfs_read_data(fs, (uint32_t)phys, tmp) != ERR_OK) { kfree(tmp); return -1; }
-        if (off + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE) {
-            int next_phys = sfs_inode_get_block(fs, &dir_inode, bi + 1, 0);
-            if (next_phys < 0) { kfree(tmp); return -1; }
-            if (sfs_read_data(fs, (uint32_t)next_phys, tmp + SFS_BLOCK_SIZE) != ERR_OK) { kfree(tmp); return -1; }
-        }
-        sfs_dirent_t* de = (sfs_dirent_t*)(tmp + off);
-        if (de->inode == (uint32_t)target_inum) {
-            de->inode = 0;
-            sfs_write_meta(fs, (uint32_t)phys, tmp);
-            kfree(tmp);
-            return 0;
-        }
-    }
-    kfree(tmp);
-    return -1;
-}
+static int sfs_rename_same_dir(vfs_node_t* dir, const char* old_name,
+                               const char* new_name, int allow_same_inode);
 
 static int sfs_vfs_rename(vfs_node_t* old_dir, const char* old_name,
                           vfs_node_t* new_dir, const char* new_name) {
-    if (!old_dir || !old_name || !new_dir || !new_name) return -1;
+    if (!old_dir || !old_name || !new_dir || !new_name) return ERR_INVAL;
+    if (old_dir->fs != new_dir->fs) return ERR_NOSYS;
+    /* SFS readdir vnodes carry the authoritative identity in private_data;
+     * their generic inode slot is not populated on that path. */
     sfs_file_t old_local, new_local;
-    sfs_file_t* old_f = (sfs_file_t*)old_dir->private_data;
-    if (!old_f) {
-        if (sfs_temp_load(old_dir, &old_local) != ERR_OK) return -1;
-        old_f = &old_local;
+    sfs_file_t* old_file = old_dir->private_data;
+    sfs_file_t* new_file = new_dir->private_data;
+    if (!old_file) {
+        err_t e = sfs_temp_load(old_dir, &old_local);
+        if (e) return e;
+        old_file = &old_local;
     }
-    sfs_file_t* new_f = (sfs_file_t*)new_dir->private_data;
-    if (!new_f) {
-        if (sfs_temp_load(new_dir, &new_local) != ERR_OK) return -1;
-        new_f = &new_local;
+    if (!new_file) {
+        err_t e = sfs_temp_load(new_dir, &new_local);
+        if (e) return e;
+        new_file = &new_local;
+    }
+    if (old_file->fs != new_file->fs || old_file->inum != new_file->inum)
+        return ERR_NOSYS;
+    return sfs_rename_same_dir(old_dir, old_name, new_name, 1);
+}
+
+/* Read the full dirent without interpreting an I/O error as absence. */
+static err_t sfs_rename_entry(sfs_fs_t* fs, sfs_inode_t* parent, uint32_t i,
+                              uint8_t* data, uint32_t blocks[2],
+                              uint32_t* count, uint32_t* offset) {
+    const uint32_t byte = i * sizeof(sfs_dirent_t);
+    const uint32_t logical = byte / SFS_BLOCK_SIZE;
+    *offset = byte % SFS_BLOCK_SIZE;
+    *count = *offset + sizeof(sfs_dirent_t) > SFS_BLOCK_SIZE ? 2 : 1;
+    for (uint32_t j = 0; j < *count; j++) {
+        int phys = sfs_inode_get_block(fs, parent, logical + j, 0);
+        if (phys < 0) return ERR_IO;
+        blocks[j] = (uint32_t)phys;
+        err_t err = sfs_read_data(fs, blocks[j], data + j * SFS_BLOCK_SIZE);
+        if (err) return err;
+    }
+    return ERR_OK;
+}
+
+/* Same-directory regular-file rename: change the name in place, keeping
+ * inode, file data, open references and link count unchanged. */
+static int sfs_rename_same_dir(vfs_node_t* dir, const char* old_name,
+                               const char* new_name, int allow_same_inode) {
+    sfs_file_t local;
+    sfs_file_t* f = (sfs_file_t*)dir->private_data;
+    if (!f) {
+        err_t err = sfs_temp_load(dir, &local);
+        if (err) return err;
+        f = &local;
+    }
+    sfs_fs_t* fs = f->fs;
+    if (!fs->journal_active) return ERR_NOSYS;
+    err_t err = mutex_lock(&fs->journal_lock, (uint64_t)-1);
+    if (err) return err;
+    if (fs->journal_failed) { err = ERR_IO; goto done; }
+
+    sfs_inode_t parent, source;
+    err = sfs_read_inode(fs, f->inum, &parent);
+    if (err) goto done;
+    if (parent.type != SFS_TYPE_DIR) { err = ERR_INVAL; goto done; }
+    if (parent.size % sizeof(sfs_dirent_t)) { err = ERR_IO; goto done; }
+    process_t* proc = current_thread ? current_thread->proc : NULL;
+    uint32_t uid = proc ? proc->euid : 0;
+    /* Legacy mkdir records 0644 for directories; root already has search
+     * access on these volumes. Keep the exact legacy mode exception limited
+     * to root, and keep owner/search and non-shared checks on owned media. */
+    int legacy_root_dir = fs->sb.magic != SFS_MAGIC_OWNERS &&
+                          uid == 0 && parent.mode == 0644;
+    if (parent.uid != uid || (parent.mode & 022) ||
+        ((parent.mode & 0300) != 0300 && !legacy_root_dir)) {
+        err = ERR_PERM;
+        goto done;
     }
 
-    int inum = sfs_lookup(old_f->fs, old_f->inum, old_name);
-    if (inum < 0) return -1;
-
-    sfs_begin_op(old_f->fs);
-
-    /* If target exists, atomically replace it */
-    int target_inum = sfs_lookup(new_f->fs, new_f->inum, new_name);
-    if (target_inum >= 0) {
-        if (target_inum == inum) {
-            sfs_end_op(old_f->fs);
-            return 0;
+    const uint32_t entries = parent.size / sizeof(sfs_dirent_t);
+    uint8_t data[2 * SFS_BLOCK_SIZE];
+    uint32_t blocks[2], count, off, found = entries, target = 0;
+    for (uint32_t i = 0; i < entries; i++) {
+        err = sfs_rename_entry(fs, &parent, i, data, blocks, &count, &off);
+        if (err) goto done;
+        const sfs_dirent_t* entry = (const sfs_dirent_t*)(data+off);
+        if (!entry->inode) continue;
+        if (!kstrncmp(entry->name, new_name, SFS_NAME_MAX)) {
+            if (!allow_same_inode) { err = ERR_EXIST; goto done; }
+            target = entry->inode;
         }
-        if (sfs_remove_dirent_by_inum(old_f->fs, old_f->inum, target_inum) == 0) {
-            sfs_free_inode(old_f->fs, target_inum);
-        }
+        if (!kstrncmp(entry->name, old_name, SFS_NAME_MAX)) found = i;
     }
+    if (found == entries) { err = ERR_NOENT; goto done; }
+    err = sfs_rename_entry(fs, &parent, found, data, blocks, &count, &off);
+    if (err) goto done;
+    sfs_dirent_t* entry = (sfs_dirent_t*)(data+off);
+    err = sfs_read_inode(fs, (int)entry->inode, &source);
+    if (err) goto done;
+    if (source.type != SFS_TYPE_FILE) { err = ERR_INVAL; goto done; }
+    if (target) { err = target == entry->inode ? ERR_OK : ERR_EXIST; goto done; }
+    kmemset(entry->name, 0, sizeof entry->name);
+    kstrncpy(entry->name, new_name, sizeof entry->name - 1);
+    err = journal_publish_metadata(fs->bdev, fs->journal_start, blocks, data, count);
+    if (!err) {
+        /* Publish both home cache images before checkpoint. Directory
+         * readers hold journal_lock, so can't see a cross-sector mix. */
+        for (uint32_t i = 0; i < count && !err; i++)
+            err = block_write(fs->bdev, blocks[i], 1, data + i*SFS_BLOCK_SIZE);
+        if (!err) err = journal_checkpoint(fs->bdev, fs->journal_start);
+    }
+    /* Once publication has been attempted, recovery is the only safe way
+     * to resolve an uncertain media result or an unexpectedly dirty log. */
+    if (err) { fs->journal_failed = 1; err = ERR_IO; }
+done:
+    mutex_unlock(&fs->journal_lock);
+    return err;
+}
 
-    if (sfs_add_dirent(new_f->fs, new_f->inum, new_name, inum) != ERR_OK) {
-        sfs_end_op(old_f->fs);
-        return -1;
-    }
-    /* Remove old entry only if old and new dirs are different */
-    if (old_f->inum != new_f->inum || kstrcmp(old_name, new_name) != 0)
-        sfs_remove_dirent(old_f->fs, old_f->inum, old_name);
-    sfs_end_op(old_f->fs);
-    return 0;
+static int sfs_vfs_rename_local(vfs_node_t* dir, const char* old_name, const char* new_name) {
+    return sfs_rename_same_dir(dir, old_name, new_name, 0);
 }
 
 static int sfs_vfs_symlink(vfs_node_t* dir, const char* name, const char* target) {
@@ -1077,15 +1203,19 @@ static int sfs_vfs_symlink(vfs_node_t* dir, const char* name, const char* target
         dir_f = &dir_local;
     }
 
-    if (sfs_lookup(dir_f->fs, dir_f->inum, name) >= 0) return -1;
-
-    sfs_begin_op(dir_f->fs);
-
-    int inum = sfs_alloc_inode(dir_f->fs);
-    if (inum < 0) { sfs_end_op(dir_f->fs); return -1; }
+    int found = sfs_lookup(dir_f->fs, dir_f->inum, name);
+    if (found != ERR_NOENT) return found < 0 ? found : ERR_EXIST;
 
     sfs_inode_t inode;
     kmemset(&inode, 0, sizeof(inode));
+    err_t owner = sfs_set_creator(dir_f->fs, &inode);
+    if (owner) return owner;
+    err_t begin = sfs_begin_op(dir_f->fs);
+    if (begin) return begin;
+
+    int inum = sfs_alloc_inode(dir_f->fs);
+    if (inum < 0) return (int)sfs_end_op(dir_f->fs, inum);
+
     inode.type = SFS_TYPE_SYMLINK;
     inode.mode = 0777;
     uint64_t now = hal_timer_get_ticks();
@@ -1105,24 +1235,18 @@ static int sfs_vfs_symlink(vfs_node_t* dir, const char* name, const char* target
     tmp_node.private_data = &tmp_f;
     tmp_node.size = 0;
 
-    int64_t written = sfs_vfs_write(&tmp_node, target, kstrlen(target), 0);
-    if (written < 0) {
-        sfs_free_inode(dir_f->fs, inum);
-        sfs_end_op(dir_f->fs);
-        return -1;
+    size_t target_len = kstrlen(target);
+    int64_t written = sfs_write_in_op(&tmp_node, target, target_len, 0);
+    err_t err = written < 0 ? (err_t)written :
+                (uint64_t)written != target_len ? ERR_NOSPACE : ERR_OK;
+    if (!err) err = sfs_write_inode(dir_f->fs, inum, &tmp_f.inode);
+    if (!err) err = sfs_add_dirent(dir_f->fs, dir_f->inum, name, inum);
+    if (err && !dir_f->fs->journal_failed) {
+        err_t cleanup = sfs_trim_inode(dir_f->fs, &tmp_f.inode, 0);
+        if (!cleanup) sfs_free_inode(dir_f->fs, inum);
+        else err = cleanup;
     }
-    inode = tmp_f.inode;
-
-    sfs_write_inode(dir_f->fs, inum, &inode);
-
-    if (sfs_add_dirent(dir_f->fs, dir_f->inum, name, inum) != ERR_OK) {
-        sfs_free_inode(dir_f->fs, inum);
-        sfs_end_op(dir_f->fs);
-        return -1;
-    }
-
-    sfs_end_op(dir_f->fs);
-    return 0;
+    return (int)sfs_end_op(dir_f->fs, err);
 }
 
 static int sfs_vfs_readlink(vfs_node_t* node, char* buf, uint64_t size) {
@@ -1165,22 +1289,21 @@ static int sfs_vfs_link(vfs_node_t* dir, const char* name, vfs_node_t* target) {
         tgt_f = &tgt_local;
     }
 
-    if (sfs_lookup(dir_f->fs, dir_f->inum, name) >= 0) return -1;
+    int found = sfs_lookup(dir_f->fs, dir_f->inum, name);
+    if (found != ERR_NOENT) return found < 0 ? found : ERR_EXIST;
 
-    sfs_begin_op(dir_f->fs);
+    err_t begin = sfs_begin_op(dir_f->fs);
+    if (begin) return begin;
 
     int inum = tgt_f->inum;
-    if (sfs_add_dirent(dir_f->fs, dir_f->inum, name, inum) != ERR_OK) {
-        sfs_end_op(dir_f->fs);
-        return -1;
-    }
-
     sfs_inode_t inode;
-    sfs_read_inode(tgt_f->fs, inum, &inode);
-    inode.nlink++;
-    sfs_write_inode(tgt_f->fs, inum, &inode);
-    sfs_end_op(dir_f->fs);
-    return 0;
+    err_t err = sfs_read_inode(tgt_f->fs, inum, &inode);
+    if (!err) err = sfs_add_dirent(dir_f->fs, dir_f->inum, name, inum);
+    if (!err) {
+        inode.nlink++;
+        err = sfs_write_inode(tgt_f->fs, inum, &inode);
+    }
+    return (int)sfs_end_op(dir_f->fs, err);
 }
 
 err_t sfs_format(block_dev_t* bdev) {
@@ -1229,7 +1352,7 @@ err_t sfs_format(block_dev_t* bdev) {
     uint32_t inode_block = sb.inode_table_start;
     uint8_t inode_buf[SFS_BLOCK_SIZE];
     block_read(bdev, inode_block, 1, inode_buf);
-    kmemcpy(inode_buf, &root_inode, sizeof(sfs_inode_t));
+    sfs_inode_encode(sb.magic, inode_buf, 0, &root_inode);
     block_write(bdev, inode_block, 1, inode_buf);
 
     block_sync_dev(bdev);
@@ -1261,6 +1384,7 @@ err_t sfs_mount(block_dev_t* bdev) {
     fs->journal_active = 1;
     mutex_init(&fs->bmap_lock);
     mutex_init(&fs->append_lock);
+    mutex_init(&fs->journal_lock);
 
     /* Recover journal before reading superblock */
     int journal_dirty = 0;
@@ -1299,6 +1423,8 @@ err_t sfs_mount(block_dev_t* bdev) {
     fs->vfs_fs.root = &fs->root_node;
     fs->vfs_fs.ops = &sfs_ops;
     fs->vfs_fs.mappable=1;
+    fs->vfs_fs.share_regular_pos=1;
+    fs->vfs_fs.strict_dir_search = fs->sb.magic == SFS_MAGIC_OWNERS;
     fs->vfs_fs.watch_content = 1;
 
     sfs_file_t* rf = kmalloc(sizeof(sfs_file_t));
@@ -1330,3 +1456,87 @@ err_t sfs_mount(block_dev_t* bdev) {
 }
 
 int sfs_get_block_size(void) { return SFS_BLOCK_SIZE; }
+
+#ifdef SFS_SELF_TEST
+#include "test_framework.h"
+
+/* This device never becomes a VFS mount and never touches the boot disk. */
+#define SFS_END_TEST_BLOCKS 512
+/* Allocate only when the fixture runs, not in the EFI-loaded kernel image. */
+static uint8_t* end_test_disk;
+static unsigned end_test_mode, end_test_commit, end_test_journal_writes, end_test_hits;
+static err_t end_test_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
+    if (lba >= dev->block_count || count > dev->block_count - lba) return ERR_INVAL;
+    if (end_test_mode == 2 && end_test_commit == 2 &&
+        lba == SFS_END_TEST_BLOCKS - JOURNAL_BLOCKS) {
+        end_test_hits++;
+        return ERR_IO;
+    }
+    kmemcpy(buf, end_test_disk + lba * SFS_BLOCK_SIZE, count * SFS_BLOCK_SIZE);
+    return ERR_OK;
+}
+
+static err_t end_test_write(block_dev_t* dev, uint64_t lba, uint8_t count, const void* buf) {
+    if (lba >= dev->block_count || count > dev->block_count - lba) return ERR_INVAL;
+    uint32_t type;
+    kmemcpy(&type, buf, sizeof(type));
+    const uint64_t start = SFS_END_TEST_BLOCKS - JOURNAL_BLOCKS;
+    if (lba >= start) end_test_journal_writes++;
+    if (end_test_mode && lba > start && type == JENT_COMMIT) {
+        if (end_test_mode == 1) { end_test_hits++; return ERR_IO; }
+        end_test_commit = 1;
+    } else if (lba == start && end_test_commit == 1) {
+        end_test_commit = 2;
+    }
+    kmemcpy(end_test_disk + lba * SFS_BLOCK_SIZE, buf, count * SFS_BLOCK_SIZE);
+    return ERR_OK;
+}
+
+int sfs_test_mutation_finish_error(void) {
+    static block_dev_t dev = {
+        .name = "sfs-finish-mock", .block_count = SFS_END_TEST_BLOCKS,
+        .block_size = SFS_BLOCK_SIZE, .read = end_test_read, .write = end_test_write,
+    };
+    size_t bytes = (size_t)SFS_END_TEST_BLOCKS * SFS_BLOCK_SIZE;
+    if (!end_test_disk) end_test_disk = kmalloc(bytes);
+    ASSERT_NOT_NULL(end_test_disk, "allocate mock device in the running kernel");
+    kmemset(end_test_disk, 0, bytes);
+    for (unsigned mode = 1; mode <= 2; mode++) {
+        ASSERT_EQ(sfs_format(&dev), ERR_OK, "format disposable memory device");
+        sfs_fs_t fs;
+        kmemset(&fs, 0, sizeof(fs));
+        fs.bdev = &dev;
+        fs.journal_start = SFS_END_TEST_BLOCKS - JOURNAL_BLOCKS;
+        fs.journal_active = 1;
+        mutex_init(&fs.bmap_lock);
+        mutex_init(&fs.journal_lock);
+        ASSERT_EQ(block_read(&dev, 0, 1, &fs.sb), ERR_OK, "load fixture superblock");
+        sfs_file_t root = { .fs = &fs, .inum = (int)fs.sb.root_inode };
+        ASSERT_EQ(sfs_read_inode(&fs, root.inum, &root.inode), ERR_OK, "load fixture root");
+        vfs_node_t dir = { .private_data = &root, .fs = &fs.vfs_fs };
+        ASSERT_TRUE(sfs_vfs_create(&dir, "ordinary", 0) > 0, "healthy create returns inode");
+        end_test_mode = mode;
+        end_test_commit = end_test_hits = 0;
+        int result = mode == 1 ? sfs_vfs_create(&dir, "unconfirmed", 0) :
+                                 sfs_vfs_unlink(&dir, "ordinary");
+        unsigned hits = end_test_hits;
+        end_test_mode = end_test_commit = 0;
+        /* A read can evict an already-dirty home-sector cache line.
+         * Count journal writes here: the denied operation must not
+         * publish a new transaction, regardless of old cache writeback. */
+        unsigned writes = end_test_journal_writes;
+        int denied = sfs_vfs_create(&dir, "subsequent", 0);
+        int additional_write = end_test_journal_writes != writes;
+        ASSERT_EQ(block_sync_dev(&dev), ERR_OK, "drain disposable fixture cache");
+        ASSERT_EQ(hits, 1, "intended failure point reached");
+        ASSERT_EQ(result, ERR_IO, "ordinary operation reports failed finalization");
+        ASSERT_EQ(denied, ERR_IO, "later mutation refused");
+        ASSERT_EQ(additional_write, 0, "no later transaction publication");
+    }
+    /* Cache drained above; no later code uses this private mock device. */
+    kfree(end_test_disk);
+    end_test_disk = NULL;
+    kprintf("[TEST] sfs_mutation_finish_error: PASS\n");
+    return TEST_PASS;
+}
+#endif

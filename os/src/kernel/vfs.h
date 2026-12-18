@@ -71,6 +71,8 @@ typedef struct vfs_node {
 /* Check if current process can access a file with the given mode.
  * Returns 0 on success, negative errno on denial. */
 extern int vfs_access_check(vfs_node_t* node, int want_write);
+int vfs_directory_search(vfs_node_t* node);
+int vfs_strict_directory_checks(void);
 
 #include "file_info.h"
 
@@ -87,6 +89,7 @@ typedef struct vfs_file_ops {
     int     (*unlink)(vfs_node_t* dir, const char* name);
     int     (*link)(vfs_node_t* dir, const char* name, vfs_node_t* target);
     int     (*rename)(vfs_node_t* old_dir, const char* old_name, vfs_node_t* new_dir, const char* new_name);
+    int     (*rename_local)(vfs_node_t* dir, const char* old_name, const char* new_name);
     int     (*stat)(vfs_node_t* node, vfs_stat_t* st);
     int     (*truncate)(vfs_node_t* node, uint64_t size);
     int     (*chmod)(vfs_node_t* node, uint32_t mode);
@@ -109,21 +112,35 @@ typedef struct vfs_fs {
     vfs_file_ops_t* ops;
     int             read_only;
     int             watch_content;
+    int             strict_dir_search; /* persistent Unix directory mode */
     int             mappable; /* finite, seekable storage backing */
+    int             share_regular_pos; /* opt-in positioned files; inert close hook */
 } vfs_fs_t;
 
 typedef struct vfs_path_label vfs_path_label_t;
 
+typedef struct vfs_regular_pos vfs_regular_pos_t;
+
 typedef struct vfs_fd {
     vfs_node_t* node;
-    uint64_t    offset;
+    union {
+        uint64_t offset;  /* used only by legacy, non-shared slots */
+        vfs_regular_pos_t* regular_pos;
+    };
     int         flags;
     int         used;
     unsigned    fd_flags;
+    unsigned    shares_regular_pos;
     uint64_t    opened_path;
     uint64_t    open_cookie;
     vfs_path_label_t* path_label;
 } vfs_fd_t;
+
+/* Keep the boot-resident process descriptor tables at their prior size. */
+_Static_assert(sizeof(vfs_fd_t) == 56, "vfs descriptor slot size");
+static inline vfs_regular_pos_t* vfs_fd_regular_pos(const vfs_fd_t* fd) {
+    return fd->shares_regular_pos ? fd->regular_pos : 0;
+}
 
 err_t vfs_init(void);
 err_t vfs_mount(const char* path, vfs_fs_t* fs);
@@ -148,6 +165,7 @@ int  vfs_create(const char* path, int is_dir);
 int  vfs_unlink(const char* path);
 int  vfs_link(const char* target, const char* linkpath);
 int  vfs_rename(const char* oldpath, const char* newpath);
+int  vfs_rename_local(const char* dir, const char* old_name, const char* new_name);
 int  vfs_mkdir(const char* path);
 int  vfs_rmdir(const char* path);
 int  vfs_stat(const char* path, vfs_stat_t* st);
@@ -165,6 +183,8 @@ const void* vfs_poll_source(int fd,uint64_t cookie);
 int vfs_poll_expected(int fd,uint64_t cookie,int events,int* revents,uint64_t* epochs);
 int vfs_poll_edge(int fd, int events, int* revents, uint64_t epochs[VFS_POLL_EPOCHS]);
 vfs_fd_t* vfs_get_fd_table(void);
+void vfs_regular_pos_hold(vfs_regular_pos_t* pos);
+void vfs_regular_pos_put(vfs_regular_pos_t* pos);
 int vfs_dir_name_at(int fd, uint32_t index, char name[OP_DIR_NAME_CAP]);
 
 #endif

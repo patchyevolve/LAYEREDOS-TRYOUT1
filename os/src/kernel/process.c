@@ -14,6 +14,7 @@
 #include "eventbus.h"
 #include "mqueue.h"
 #include "epoll.h"
+#include "security.h"
 
 /* ASLR helpers */
 #define ASLR_STACK_PAGES 0x100
@@ -55,6 +56,16 @@ err_t process_init(void) {
 /* Keep the parent table slot live throughout the FD/label snapshot. */
 static int proc_inherit(const process_t* parent, void* data) {
     process_t* child=data;
+    /* Copy identity and restrictions before a child can acquire a thread.
+     * A verified updater's grant is tied to that image, not its children. */
+    child->uid = parent->uid;
+    child->euid = parent->euid;
+    child->console_domain = parent->console_domain;
+    child->gid = parent->gid;
+    child->egid = parent->egid;
+    child->caps = parent->caps & ~CAP_OS_UPDATE;
+    child->no_new_privs = parent->no_new_privs;
+    kmemcpy(child->syscall_mask, parent->syscall_mask, sizeof child->syscall_mask);
     cpu_flags_t irq;
     spinlock_acquire(&vfs_global_lock,&irq);
     kmemcpy(child->fds,parent->fds,sizeof child->fds);
@@ -65,6 +76,7 @@ static int proc_inherit(const process_t* parent, void* data) {
     for (unsigned i=0;i<MAX_FDS;i++) if (child->fds[i].used) {
         if (child->fds[i].node) __sync_fetch_and_add(&child->fds[i].node->refcount,1);
         vfs_hold_path_label(child->fds[i].path_label);
+        vfs_regular_pos_hold(vfs_fd_regular_pos(&child->fds[i]));
     }
     spinlock_release(&vfs_global_lock,irq);
     return 0;
@@ -154,7 +166,11 @@ static process_t* create_process(const char* name, pid_t ppid, int new_service) 
     list_add_tail(&process_list, &proc->process_node);
     spinlock_release(&process_lock, _sflags);
 
-    if (ppid > 0) (void)process_inspect(ppid,proc_inherit,proc);
+    if (ppid > 0 && process_inspect(ppid,proc_inherit,proc) != ERR_OK) {
+        process_exit(proc, 1);
+        process_reap(proc);
+        return NULL;
+    }
 
     return proc;
 }
@@ -531,12 +547,14 @@ err_t process_exec_argv(process_t* proc, const void* elf_data, size_t elf_len,
 void process_release_vfs_refs(process_t* proc) {
     vfs_node_t* nodes[MAX_FDS];
     vfs_path_label_t* labels[MAX_FDS];
+    vfs_regular_pos_t* positions[MAX_FDS];
     unsigned count = 0;
     cpu_flags_t flags;
     spinlock_acquire(&vfs_global_lock, &flags);
     for (unsigned i = 0; i < MAX_FDS; ++i) {
         if (proc->fds[i].used) {
             labels[count] = proc->fds[i].path_label;
+            positions[count] = vfs_fd_regular_pos(&proc->fds[i]);
             nodes[count++] = proc->fds[i].node;
         }
         proc->fds[i] = (vfs_fd_t){0};
@@ -546,11 +564,12 @@ void process_release_vfs_refs(process_t* proc) {
      * an inherited copy. As elsewhere, last references run destructors. */
     for (unsigned i = 0; i < count; ++i) {
         vfs_drop_path_label(labels[i]);
+        vfs_regular_pos_put(positions[i]);
         vfs_put_node(nodes[i]);
     }
 }
 
-extern void shell_console_release(uint64_t pid);
+extern void shell_console_release(uint64_t pid, uint64_t domain, int status);
 
 err_t process_exit(process_t* proc, int exit_code) {
     if (!proc) return ERR_INVAL;
@@ -580,7 +599,7 @@ err_t process_exit(process_t* proc, int exit_code) {
      * NOTE: the slot (proc->pid) stays valid for waitpid to collect
      * the exit status — it is cleared by process_reap() instead. */
     if (proc->thread_count <= 0 && current_thread && current_thread->proc == proc) {
-        shell_console_release(proc->pid);
+        shell_console_release(proc->pid, proc->console_domain, exit_code);
         kernel_mq_process_exit(proc->pid);
         process_release_vfs_refs(proc);
         pkgview_drop_writer(proc->pid);
@@ -714,6 +733,23 @@ int process_service_group(process_t* owner, pid_t group, unsigned operation) {
     }
     spinlock_release(&process_lock, flags);
     return seen || operation == OP_SERVICE_QUERY ? live : ERR_NOENT;
+}
+
+int process_console_domain_drained(pid_t domain) {
+    if (!domain) return 0;
+    int drained = 1;
+    cpu_flags_t flags;
+    spinlock_acquire(&process_lock, &flags);
+    for (int i = 0; i < MAX_PROCESSES; ++i) {
+        process_t* p = &process_table[i];
+        if (p->pid && p->console_domain == domain &&
+            (!process_exit_ready(p) || p->threads.next != &p->threads)) {
+            drained = 0;
+            break;
+        }
+    }
+    spinlock_release(&process_lock, flags);
+    return drained;
 }
 
 int process_init_running(void) {

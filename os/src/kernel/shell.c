@@ -31,6 +31,7 @@
 #include "power_request.h"
 #include "boot_info.h"
 #include "shell.h"
+#include "kmsg.h"
 #include "hal.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -1633,17 +1634,11 @@ static void cmd_mv(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     resolve_path(args[1], src, SHELL_LINE_BUF);
     resolve_path(args[2], dst, SHELL_LINE_BUF);
 
-    /* Try atomic rename first */
-    if (vfs_rename(src, dst) == 0) {
-        kprintf("mv: '%s' -> '%s'\n", src, dst);
-        return;
-    }
-
-    /* Fallback: cp + unlink */
-    if (!file_copy(src, dst, "mv")) return;
-    int r = vfs_unlink(src);
-    if (r < 0) kprintf("mv: warning: could not remove src '%s'\n", src);
-    else        kprintf("mv: '%s' -> '%s'\n", src, dst);
+    int err = vfs_rename(src, dst);
+    if (!err) kprintf("mv: '%s' -> '%s'\n", src, dst);
+    else if (err == ERR_EXIST) kprintf("mv: destination already exists\n");
+    else if (err == ERR_NOSYS) kprintf("mv: rename across directories or filesystems is not supported here\n");
+    else kprintf("mv: rename failed (%d)\n", err);
 }
 
 /* ── ln ────────────────────────────────────────────────────────────────── */
@@ -2909,7 +2904,9 @@ static int trusted_boot_file(const char* path) {
 
 static uint64_t session_console_pid;
 static unsigned session_console_allowed;
+static unsigned session_login_required;
 static unsigned session_console_released;
+static uint64_t retired_login_domain;
 static spinlock_t session_console_lock;
 
 int shell_console_power_authorized(const process_t* self) {
@@ -2918,22 +2915,63 @@ int shell_console_power_authorized(const process_t* self) {
 }
 
 int shell_console_claim(process_t* self) {
-    if (!self || self->euid || self->ppid != 1 || self->pid != self->pgid ||
+    if (!self || self->ppid != 1 || self->pid != self->pgid ||
         !__atomic_load_n(&session_console_allowed, __ATOMIC_ACQUIRE)) return ERR_PERM;
+    unsigned locked = __atomic_load_n(&session_login_required, __ATOMIC_ACQUIRE);
     cpu_flags_t flags;
     spinlock_acquire(&session_console_lock, &flags);
-    if (session_console_pid) {
+    int result = ERR_PERM;
+    if (!__atomic_load_n(&session_console_allowed, __ATOMIC_RELAXED)) {
         spinlock_release(&session_console_lock, flags);
-        return ERR_BUSY;
+        return ERR_PERM;
     }
-    tty_set_fg_pgid(self->pgid);
-    __atomic_store_n(&session_console_pid, self->pid, __ATOMIC_RELEASE);
+    if (locked && session_console_pid == self->pid) {
+        /* The admitted session can exec its shell and reclaim its own TTY. */
+        result = ERR_OK;
+    } else if (!self->euid && (!locked || !kstrcmp(self->exe_path, "/login-console.elf"))) {
+        if (session_console_pid || (locked && retired_login_domain)) result = ERR_BUSY;
+        else {
+            tty_set_fg_pgid(self->pgid);
+            __atomic_store_n(&session_console_pid, self->pid, __ATOMIC_RELEASE);
+            result = ERR_OK;
+        }
+    }
     spinlock_release(&session_console_lock, flags);
-    return 0;
+    return result;
+}
+
+int shell_console_enter_user(process_t* self, uint32_t uid, uint32_t gid) {
+    if (!self || uid < 1000 || gid < 1000 || self->uid || self->euid ||
+        self->ppid != 1 || self->pid != self->pgid || self->thread_count != 1 ||
+        !__atomic_load_n(&session_login_required, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&session_console_allowed, __ATOMIC_ACQUIRE) ||
+        kstrcmp(self->exe_path, "/login-console.elf") ||
+        self->pid != __atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE))
+        return ERR_PERM;
+
+    /* Clear every inherited or opened descriptor except the controlling
+     * terminal before entering the user session. Never hold the console
+     * lock across a filesystem close. Only this process can make the call. */
+    for (int fd = 3; fd < VFS_MAX_FDS; ++fd) (void)vfs_close(fd);
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    int result = ERR_PERM;
+    if (session_console_pid == self->pid) {
+        self->console_domain = self->pid;
+        self->caps = 0;
+        self->no_new_privs = 1;
+        self->gid = self->egid = gid;
+        self->uid = self->euid = uid;
+        result = ERR_OK;
+    }
+    spinlock_release(&session_console_lock, flags);
+    return result;
 }
 
 int shell_console_foreground(process_t *self, uint64_t pid) {
-    if (!self || self->euid || self->pid != self->pgid) return ERR_PERM;
+    if (!self || self->pid != self->pgid ||
+        (self->euid && !__atomic_load_n(&session_login_required, __ATOMIC_ACQUIRE)))
+        return ERR_PERM;
     cpu_flags_t flags;
     spinlock_acquire(&session_console_lock, &flags);
     int ret = ERR_PERM;
@@ -2952,16 +2990,43 @@ done:
     return ret;
 }
 
-void shell_console_release(uint64_t pid) {
+void shell_console_release(uint64_t pid, uint64_t domain, int status) {
     if (__atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE) != pid) return;
     cpu_flags_t flags;
     spinlock_acquire(&session_console_lock, &flags);
     if (session_console_pid == pid) {
         tty_set_fg_pgid(0);
-        __atomic_store_n(&session_console_released, 1, __ATOMIC_RELEASE);
+        if (session_login_required && domain == pid && !status)
+            retired_login_domain = domain;
+        else
+            __atomic_store_n(&session_console_released, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&session_console_pid, 0, __ATOMIC_RELEASE);
     }
     spinlock_release(&session_console_lock, flags);
+}
+
+int shell_console_restart(process_t* self) {
+    if (!self || self->pid != 1 || self->uid || self->euid ||
+        !__atomic_load_n(&session_login_required, __ATOMIC_ACQUIRE))
+        return ERR_PERM;
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    uint64_t retired = retired_login_domain;
+    spinlock_release(&session_console_lock, flags);
+    if (!retired || __atomic_load_n(&session_console_released, __ATOMIC_ACQUIRE))
+        return ERR_PERM;
+    /* Never acquire the process table while holding the console lock. */
+    if (!process_console_domain_drained(retired)) return 1;
+    spinlock_acquire(&session_console_lock, &flags);
+    int rc = ERR_PERM;
+    if (retired_login_domain == retired && !session_console_pid &&
+        !__atomic_load_n(&session_console_released, __ATOMIC_ACQUIRE)) {
+        tty_reset_login_console();
+        retired_login_domain = 0;
+        rc = ERR_OK;
+    }
+    spinlock_release(&session_console_lock, flags);
+    return rc;
 }
 
 static int try_native_init(void) {
@@ -2980,7 +3045,8 @@ static int try_native_init(void) {
     int64_t got = bytes ? vfs_read(fd, bytes, (uint64_t)len) : -1;
     vfs_close(fd);
     spinlock_init(&session_console_lock, "native-console");
-    if (trusted_boot_file("/init.console"))
+    const char* console_flag = session_login_required ? "/init.login" : "/init.console";
+    if (trusted_boot_file(console_flag))
         __atomic_store_n(&session_console_allowed, 1, __ATOMIC_RELEASE);
     char init_path[]="/init.elf";
     char* init_argv[]={init_path};
@@ -3016,7 +3082,111 @@ static void service_autostart(void) {
     sched_add_thread(service);
 }
 
+/* No mounted root or userspace is required here. Do not pass input
+ * through the regular shell parser: aliases, scripts, pipes, mounts
+ * and redirection can all have side effects. */
+static void shell_diagnostics(const char* reason, int installed) __attribute__((noreturn));
+static void shell_diagnostics(const char* reason, int installed) {
+    char line[80];
+    unsigned len = 0;
+    int overflow = 0;
+    keyboard_diagnostic_tty();
+    hal_uart_rx_init();
+    hal_enable_irqs();
+    hal_sti();
+    kprintf("\n[RECOVERY] %s\n", reason);
+    kputs("OPERtur read-only boot recovery. Type help.\n" SHELL_PROMPT);
+    for (;;) {
+        cpu_flags_t flags = hal_save_irq();
+        keyboard_irq_handler(NULL, NULL);
+        hal_restore_irq(flags);
+        if (!hal_uart_data_available()) { thread_sleep(10); continue; }
+        int c = hal_uart_getchar();
+        if (c == '\r' || c == '\n') {
+            kputs("\n");
+            line[len] = 0;
+            if (overflow) kputs("Recovery input too long.\n");
+            else if (!kstrcmp(line, "help"))
+                kputs("help status version meminfo disks log poweroff\n");
+            else if (!kstrcmp(line, "status"))
+                kprintf("[RECOVERY] %s\n", reason);
+            else if (!kstrcmp(line, "version")) cmd_version(NULL, 0, NULL, NULL);
+            else if (!kstrcmp(line, "meminfo")) cmd_meminfo(NULL, 0, NULL, NULL);
+            else if (!kstrcmp(line, "disks")) cmd_mount(NULL, 0, NULL, NULL);
+            else if (!kstrcmp(line, "log")) {
+                kputs("Boot log:\n");
+                kmsg_replay(kputchar);
+                kputs("\nEnd of boot log.\n");
+            } else if (!kstrcmp(line, "poweroff")) {
+                if (installed) cmd_poweroff(NULL, 0, NULL, NULL);
+                else hal_poweroff();
+            } else if (len) kputs("Unavailable in read-only boot recovery.\n");
+            len = 0;
+            overflow = 0;
+            kputs(SHELL_PROMPT);
+        } else if (c == '\b' || c == 127) {
+            if (len && !overflow) { --len; kputs("\b \b"); }
+        } else if (c >= ' ' && c <= '~' && !overflow) {
+            if (len + 1 == sizeof line) overflow = 1;
+            else { line[len++] = (char)c; kputchar((char)c); }
+        }
+    }
+}
+
+void shell_run_root_recovery(const char* reason) {
+    shell_diagnostics(reason, 0);
+}
+
+/* This profile is opt-in and has no privileged console fallback. In
+ * particular, /etc/rc and the ordinary parser never see console input. */
+static void shell_lock_login(const char* reason) __attribute__((noreturn));
+static void shell_lock_login(const char* reason) {
+    cpu_flags_t flags;
+    spinlock_acquire(&session_console_lock, &flags);
+    __atomic_store_n(&session_console_allowed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&session_console_released, 1, __ATOMIC_RELEASE);
+    tty_set_fg_pgid(0);
+    spinlock_release(&session_console_lock, flags);
+    shell_diagnostics(reason, 1);
+}
+
+static void shell_run_login_profile(void) __attribute__((noreturn));
+static void shell_run_login_profile(void) {
+    __atomic_store_n(&session_login_required, 1, __ATOMIC_RELEASE);
+    tty_protect_login_console();
+    if (!vfs_strict_directory_checks() || !trusted_boot_file("/init.login") ||
+        !trusted_boot_file("/login-console.elf") || !try_native_init() ||
+        !__atomic_load_n(&session_console_allowed, __ATOMIC_ACQUIRE))
+        shell_diagnostics("Login unavailable; privileged console remains locked.", 1);
+
+    keyboard_diagnostic_tty();
+    uint64_t start = hal_timer_get_ns();
+    unsigned idle = 0;
+    kputs("[LOGIN] Waiting for the local login service.\n");
+    for (;;) {
+        eventbus_dispatch();
+        if (smp_this_cpu()->need_reschedule) schedule();
+        if (__atomic_load_n(&session_console_released, __ATOMIC_ACQUIRE) ||
+            !process_init_running())
+            shell_lock_login("Login console exited; privileged console remains locked.");
+        cpu_flags_t flags = hal_save_irq();
+        keyboard_irq_handler(NULL, NULL);
+        hal_restore_irq(flags);
+        if (__atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE)) {
+            start = hal_timer_get_ns();
+            idle = 0;
+            hal_uart_poll_into_tty();
+            tty_dispatch_signals();
+        } else if (hal_timer_get_ns() - start >= 30000000000ULL || ++idle >= 6000) {
+            shell_lock_login("Login console did not start; privileged console remains locked.");
+        }
+        thread_sleep(5);
+    }
+}
+
 void shell_run(void) {
+    if (!opertur_diag_build && vfs_find_nofollow("/init.login"))
+        shell_run_login_profile();
     kprintf("\n");
     if (boot_info_is_efi()) {
         keyboard_diagnostic_tty();

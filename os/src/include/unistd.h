@@ -111,6 +111,7 @@ extern gid_t getgid(void);
 extern gid_t getegid(void);
 extern int setuid(uid_t uid);
 extern int setgid(gid_t gid);
+extern int console_enter_user(uid_t uid, gid_t gid);
 
 /* ---- Random ---- */
 extern ssize_t getrandom(void* buf, size_t count, unsigned int flags);

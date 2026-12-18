@@ -531,6 +531,12 @@ int child_event_next(uint64_t after, struct child_event *out) {
     return (int)ret;
 }
 
+int console_enter_user(uid_t uid, gid_t gid) {
+    long ret = __syscall2(SYS_CONSOLE_ENTER_USER, uid, gid);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return 0;
+}
+
 int console_claim(void) {
     long ret = __syscall0(SYS_CONSOLE_CLAIM);
     if (ret < 0) { errno = (int)(-ret); return -1; }
@@ -556,8 +562,20 @@ int unlink(const char* path) {
 }
 
 
+int file_rename_local(const char* old_name, const char* new_name) {
+    long ret = __syscall2(SYS_RENAME_LOCAL, (long)old_name, (long)new_name);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return 0;
+}
+
 int file_lstat(const char* path, vfs_stat_t* out) {
     long ret = __syscall2(SYS_LSTAT, (long)path, (long)out);
+    if (ret < 0) { errno = (int)(-ret); return -1; }
+    return (int)ret;
+}
+
+int file_fstat(int fd, vfs_stat_t* out) {
+    long ret = __syscall2(SYS_FSTAT, (long)fd, (long)out);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return (int)ret;
 }

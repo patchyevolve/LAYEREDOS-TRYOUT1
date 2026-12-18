@@ -18,6 +18,7 @@
 /* ── Lifecycle ──────────────────────────────────────────────────────────── */
 void shell_init(void);
 void shell_run(void);
+void shell_run_root_recovery(const char* reason) __attribute__((noreturn));
 int  shell_source(const char* path);
 
 /* ── Pipe / redirection engine (used by built-ins that want to be pipeable) */

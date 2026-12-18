@@ -14,7 +14,7 @@
 ## Concurrency & Locking
 - [ ] **Lock ordering documented**: Every new lock must declare its ordering relative to existing locks. Check DEPENDENCIES.md.
 - [ ] **No lock held across `tcp_send_pkt()`**: `tcp_lock` must be released before calling `tcp_send_pkt()` — NDP/ARP resolution may re-enter TCP via `eth_rx_poll()`.
-- [ ] **`sched_queue_lock` → `join_queue.lock` is forbidden**: This ordering would ABBA with the existing `join_queue.lock` → `sched_queue_lock` path in `thread_join`. Use `sched_kill_thread` pattern (release `sched_queue_lock` before `sched_wake`).
+- [ ] **Completion lock → completion wait queue → `sched_queue_lock`**: A join publishes its waiter while still holding the completion predicate lock. Never acquire a completion lock under the scheduler run-queue lock.
 - [ ] **Per-CPU data accessed only via `sched_pcp()`**: Never index `per_cpu_data[]` with a cached cpu_id across a lock drop — the thread may have migrated. Re-read `smp_cpu_id()` after re-acquiring locks.
 - [ ] **RDTSC-based timers must use per-CPU state**: Shared `static uint64_t last_xxx` values race when multiple vCPUs call `schedule()` concurrently. Store in `per_cpu_data_t`.
 - [ ] **`apic_write()` / `apic_read()` require mapped MMIO**: if `apic_x2apic == 0` and `apic_mmio == NULL`, these are silent no-ops. Guarantee `apic_init()` succeeded before any APIC ICR/SVR/timer access.
@@ -24,7 +24,7 @@
 - [ ] **No thread in >1 run queue**: `sched_remove_thread_locked()` must be called before `sched_add_thread_locked()` for the same thread. Double-queuing corrupts both queues.
 - [ ] **Queue contention must not discard a reschedule request**: the nonblocking queue lookup may fall back to idle, but must leave a retry pending. An idle CPU masks local IRQs, rechecks pending/local runnable work, then uses adjacent STI and HLT. Early boot and emulated APs cannot rely on a periodic local tick to recover a missed wake.
 - [ ] **`next->cr3` must be a valid PML4**: GP fault at `sched.c:619` means `pick_next()` returned a thread with a corrupted or freed page table. Caused by shared run queue corruption on TCG.
-- [ ] **`sched_reap_zombies()` skips threads with `join_queue.count > 0`**: Otherwise the TCB is freed while a joiner holds `join_queue.lock` reading `exit_code`.
+- [ ] **Kernel joins own completion records, never TCBs**: An opt-in creator owns one handle until successful join or discard; the worker owns the other reference until reaping. Detached workers allocate no record. Exit publishes status before notifying waiters, and the reaper never consults wait-queue length when reclaiming the vacated stack.
 - [ ] **`check_sleepers()` moves state to `THREAD_READY` after acquiring `sched_queue_lock`**: Moving state before the lock means the thread could be in `THREAD_READY` with no run queue entry if lock contention fails.
 
 ## Process / VMM Invariants

@@ -143,7 +143,7 @@ static int tmpfs_vfs_readdir(vfs_node_t* node, uint32_t index, vfs_node_t** out)
     tmpfs_dirent_t* d = f->entries;
     uint32_t i = 0;
     while (d && i < index) { d = d->next; i++; }
-    if (!d) { spinlock_release(&tmpfs_from_node(node)->lock, _sflags); return -1; }
+    if (!d) { spinlock_release(&tmpfs_from_node(node)->lock, _sflags); return ERR_NOENT; }
 
     vfs_node_t* child = kmalloc(sizeof(vfs_node_t));
     if (!child) { spinlock_release(&tmpfs_from_node(node)->lock, _sflags); return -1; }
@@ -209,7 +209,7 @@ static int tmpfs_vfs_stat(vfs_node_t* node, vfs_stat_t* st) {
     st->size  = f->size;
     st->inode = (uint64_t)(uintptr_t)f;
     st->mode  = (f->type == TMPFS_TYPE_DIR) ? (0644 | (1 << 16)) : 0644;
-    st->flags = node->flags;
+    st->flags = node->flags | (f->type == TMPFS_TYPE_FILE ? OP_FILE_REGULAR : 0);
     st->atime = 0;
     st->mtime = 0;
     st->ctime = 0;
@@ -381,6 +381,7 @@ err_t tmpfs_mount(vfs_fs_t** out_fs) {
     fs->vfs_fs.root = &fs->root_node;
     fs->vfs_fs.ops = &tmpfs_ops;
     fs->vfs_fs.mappable=1;
+    fs->vfs_fs.share_regular_pos=1;
     fs->vfs_fs.watch_content = 1;
 
     kmemset(&fs->root_node, 0, sizeof(fs->root_node));

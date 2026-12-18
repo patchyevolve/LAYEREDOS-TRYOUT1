@@ -240,9 +240,9 @@ static int relocate_seed(const seed_relocation_t* r) {
     for (uint32_t i = 0; i < sb->total_inodes; i++) {
         if (!(imap[i / 8] & (1U << (i % 8)))) continue;
         uint32_t sector = sb->inode_table_start + i / SFS_INODES_PER_BLOCK;
-        size_t offset = (i % SFS_INODES_PER_BLOCK) * sizeof(sfs_inode_t);
+        unsigned slot = i % SFS_INODES_PER_BLOCK;
         sfs_inode_t inode;
-        kmemcpy(&inode, r->image + sector * BLOCK_SIZE + offset, sizeof(inode));
+        sfs_inode_decode(sb->magic, r->image + sector * BLOCK_SIZE, slot, &inode);
         if (inode.type < SFS_TYPE_FILE || inode.type > SFS_TYPE_SYMLINK ||
             (i == sb->root_inode && inode.type != SFS_TYPE_DIR) ||
             (sb->magic == SFS_MAGIC_V1 && inode.triple_indirect) ||
@@ -259,7 +259,7 @@ static int relocate_seed(const seed_relocation_t* r) {
         inode.indirect = indirect;
         inode.double_indirect = double_indirect;
         inode.triple_indirect = triple_indirect;
-        kmemcpy(seed_copy_block(r, sector) + offset, &inode, sizeof(inode));
+        sfs_inode_encode(sb->magic, seed_copy_block(r, sector), slot, &inode);
     }
     return 1;
 }

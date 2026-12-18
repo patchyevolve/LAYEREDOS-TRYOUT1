@@ -26,6 +26,20 @@ static void claim_thread(thread_t* t) {
     t->state = THREAD_RUNNING;
 }
 
+struct thread_completion {
+    spinlock_t lock;
+    wait_queue_t waiters;
+    unsigned refs;
+    int done;
+    int exit_code;
+};
+
+static void thread_completion_put(thread_completion_t* completion) {
+    if (completion &&
+        __atomic_sub_fetch(&completion->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        kfree(completion);
+}
+
 uint64_t next_thread_id = 1;
 static uint64_t kernel_cr3 = 0;
 static thread_t* idle_thr = NULL;  /* CPU 0 (BSP) idle thread */
@@ -232,14 +246,9 @@ void sched_reap_zombies(void) {
     thread_t* t = all_threads_head;
     while (t && n_reap < MAX_REAP_BATCH) {
         thread_t* next = t->all_next;
-        cpu_flags_t jflags;
         if (t->state == THREAD_TERMINATED && !thread_on_cpu(t) && t != idle_thr) {
-            spinlock_acquire(&t->join_queue.lock, &jflags);
-            if (t->join_queue.count == 0) {
-                all_threads_remove(t);
-                to_reap[n_reap++] = t;
-            }
-            spinlock_release(&t->join_queue.lock, jflags);
+            all_threads_remove(t);
+            to_reap[n_reap++] = t;
         }
         t = next;
     }
@@ -257,6 +266,9 @@ void sched_reap_zombies(void) {
          * rsp from the reallocated memory → UAF crash. */
         if (rt->rq_next || rt->rq_prev)
             sched_remove_thread(rt);
+        /* Completion is independent of the TCB/stack and may outlive both. */
+        thread_completion_t* completion = rt->completion;
+        thread_completion_put(completion);
         /* The bootstrap context does not own a PMM stack allocation. */
         if (!rt->block_phys) continue;
         uint64_t base = rt->block_phys;
@@ -750,12 +762,13 @@ thread_t* thread_alloc(void) {
     tcb->stack_guard_entry = *guard;
     *guard = 0;
     vmm_flush_tlb_page(guard_virt);
-    wait_queue_init(&tcb->join_queue);
+    tcb->completion = NULL;
     return tcb;
 }
 
-thread_t* thread_create(void (*func)(void*), void* arg,
-                        int priority, const char* name) {
+static thread_t* thread_create_internal(void (*func)(void*), void* arg,
+                                        int priority, const char* name,
+                                        thread_completion_t* completion) {
     thread_t* tcb = thread_alloc();
     if (!tcb) return NULL;
     uint64_t* sp = (uint64_t*)((uint8_t*)tcb->kernel_stack + tcb->kernel_stack_size);
@@ -777,10 +790,33 @@ thread_t* thread_create(void (*func)(void*), void* arg,
     tcb->age_ticks = 0;
     tcb->cpu_affinity = 0xFF;  /* allow all CPUs by default (up to 8) */
     kstrncpy(tcb->name, name ? name : "thread", THREAD_NAME_MAX - 1);
+    tcb->completion = completion;
 
     all_threads_add(tcb);
 
     return tcb;
+}
+
+thread_t* thread_create(void (*func)(void*), void* arg,
+                        int priority, const char* name) {
+    return thread_create_internal(func, arg, priority, name, NULL);
+}
+
+thread_t* thread_create_joinable(void (*func)(void*), void* arg,
+                                 int priority, const char* name,
+                                 thread_completion_t** out) {
+    if (!out || *out || !func) return NULL;
+    thread_completion_t* completion = kmalloc(sizeof(*completion));
+    if (!completion) return NULL;
+    spinlock_init(&completion->lock, "thread-completion");
+    wait_queue_init(&completion->waiters);
+    completion->done = 0;
+    completion->exit_code = 0;
+    completion->refs = 2; /* creator and target */
+    thread_t* t = thread_create_internal(func, arg, priority, name, completion);
+    if (!t) { kfree(completion); return NULL; }
+    *out = completion;
+    return t;
 }
 
 void thread_exit(int exit_code) {
@@ -799,10 +835,18 @@ void thread_exit(int exit_code) {
      * If it stays in a foreign run queue, that CPU's pick_next() will later
      * return a freed TCB → UAF → crash (wrong RSP restored on context switch). */
     sched_remove_thread(current_thread);
-    current_thread->exit_code = exit_code;
     current_thread->state = THREAD_ZOMBIE;
-    /* IRQs stay disabled through sched_wake (spinlock save/restore preserves) */
-    sched_wake(&current_thread->join_queue);
+    thread_completion_t* completion = current_thread->completion;
+    if (completion) {
+        cpu_flags_t completion_flags;
+        spinlock_acquire(&completion->lock, &completion_flags);
+        completion->exit_code = exit_code;
+        completion->done = 1;
+        /* Publish status and wake while holding the same condition lock
+         * that join uses to atomically install its waiter. */
+        sched_wake(&completion->waiters);
+        spinlock_release(&completion->lock, completion_flags);
+    }
 
     per_cpu_data_t* pcp_exit = sched_pcp();
     thread_t* next = pick_next(pcp_exit);
@@ -873,29 +917,29 @@ void thread_sleep_monotonic(uint64_t ns) {
     (void)sched_block_until_unlock(key, deadline, &monotonic_sleep_lock, flags);
 }
 
-err_t thread_join(thread_t* t, int* exit_code) {
-    if (!t) return ERR_INVAL;
-    if (t == current_thread) return ERR_INVAL;
-    cpu_flags_t flags;
+void thread_join_discard(thread_completion_t** handle) {
+    if (!handle) return;
+    thread_completion_t* completion = *handle;
+    *handle = NULL;
+    thread_completion_put(completion);
+}
+
+err_t thread_join(thread_completion_t** handle, int* exit_code) {
+    if (!handle || !*handle || !current_thread) return ERR_INVAL;
+    thread_completion_t* completion = *handle;
+    if (completion == current_thread->completion) return ERR_INVAL;
     for (;;) {
-        spinlock_acquire(&t->join_queue.lock, &flags);
-        if (t->state == THREAD_ZOMBIE || t->state == THREAD_TERMINATED) {
-            int code = t->exit_code;
-            spinlock_release(&t->join_queue.lock, flags);
+        cpu_flags_t flags;
+        spinlock_acquire(&completion->lock, &flags);
+        if (completion->done) {
+            int code = completion->exit_code;
+            spinlock_release(&completion->lock, flags);
             if (exit_code) *exit_code = code;
-            break;
+            thread_join_discard(handle);
+            return ERR_OK;
         }
-        if (current_thread->state == THREAD_READY ||
-            current_thread->state == THREAD_RUNNING)
-            sched_remove_thread(current_thread);
-        current_thread->state = THREAD_BLOCKED;
-        current_thread->wq_next = t->join_queue.waiters;
-        t->join_queue.waiters = current_thread;
-        t->join_queue.count++;
-        spinlock_release(&t->join_queue.lock, flags);
-        schedule();
+        sched_block_unlock(&completion->waiters, &completion->lock, flags);
     }
-    return ERR_OK;
 }
 
 void wait_queue_init(wait_queue_t* wq) {
@@ -1467,7 +1511,9 @@ thread_t* sched_find_thread(uint64_t id) {
 int sched_kill_thread(uint64_t id) {
     thread_t* t = sched_find_thread(id);
     if (!t) return -1;
-    if (t->state == THREAD_ZOMBIE || t->state == THREAD_TERMINATED)
+    /* Legacy kill cannot retire a stack or publish a join result. This
+     * unused path must not intercept the normal exit of a joinable worker. */
+    if (t->completion || t->state == THREAD_ZOMBIE || t->state == THREAD_TERMINATED)
         return -1;
     cpu_flags_t qflags;
     spinlock_acquire(&sched_queue_lock, &qflags);
@@ -1476,9 +1522,6 @@ int sched_kill_thread(uint64_t id) {
     timed_cancel_thread_locked(t);
     t->state = THREAD_ZOMBIE;
     spinlock_release(&sched_queue_lock, qflags);
-    /* Wake joiners outside sched_queue_lock to avoid ABBA deadlock
-     * with thread_join (which holds join_queue.lock then acquires sched_queue_lock). */
-    sched_wake(&t->join_queue);
     return 0;
 }
 

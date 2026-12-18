@@ -39,13 +39,13 @@
 | Field | |
 |-------|-|
 | **imports** | pmm.h, vmm.h, kmalloc.h, hal.h, watchdog.h, process.h, smp.h, apic.h, rcu.h, eventbus.h |
-| **exports** | `thread_create()`, `thread_exit()`, `thread_yield()`, `thread_sleep()`, `thread_join()`, `sched_add_thread()`, `sched_remove_thread()`, `schedule()`, `sched_init()`, `sched_init_ap()`, `sched_pcp()`, `pick_next()`, `sched_timer_tick()`, `check_sleepers()`, `sched_reap_zombies()`, `sched_balance_push()`, `sched_find_thread()`, `sched_kill_thread()`, `sched_set_priority()`, `sched_set_thread_affinity()`, `sched_block()`, `sched_wake()`, `sched_place_thread()`, `sched_get_switch_count()`, `current_thread` (via getter), `next_thread_id`, `sched_queue_lock` |
+| **exports** | `thread_create()`, `thread_create_joinable()`, `thread_join_discard()`, `thread_exit()`, `thread_yield()`, `thread_sleep()`, `thread_join()`, `sched_add_thread()`, `sched_remove_thread()`, `schedule()`, `sched_init()`, `sched_init_ap()`, `sched_pcp()`, `pick_next()`, `sched_timer_tick()`, `check_sleepers()`, `sched_reap_zombies()`, `sched_balance_push()`, `sched_find_thread()`, `sched_kill_thread()`, `sched_set_priority()`, `sched_set_thread_affinity()`, `sched_block()`, `sched_wake()`, `sched_place_thread()`, `sched_get_switch_count()`, `current_thread` (via getter), `next_thread_id`, `sched_queue_lock` |
 | **locks (defined)** | `static spinlock_t all_threads_lock`, `spinlock_t sched_queue_lock` |
 | **locks (uses)** | none acquired from other modules |
-| **order** | `all_threads_lock` → `sched_queue_lock` (reap_zombies); `sched_queue_lock` → (must NOT → `join_queue.lock`) |
+| **order** | `all_threads_lock` → `sched_queue_lock`; completion predicate lock → completion wait-queue lock → `sched_queue_lock` |
 | **shared** | `next_thread_id`, `current_thread_global`, `all_threads_head/tail/count`, `sched_switch_count`, `sched_yield_count`, `sched_running`, `kernel_cr3`; per-CPU: `rq_heads/tails/counts[256]`, `priority_bitmap[4]`, `need_reschedule` |
 | **inits after** | pmm_init, vmm_init, hal_init, smp_init |
-| **notes** | ABBA fixed: `sched_kill_thread` releases `sched_queue_lock` before `sched_wake()` (which acquires `join_queue.lock`). Never re-introduce the old ordering. |
+| **notes** | Joinable kernel workers publish a result to an independently owned record and keep normal stack retirement. The unused legacy kill API does not support joinable workers. Never nest a completion lock under the run-queue lock. |
 
 ---
 
@@ -313,11 +313,11 @@
 |-------|-|
 | **imports** | security.h, hal.h, process.h, sched.h, sync.h, kmalloc.h |
 | **exports** | `vfs_open()`, `vfs_close()`, `vfs_read()`, `vfs_write()`, `vfs_stat()`, `vfs_readdir()`, `vfs_mkdir()`, `vfs_rmdir()`, `vfs_unlink()`, `vfs_rename()`, `vfs_chdir()`, `vfs_getcwd()`, `vfs_dup2()`, `vfs_ioctl()`, `vfs_fcntl()`, `vfs_readlink()`, `vfs_writelink()`, `vfs_symlink()`, `vfs_link()`, `vfs_truncate()`, `vfs_chmod()`, `vfs_fchmod()`, `vfs_access()`, `vfs_init()`, `vfs_register_fs()`, `vfs_close_all()` |
-| **locks (defined)** | `spinlock_t vfs_global_lock` (non-static, extern in vfs.h) |
-| **order** | `vfs_global_lock` alone (one global lock for entire VFS — SMP contention point) |
+| **locks (defined)** | `vfs_global_lock` for descriptor state; `vfs_create_lock` mutex for namespace mutations |
+| **order** | Namespace mutex may enclose path resolution and filesystem callbacks; never acquire it while holding a filesystem or descriptor spinlock. Publish events after releasing it. |
 | **shared** | `kernel_fd_table[VFS_MAX_FDS]`, `dentry_cache[64]`, `dentry_cache_age`, `dentry_cache_count`, `root_node`, `mount_table[8]`, `mount_count` |
 | **inits after** | kmalloc_init, pmm_init |
-| **notes** | Single global lock protects all VFS operations. `vfs_read`/`vfs_write` enforce fd access mode (O_WRONLY/O_RDONLY). `vfs_open` does lookup+fill under spinlock (TOCTOU fix). |
+| **notes** | Namespace mutations hold the mutex across operand lookup, validation and change. Directory removal accepts only explicit end-of-directory; read failures cannot be treated as empty. Descriptor I/O enforces open access mode. |
 
 ---
 
@@ -340,8 +340,8 @@
 |-------|-|
 | **imports** | block.h, journal.h, fsck.h, pmm.h, kmalloc.h, hal.h, sync.h |
 | **exports** | `sfs_mount()`, `sfs_format()`, `sfs_unmount()`, SFS VFS operations (sfs_open/read/write/...) |
-| **locks (defined)** | uses `fs_lock` (spinlock_t) and `bmap_lock` (mutex_t) from `sfs_fs_t` |
-| **order** | `fs_lock` → `bmap_lock` (metadata lock before block bitmap mutex) |
+| **locks (defined)** | mount-scoped `journal_lock`, `append_lock` and `bmap_lock` mutexes |
+| **order** | VFS namespace mutex or `append_lock` → `journal_lock` → `bmap_lock` or block I/O. Transaction helpers never acquire the journal mutex recursively. |
 | **notes** | Cross-block dirent: SFS_BLOCK_SIZE=512, sizeof(sfs_dirent_t)=68 → 7.5 entries/block. Every 8th entry spans 2 blocks. |
 
 ---
@@ -405,7 +405,7 @@
 vfs_global_lock (alone)
 cache_lock (alone)
 process_lock (alone)
-sched_queue_lock (alone after ABBA fix — never → join_queue.lock)
+completion predicate lock → completion wait-queue lock → sched_queue_lock
 all_threads_lock → sched_queue_lock
 work_queue.lock → condition wait registration (never execute callbacks under the queue lock)
 

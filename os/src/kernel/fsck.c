@@ -95,7 +95,7 @@ static int fsck_scan_inodes(sfs_fs_t* fs, uint8_t* block_used, uint32_t total_da
             errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.direct[i], 0);
         errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.indirect, 1);
         errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.double_indirect, 2);
-        if (fs->sb.magic == SFS_MAGIC)
+        if (fs->sb.magic != SFS_MAGIC_V1)
             errors += fsck_tree(fs, block_used, total_data_blocks, inum, inode.triple_indirect, 3);
     }
 

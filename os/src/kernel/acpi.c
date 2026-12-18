@@ -423,17 +423,12 @@ int acpi_parse_srat(void) {
 int acpi_parse_slit(void) {
     if (!acpi_available) return -1;
 
-    /* Initialize distance matrix with default values */
+    /* SLIT is optional. Keep sane defaults on every early return. */
     int max_nodes = (numa_node_count > 0) ? numa_node_count : 1;
     for (int i = 0; i < MAX_NUMA_NODES; i++)
         for (int j = 0; j < MAX_NUMA_NODES; j++)
-            numa_distance[i][j] = 0;
-
-    /* If only 1 node, self-distance is 10 */
-    if (max_nodes <= 1) {
-        numa_distance[0][0] = 10;
-        return 0;
-    }
+            numa_distance[i][j] = (i == j) ? 10 : 20;
+    if (max_nodes <= 1) return 0;
 
     rsdp_t* rsdp = acpi_find_rsdp();
     if (!rsdp) return -1;
@@ -481,19 +476,25 @@ int acpi_parse_slit(void) {
             kprintf("[ACPI] SLIT found: length=%u, revision=%u\n",
                     tbl->length, (uint32_t)tbl->revision);
 
-            /* SLIT: header + matrix[num_nodes][num_nodes] of uint8_t distances */
+            /* ACPI SLIT: SDT header, uint64 locality count, then N*N bytes. */
+            const size_t matrix_offset = sizeof(sdt_header_t) + sizeof(uint64_t);
+            if (tbl->length < matrix_offset) continue;
+            uint64_t n;
+            kmemcpy(&n, (const uint8_t*)tbl + sizeof(sdt_header_t), sizeof n);
+            size_t matrix_size = tbl->length - matrix_offset;
+            if (n < (uint64_t)max_nodes || n > matrix_size / n) continue;
+            const uint8_t* matrix = (const uint8_t*)tbl + matrix_offset;
             int nodes_in_slit = max_nodes;
-            uint8_t* matrix = (uint8_t*)((uintptr_t)tbl + sizeof(sdt_header_t));
-            int matrix_size = nodes_in_slit * nodes_in_slit;
-            if ((int)tbl->length < (int)sizeof(sdt_header_t) + matrix_size) {
-                kprintf("[ACPI] SLIT too short: have %u need %u\n",
-                        tbl->length, (uint32_t)(sizeof(sdt_header_t) + matrix_size));
-                continue;
-            }
-
-            for (int row = 0; row < nodes_in_slit && row < MAX_NUMA_NODES; row++)
-                for (int col = 0; col < nodes_in_slit && col < MAX_NUMA_NODES; col++)
-                    numa_distance[row][col] = matrix[row * nodes_in_slit + col];
+            int valid = 1;
+            for (int row = 0; row < max_nodes; row++)
+                for (int col = 0; col < max_nodes; col++) {
+                    uint8_t d = matrix[(uint64_t)row * n + col];
+                    if ((row == col && d != 10) || (row != col && d <= 10)) valid = 0;
+                }
+            if (!valid) continue;
+            for (int row = 0; row < max_nodes; row++)
+                for (int col = 0; col < max_nodes; col++)
+                    numa_distance[row][col] = matrix[(uint64_t)row * n + col];
 
             kprintf("[ACPI] SLIT:");
             for (int r = 0; r < nodes_in_slit && r < MAX_NUMA_NODES; r++) {
@@ -506,11 +507,6 @@ int acpi_parse_slit(void) {
             return 0;
         }
     }
-
-    /* SLIT not found: set default distance (10 self, 20 remote) */
-    for (int i = 0; i < max_nodes; i++)
-        for (int j = 0; j < max_nodes; j++)
-            numa_distance[i][j] = (i == j) ? 10 : 20;
 
     return -1;
 }

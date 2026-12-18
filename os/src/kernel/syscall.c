@@ -763,7 +763,6 @@ static uint64_t sys_chdir(int_frame_t* frame) {
     if (copy_path_from_user(path, input, sizeof(input)) != 0)
         return (uint64_t)(int64_t)ERR_FAULT;
     if (!input[0]) return (uint64_t)(int64_t)ERR_NOENT;
-
     /* Maintain an absolute logical cwd, including relative cd and dot
      * components. This also gives procfs a stable symlink target. */
     size_t used = 1;
@@ -774,6 +773,25 @@ static uint64_t sys_chdir(int_frame_t* frame) {
         used = kstrlen(proc->cwd);
         kmemcpy(kpath, proc->cwd, used);
         spinlock_release(&vfs_global_lock, cwd_irq);
+    }
+    if (vfs_strict_directory_checks()) {
+        /* Use the same captured path and cwd for the permission walk and
+         * logical cwd. Do not reread user memory after validating it. */
+        char walked[512];
+        const char* check = input;
+        if (input[0] != '/') {
+            size_t suffix = kstrlen(input);
+            if (!used || used + 1 + suffix >= sizeof walked)
+                return (uint64_t)(int64_t)ERR_NAMETOOLONG;
+            kmemcpy(walked, kpath, used);
+            size_t base = used;
+            if (walked[base - 1] != '/') walked[base++] = '/';
+            kmemcpy(walked + base, input, suffix + 1);
+            check = walked;
+        }
+        vfs_node_t* dir = vfs_find(check);
+        if (!dir) return (uint64_t)(int64_t)ERR_NOENT;
+        if (vfs_directory_search(dir)) return (uint64_t)(int64_t)ERR_PERM;
     }
     for (const char* it = input; *it;) {
         while (*it == '/') ++it;
@@ -795,11 +813,10 @@ static uint64_t sys_chdir(int_frame_t* frame) {
     kpath[used] = 0;
 
     /* Verify the path names a directory. */
-    vfs_stat_t st;
-    if (vfs_stat(kpath, &st) != 0)
-        return (uint64_t)(int64_t)ERR_NOENT;
-
-    if (!(st.flags & OP_FILE_DIRECTORY)) return (uint64_t)(int64_t)ERR_INVAL;
+    vfs_node_t* dir = vfs_find(kpath);
+    if (!dir) return (uint64_t)(int64_t)ERR_NOENT;
+    int search = vfs_directory_search(dir);
+    if (search) return (uint64_t)(int64_t)search;
     cpu_flags_t irq;
     spinlock_acquire(&vfs_global_lock, &irq);
     kstrncpy(proc->cwd, kpath, sizeof(proc->cwd) - 1);
@@ -1219,10 +1236,7 @@ static uint64_t sys_unlink(int_frame_t* frame) {
     int path_error=copy_file_path_from_user((const char*)frame->rdi, path, sizeof path);
     if (path_error) return (uint64_t)(int64_t)path_error;
     if (path[0] != '/' || !path[1]) return (uint64_t)(int64_t)ERR_INVAL;
-    vfs_node_t* node = vfs_find_nofollow(path);
-    if (!node) return (uint64_t)(int64_t)ERR_NOENT;
-    if (node->flags & 1) return (uint64_t)(int64_t)ERR_INVAL;
-    return vfs_unlink(path) == 0 ? 0 : (uint64_t)(int64_t)ERR_IO;
+    return (uint64_t)(int64_t)vfs_unlink(path);
 }
 
 static uint64_t sys_pipe(int_frame_t* frame) {
@@ -2266,6 +2280,22 @@ static uint64_t sys_readlink(int_frame_t* frame) {
     return (uint64_t)ret;
 }
 
+static uint64_t sys_rename_local(int_frame_t* frame) {
+    char old_name[64], new_name[64], cwd[256];
+    int err = strncpy_from_user(old_name, (const void*)frame->rdi, sizeof old_name);
+    if (err < 0) return (uint64_t)(int64_t)err;
+    err = strncpy_from_user(new_name, (const void*)frame->rsi, sizeof new_name);
+    if (err < 0) return (uint64_t)(int64_t)err;
+    process_t* proc = current_thread ? current_thread->proc : NULL;
+    if (!proc) return (uint64_t)(int64_t)ERR_INVAL;
+    cpu_flags_t irq;
+    spinlock_acquire(&vfs_global_lock, &irq);
+    kmemcpy(cwd, proc->cwd, sizeof cwd);
+    spinlock_release(&vfs_global_lock, irq);
+    cwd[sizeof cwd-1] = 0;
+    return (uint64_t)(int64_t)vfs_rename_local(cwd, old_name, new_name);
+}
+
 static uint64_t sys_rmdir(int_frame_t* frame) {
     const char* path = (const char*)frame->rdi;
     char kpath[256];
@@ -2504,6 +2534,24 @@ static uint64_t sys_console_claim(int_frame_t* frame) {
     return (uint64_t)(int64_t)shell_console_claim(current_thread ? current_thread->proc : NULL);
 }
 extern int shell_console_foreground(process_t* self, uint64_t pid);
+extern int shell_console_enter_user(process_t* self, uint32_t uid, uint32_t gid);
+
+static uint64_t sys_console_enter_user(int_frame_t* frame) {
+    if (frame->rdi != (uint32_t)frame->rdi || frame->rsi != (uint32_t)frame->rsi)
+        return (uint64_t)(int64_t)ERR_INVAL;
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    return (uint64_t)(int64_t)shell_console_enter_user(self, (uint32_t)frame->rdi,
+                                                       (uint32_t)frame->rsi);
+}
+
+extern int shell_console_restart(process_t* self);
+
+static uint64_t sys_console_restart(int_frame_t* frame) {
+    (void)frame;
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    return (uint64_t)(int64_t)shell_console_restart(self);
+}
+
 static uint64_t sys_console_foreground(int_frame_t* frame) {
     return (uint64_t)(int64_t)shell_console_foreground(current_thread ? current_thread->proc : NULL, frame->rdi);
 }
@@ -2694,6 +2742,9 @@ static syscall_fn syscall_table[] = {
     sys_init_power,                /* 125 */
     sys_os_update_stage,           /* 126 */
     sys_pkg_writer,                /* 127 */
+    sys_console_enter_user,        /* 128 */
+    sys_console_restart,           /* 129 */
+    sys_rename_local,              /* 130 */
 };
 
 void syscall_init(void) {

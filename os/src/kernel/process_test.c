@@ -3,6 +3,7 @@
 #include "process.h"
 #include "sched.h"
 #include "vfs.h"
+#include "security.h"
 
 #ifdef PROCESS_SELF_TEST
 
@@ -68,11 +69,25 @@ static int test_process_fork_basic(void) {
     process_t* parent = process_create("fork-parent", 1);
     ASSERT_NOT_NULL(parent, "parent process_create failed");
 
+    parent->uid = 1001;
+    parent->euid = 1002;
+    parent->gid = 2001;
+    parent->egid = 2002;
+    parent->caps = CAP_KILL | CAP_OS_UPDATE;
+    parent->no_new_privs = 1;
+    parent->syscall_mask[2] = 0x055a;
     /* Use sys_fork-like logic: create child with ppid=parent->pid */
     process_t* child = process_create("fork-child", parent->pid);
     ASSERT_NOT_NULL(child, "child process_create failed");
     ASSERT_NE(child->pid, parent->pid, "child should have different PID");
     ASSERT_EQ(child->ppid, parent->pid, "child ppid should be parent pid");
+    ASSERT_EQ(child->uid, parent->uid, "real UID is inherited");
+    ASSERT_EQ(child->euid, parent->euid, "effective UID is inherited");
+    ASSERT_EQ(child->gid, parent->gid, "real GID is inherited");
+    ASSERT_EQ(child->egid, parent->egid, "effective GID is inherited");
+    ASSERT_EQ(child->caps, CAP_KILL, "delegated updater capability is not inherited");
+    ASSERT_EQ(child->no_new_privs, 1, "no-new-privileges is inherited");
+    ASSERT_EQ(child->syscall_mask[2], 0x055a, "syscall deny mask is inherited");
 
     process_exit(child, 0);
     process_reap(child);

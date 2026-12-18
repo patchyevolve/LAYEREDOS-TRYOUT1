@@ -154,8 +154,8 @@ Legend: ✅ Implemented | 🟡 Partial | ❌ Not implemented
 - ✅ Symbolic links
 - ✅ Sparse files (reads zero-fill holes; writes skip unallocated blocks)
 - ✅ Append mode (O_APPEND support, shell >> redirection, write-through cache still safe on append)
-- ✅ Rename support (atomic rename via vfs_rename/sfs_vfs_rename, mv uses it with cp+unlink fallback)
-- ✅ Atomic file update semantics (rename overwrites target atomically)
+- ✅ Journaled SFS rename for regular files within one eligible directory, to an unused name. Recovery shell `mv` reports failures without copying or unlinking either path. SFS overwrite and cross-directory moves remain unsupported pending an atomic namespace and inode-lifetime design; cross-filesystem rename is unsupported.
+- 🟡 Generic atomic replacement by SFS rename is not supported; signed package updates use separate generation publication and rollback logic.
 - ✅ Crash recovery (journaling/WAL + fsck with repair)
 - ✅ Snapshot/rollback (point-in-time full-device snapshots with rollback via snap take/rollback commands)
 - ✅ Backup/restore support (full recursive archive format, save/restore shell commands via backup.c)

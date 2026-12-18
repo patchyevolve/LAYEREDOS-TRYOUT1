@@ -2,6 +2,7 @@
  * are not used. A release must supply independently verified CA anchors. */
 #include <dns_client.h>
 #include <fcntl.h>
+#include <file_output.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -101,12 +102,25 @@ static int dial(const char *host, int af, int port, const uint8_t *peer4) {
     return fd;
 }
 
+static int save_body(const char *dir, const char *path, const uint8_t *body, size_t len) {
+    struct file_output out;
+    int debris;
+    if (file_output_begin(&out, dir)) return -1;
+    int written = !file_output_write(&out, body, len);
+    int result = file_output_finish(&out, path, written, &debris);
+    if (debris) puts("HTTPS output: could not remove hidden temporary file");
+    if (result == 1) puts("HTTPS output: complete file published; persistence not confirmed");
+    return result;
+}
+
 int main(int argc, char **argv) {
     int af = AF_INET, port = 443, at = 1, checksum = 0;
     uint8_t ip[4], *peer4 = NULL;
+    const char *output = NULL;
     while (at < argc && argv[at][0] == '-') {
         const char *opt = argv[at++];
         if (!strcmp(opt, "--sha256")) checksum = 1;
+        else if (!strcmp(opt, "--output") && !output && at < argc) output = argv[at++];
         else if (!strcmp(opt, "-4")) af = AF_INET;
         else if (!strcmp(opt, "-6")) af = AF_INET6;
         else if (!strcmp(opt, "-p") && at < argc) {
@@ -116,16 +130,28 @@ int main(int argc, char **argv) {
             peer4 = ip; /* Only selects the peer address, not the verified name. */
         } else return 2;
     }
-    if (argc < at+1 || argc > at+3 || !dns_hostname(argv[at]) || (peer4 && af != AF_INET)) {
-        puts("usage: https-get [--sha256] [-4|-6] [-p port] [--peer4 IPv4] hostname [/path] [/ca-file]");
+    if (argc < at+1 || argc > at+3 || !dns_hostname(argv[at]) || (peer4 && af != AF_INET) || (checksum && output)) {
+        puts("usage: https-get [--sha256 | --output filename] [-4|-6] [-p port] [--peer4 IPv4] hostname [/path] [/ca-file]");
         return 2;
     }
     const char *host = argv[at];
     const char *path = argc > at+1 ? argv[at+1] : "/";
     const char *trust = argc > at+2 ? argv[at+2] : "/ca-bundle.pem";
     if (!web_path(path) || trust[0] != '/') return 2;
+    char output_dir[256], output_path[256];
+    if (output) {
+        if (output_paths(output, output_dir, output_path)) {
+            puts("HTTPS output: use a filename in a directory you own that others cannot modify");
+            return 2;
+        }
+        vfs_stat_t present;
+        if (!file_lstat(output_path, &present)) {
+            puts("HTTPS output: destination already exists; refusing overwrite");
+            return 2;
+        }
+    }
     uint8_t *anchors = malloc(CA_CAP + 1);
-    size_t response_cap = checksum ? OPERTUR_HTTP_CAP : RESPONSE_CAP;
+    size_t response_cap = (checksum || output) ? OPERTUR_HTTP_CAP : RESPONSE_CAP;
     uint8_t *reply = malloc(response_cap);
     char *request = malloc(2048);
     if (!anchors || !reply || !request) {
@@ -168,6 +194,19 @@ int main(int argc, char **argv) {
     close(fd);
     if (read_len < 0) {
         printf("HTTPS failed: error=%d certificate_flags=%x\n", read_len, verify);
+        goto done;
+    }
+    if (output) {
+        size_t offset;
+        if (opertur_http_download_body(reply, read_len, authenticated_close, &offset)) {
+            puts("HTTPS failed: incomplete or unsupported response body; nothing saved");
+            goto done;
+        }
+        int saved = save_body(output_dir, output_path, reply + offset, (size_t)read_len - offset);
+        if (saved < 0) puts("HTTPS output: could not save without overwriting");
+        if (saved) goto done;
+        printf("HTTPS saved %lu bytes\n", (size_t)read_len - offset);
+        ret = 0;
         goto done;
     }
     if (checksum) {

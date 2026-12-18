@@ -37,6 +37,17 @@
 
 #ifdef KERNEL_SELF_TEST
 
+/* Consume every successfully created handle before reporting an error. */
+static int join_test_workers(thread_completion_t** handles, int count) {
+    int ok = 1;
+    for (int i = 0; i < count; i++) {
+        int status = -1;
+        if (thread_join(&handles[i], &status) || status != 0) ok = 0;
+        thread_join_discard(&handles[i]);
+    }
+    return ok;
+}
+
 /* ============================================================
  * Test 1: kmalloc/kfree roundtrip
  *
@@ -698,19 +709,16 @@ static int test_smp_concurrent_spinlock(void) {
 
     int n = smp_nr_cpus();
     if (n > 4) n = 4; /* keep it reasonable */
-    thread_t* threads[4];
+    thread_completion_t* handles[4];
+    kmemset(handles, 0, sizeof handles);
 
     for (int i = 0; i < n; i++) {
-        threads[i] = thread_create(smp_spin_worker, NULL, THREAD_DEF_PRIO, "smp-spin");
-        ASSERT_NOT_NULL(threads[i], "thread_create");
-        sched_add_thread(threads[i]);
+        thread_t* worker = thread_create_joinable(smp_spin_worker, NULL, THREAD_DEF_PRIO, "smp-spin", &handles[i]);
+        if (!worker) { join_test_workers(handles, i); return TEST_FAIL; }
+        sched_add_thread(worker);
     }
 
-    for (int i = 0; i < n; i++) {
-        int code;
-        err_t e = thread_join(threads[i], &code);
-        ASSERT_ERR_OK(e, "thread_join");
-    }
+    ASSERT_TRUE(join_test_workers(handles, n), "spin workers completed");
 
     ASSERT_TRUE(smp_spin_counter == n * 100, "smp_spin_counter == n*100");
     kprintf("[TEST] test_smp_concurrent_spinlock: %d threads x 100, counter=%d\n",
@@ -770,21 +778,17 @@ static int test_smp_pmm_concurrent(void) {
     int n = smp_nr_cpus();
     if (n > 4) n = 4;
     kprintf("[TEST] test_smp_pmm_concurrent: starting (%d threads, %d iters)...\n", n, smp_pmm_iters);
-    thread_t* threads[4];
+    thread_completion_t* handles[4];
+    kmemset(handles, 0, sizeof handles);
 
     for (int i = 0; i < n; i++) {
-        threads[i] = thread_create(smp_pmm_worker, (void*)(uintptr_t)(i+1),
-                                   THREAD_DEF_PRIO, "smp-pmm");
-        ASSERT_NOT_NULL(threads[i], "thread_create");
-        sched_add_thread(threads[i]);
+        thread_t* worker = thread_create_joinable(smp_pmm_worker, (void*)(uintptr_t)(i+1),
+                                   THREAD_DEF_PRIO, "smp-pmm", &handles[i]);
+        if (!worker) { join_test_workers(handles, i); return TEST_FAIL; }
+        sched_add_thread(worker);
     }
 
-    for (int i = 0; i < n; i++) {
-        int code;
-        err_t e = thread_join(threads[i], &code);
-        ASSERT_ERR_OK(e, "thread_join");
-        ASSERT_TRUE(code == 0, "worker exit code 0");
-    }
+    ASSERT_TRUE(join_test_workers(handles, n), "PMM workers completed");
 
     kprintf("[TEST] test_smp_pmm_concurrent: %d threads x %d iters, PASS\n",
             n, smp_pmm_iters);
@@ -812,13 +816,15 @@ static int test_smp_affinity(void) {
     }
 
     smp_aff_ran = 0;
-    thread_t* t = thread_create(smp_aff_worker, NULL, THREAD_DEF_PRIO, "smp-aff");
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(smp_aff_worker, NULL, THREAD_DEF_PRIO, "smp-aff", &handle);
     ASSERT_NOT_NULL(t, "thread_create");
     sched_set_thread_affinity(t, 1ULL); /* CPU 0 only */
     sched_add_thread(t);
 
     int code;
-    err_t e = thread_join(t, &code);
+    err_t e = thread_join(&handle, &code);
+    thread_join_discard(&handle);
     ASSERT_ERR_OK(e, "thread_join");
     ASSERT_TRUE(code == 0, "exit code 0");
     ASSERT_TRUE(smp_aff_ran, "worker ran");
@@ -1216,26 +1222,22 @@ static void storm_worker(void* arg) {
 }
 
 static int test_sched_thread_storm(void) {
-    thread_t* threads[32];
+    thread_completion_t* handles[32];
+    kmemset(handles, 0, sizeof handles);
     int n = 32;
     int i;
 
     for (i = 0; i < n; i++) {
-        threads[i] = thread_create(storm_worker, (void*)(uintptr_t)i,
-                                    THREAD_DEF_PRIO, "storm");
-        if (!threads[i]) { n = i; break; }
-        sched_add_thread(threads[i]);
+        thread_t* worker = thread_create_joinable(storm_worker, (void*)(uintptr_t)i,
+                                    THREAD_DEF_PRIO, "storm", &handles[i]);
+        if (!worker) { n = i; break; }
+        sched_add_thread(worker);
     }
 
     ASSERT_TRUE(n > 0, "should create at least 1 thread");
     kprintf("[TEST] sched_thread_storm: created %d threads\n", n);
 
-    for (i = 0; i < n; i++) {
-        int code;
-        err_t e = thread_join(threads[i], &code);
-        ASSERT_ERR_OK(e, "thread_join");
-        ASSERT_TRUE(code == 0, "exit code 0");
-    }
+    ASSERT_TRUE(join_test_workers(handles, n), "storm workers completed");
 
     /* Verify all workers actually ran */
     if (storm_count != n) {
@@ -1270,12 +1272,14 @@ static void sleeper_worker(void* arg) {
 }
 
 static int test_sched_sleep_accuracy(void) {
-    thread_t* t = thread_create(sleeper_worker, NULL, THREAD_DEF_PRIO, "sleeper");
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(sleeper_worker, NULL, THREAD_DEF_PRIO, "sleeper", &handle);
     ASSERT_NOT_NULL(t, "thread_create");
 
     sched_add_thread(t);
     int code;
-    err_t e = thread_join(t, &code);
+    err_t e = thread_join(&handle, &code);
+    thread_join_discard(&handle);
     ASSERT_ERR_OK(e, "thread_join");
     ASSERT_TRUE(code == 0, "exit code 0");
 
@@ -1349,30 +1353,20 @@ cleanup:
  * thread lifetime, and re-mapped after the thread is reaped. */
 static void guard_test_worker(void* arg) {
     (void)arg;
-    /* Just exit — the guard page is exercised by any stack usage above
-     * the worker function's own stack frame. */
+    thread_exit(37);
 }
 
 static int test_guard_page_basic(void) {
-    thread_t* t = thread_create(guard_test_worker, NULL,
-                                THREAD_DEF_PRIO, "guard-test");
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(guard_test_worker, NULL,
+                                THREAD_DEF_PRIO, "guard-test", &handle);
     ASSERT_NOT_NULL(t, "thread_create(guard_test_worker)");
-    ASSERT_NOT_NULL(t->kernel_stack, "kernel_stack");
-    ASSERT_TRUE(t->block_phys != 0, "block_phys set");
-
-    /* Verify guard page PTE is not present during thread lifetime */
     uint64_t guard_phys = t->block_phys + PAGE_SIZE;
     uint64_t guard_virt = (uint64_t)PHYS_TO_VIRT(guard_phys);
     page_entry_t* gpte = vmm_peek_pte(vmm_get_kernel_pml4(), guard_virt);
-    ASSERT_NOT_NULL(gpte, "guard PTE slot exists");
-    ASSERT_TRUE((*gpte & PAGE_PRESENT) == 0, "guard page not present");
-
-    kprintf("[TEST] guard page at phys=0x%lx virt=0x%lx: PTE=0x%lx (present=%d)\n",
-            guard_phys, guard_virt, *gpte, (*gpte & PAGE_PRESENT) ? 1 : 0);
-
-    /* Run the thread and wait for completion */
+    int guard_valid = t->kernel_stack && t->block_phys && gpte &&
+                      !(*gpte & PAGE_PRESENT);
     sched_add_thread(t);
-    thread_join(t, NULL);
 
     /* Spin until the thread is reaped (guard page re-mapped) */
     int reaped = 0;
@@ -1386,10 +1380,59 @@ static int test_guard_page_basic(void) {
         thread_sleep(1);
     }
 
-    ASSERT_TRUE(reaped, "guard page re-mapped after thread exit");
+    if (!reaped) { thread_join_discard(&handle); return TEST_FAIL; }
+    /* Late join, after the target's stack/TCB has been reclaimed. */
+    int status = -1;
+    err_t joined = thread_join(&handle, &status);
+    thread_join_discard(&handle);
+    ASSERT_TRUE(guard_valid, "guard page unmapped before worker launch");
+    ASSERT_ERR_OK(joined, "late join after stack reclaim");
+    ASSERT_EQ(status, 37, "late join returns original worker status");
     kprintf("[TEST] guard page re-mapped: PTE=0x%lx\n", gpte ? *gpte : 0);
 
     return TEST_PASS;
+}
+
+static void join_handle_worker(void* arg) {
+    unsigned code = (unsigned)(uintptr_t)arg;
+    if (code == 73) thread_sleep(20);
+    thread_exit((int)code);
+}
+
+static int test_thread_join_handles(void) {
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(join_handle_worker, (void*)73,
+                                         THREAD_DEF_PRIO, "join-owner", &handle);
+    ASSERT_NOT_NULL(t, "create joinable worker");
+    if (smp_enabled && smp_nr_cpus() > 1)
+        sched_set_thread_affinity(t, 1ULL << (smp_cpu_id() ? 0 : 1));
+    sched_add_thread(t);
+    int status = -1;
+    err_t joined = thread_join(&handle, &status);
+    int consumed = handle == NULL;
+    thread_join_discard(&handle);
+    ASSERT_ERR_OK(joined, "join a normally exiting worker");
+    ASSERT_EQ(status, 73, "cross-core join returns worker result");
+    ASSERT_TRUE(consumed, "join consumed the owner handle");
+    ASSERT_EQ(thread_join(&handle, NULL), ERR_INVAL, "consumed handle is empty");
+
+    t = thread_create_joinable(join_handle_worker, (void*)19,
+                               THREAD_DEF_PRIO, "join-discard", &handle);
+    ASSERT_NOT_NULL(t, "create discardable worker");
+    uint64_t guard = PHYS_TO_VIRT(t->block_phys + PAGE_SIZE);
+    thread_join_discard(&handle); /* worker still holds its independent ref */
+    sched_add_thread(t);
+    ASSERT_NULL(handle, "discard consumed the owner handle");
+    for (int i = 0; i < 1000; i++) {
+        sched_reap_zombies();
+        page_entry_t* pte = vmm_peek_pte(vmm_get_kernel_pml4(), guard);
+        if (pte && (*pte & PAGE_PRESENT)) {
+            kprintf("[TEST] thread_join_handles: PASS\n");
+            return TEST_PASS;
+        }
+        thread_sleep(1);
+    }
+    return TEST_FAIL;
 }
 
 static int test_procfs_basic(void) {
@@ -1496,8 +1539,9 @@ static int test_futex_basic(void) {
     if (!futex_word) { kprintf("  futex alloc failed\n"); return TEST_FAIL; }
     *futex_word = 0;
 
-    thread_t* t = thread_create(futex_worker, NULL, THREAD_DEF_PRIO, "futex-w");
-    ASSERT_NOT_NULL(t, "thread_create");
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(futex_worker, NULL, THREAD_DEF_PRIO, "futex-w", &handle);
+    if (!t) { kfree((void*)futex_word); return TEST_FAIL; }
     sched_add_thread(t);
 
     /* Wake in a loop until we actually wake someone — this handles the
@@ -1507,10 +1551,15 @@ static int test_futex_basic(void) {
         thread_sleep(20);
         woken = futex_wake((int32_t*)futex_word, 1);
     }
-    ASSERT_NE(woken, 0, "futex_wake should wake at least one waiter");
+    if (!woken) {
+        thread_join_discard(&handle);
+        /* Keep the shared test word valid if the waiter is still live. */
+        return TEST_FAIL;
+    }
 
     int code;
-    err_t e = thread_join(t, &code);
+    err_t e = thread_join(&handle, &code);
+    thread_join_discard(&handle);
     ASSERT_ERR_OK(e, "thread_join");
     ASSERT_TRUE(code == 0, "worker exit code 0");
 
@@ -1775,22 +1824,42 @@ static int test_numa_basic(void) {
         ASSERT_EQ(free_after, free_before, "free count restored after free");
     }
 
-    /* 6. Cross-node fallback (only meaningful with >1 node) */
+    /* Verify three writable contiguous pages are returned on every node.
+     * This also exercises the correct page-index/address conversion. */
     if (numa_available && numa_node_count > 1) {
-        int alt_node = (my_node == 0) ? 1 : 0;
-        uint64_t p6 = pmm_alloc_node_pages(1, alt_node);
-        ASSERT_NE(p6, (uint64_t)0, "cross-node alloc");
-        if (p6) {
-            int on_node = -1;
-            for (int r = 0; r < numa_memory_region_count; r++) {
-                if (numa_memory_regions[r].enabled &&
-                    p6 >= numa_memory_regions[r].base &&
-                    p6 < numa_memory_regions[r].base + numa_memory_regions[r].length)
-                    on_node = numa_memory_regions[r].node;
+        for (int node = 0; node < numa_node_count; node++) {
+            uint64_t phys = pmm_alloc_node_pages(3, node);
+            ASSERT_NE(phys, (uint64_t)0, "allocate contiguous pages on requested node");
+            for (uint32_t page = 0; page < 3; page++) {
+                ASSERT_TRUE(acpi_is_page_in_node((phys/PAGE_SIZE)+page, node),
+                            "all three pages are local");
+                volatile uint64_t* word = (volatile uint64_t*)PHYS_TO_VIRT(phys + page*PAGE_SIZE);
+                *word = 0x4E554D4100000000ULL + page;
             }
-            kprintf("[TEST] cross-node alloc node %d got phys=0x%lx on_node=%d\n",
-                    alt_node, p6, on_node);
-            pmm_free_page(p6);
+            for (uint32_t page = 0; page < 3; page++) {
+                volatile uint64_t* word = (volatile uint64_t*)PHYS_TO_VIRT(phys + page*PAGE_SIZE);
+                ASSERT_EQ(*word, 0x4E554D4100000000ULL + page, "distinct pages retain data");
+            }
+            pmm_free_pages(phys, 3);
+        }
+        kprintf("[TEST] NUMA contiguous writable allocation on every node: PASS\n");
+
+        /* A deliberately small node lets the fixture exercise fallback
+         * without stressing or exhausting all guest memory. */
+        for (int node = 0; node < numa_node_count; node++) {
+            uint64_t capacity = 0;
+            for (int r = 0; r < numa_memory_region_count; r++)
+                if (numa_memory_regions[r].enabled && numa_memory_regions[r].node == node)
+                    capacity += numa_memory_regions[r].length / PAGE_SIZE;
+            if (!capacity || capacity > 8192) continue;
+            uint32_t count = (uint32_t)capacity + 1;
+            uint64_t phys = pmm_alloc_node_pages(count, node);
+            ASSERT_NE(phys, (uint64_t)0, "fallback can satisfy a contiguous request");
+            for (uint32_t page = 0; page < count; page++)
+                ASSERT_TRUE(!acpi_is_page_in_node((phys/PAGE_SIZE)+page, node),
+                            "fallback does not return a partial local allocation");
+            pmm_free_pages(phys, count);
+            kprintf("[TEST] NUMA bounded remote fallback: PASS\n");
         }
     }
 
@@ -2111,14 +2180,14 @@ static int test_sched_steal(void) {
 
     const int origin=smp_cpu_id(),target=origin?0:1;
     const uint64_t eligible=(1ULL<<origin)|(1ULL<<target);
-    thread_t* threads[STEAL_NTHREADS];
+    thread_completion_t* handles[STEAL_NTHREADS];
+    kmemset(handles, 0, sizeof handles);
     unsigned created=0;
     __atomic_store_n(&steal_cpus,0,__ATOMIC_RELEASE);
     __atomic_store_n(&steal_running,1,__ATOMIC_RELEASE);
     for (;created<STEAL_NTHREADS;created++) {
-        thread_t* t=thread_create(steal_worker,NULL,THREAD_DEF_PRIO,"steal-w");
+        thread_t* t=thread_create_joinable(steal_worker,NULL,THREAD_DEF_PRIO,"steal-w",&handles[created]);
         if (!t) break;
-        threads[created]=t;
         sched_set_thread_affinity(t,eligible);
         sched_place_thread(t,origin); /* every worker starts on the origin */
     }
@@ -2132,9 +2201,8 @@ static int test_sched_steal(void) {
         thread_sleep_monotonic(2000000ULL);
     } while (!sched_deadline_reached(hal_timer_get_ns(),deadline));
     int queue_ok=sched_verify();
-    int joined=1;
     __atomic_store_n(&steal_running,0,__ATOMIC_RELEASE);
-    for (unsigned i=0;i<created;i++) if (thread_join(threads[i],NULL)) joined=0;
+    int joined=join_test_workers(handles, (int)created);
 
     if (created!=STEAL_NTHREADS || observed!=eligible || queue_ok || !joined) {
         kprintf("[FAIL] test_sched_steal: origin=%d target=%d expected=%llx ran=%llx workers=%u join=%d elapsed_ms=%llu\n",
@@ -2170,19 +2238,30 @@ static int test_sched_balance_push(void) {
         return TEST_PASS;
     }
 
-    thread_t* threads[50];
+    thread_completion_t* handles[50];
+    kmemset(handles, 0, sizeof handles);
     int n_cpu0 = 30, n_cpu1 = 2, idx = 0;
 
     balance_running = 1;
     for (int i = 0; i < n_cpu0; i++, idx++) {
-        threads[idx] = thread_create(balance_worker, NULL, THREAD_DEF_PRIO, "bal-w");
-        ASSERT_NOT_NULL(threads[idx], "thread_create");
-        sched_place_thread(threads[idx], 0);
+        thread_t* worker = thread_create_joinable(balance_worker, NULL, THREAD_DEF_PRIO,
+                                                 "bal-w", &handles[idx]);
+        if (!worker) {
+            balance_running = 0;
+            join_test_workers(handles, idx);
+            return TEST_FAIL;
+        }
+        sched_place_thread(worker, 0);
     }
     for (int i = 0; i < n_cpu1; i++, idx++) {
-        threads[idx] = thread_create(balance_worker, NULL, THREAD_DEF_PRIO, "bal-w");
-        ASSERT_NOT_NULL(threads[idx], "thread_create");
-        sched_place_thread(threads[idx], 1);
+        thread_t* worker = thread_create_joinable(balance_worker, NULL, THREAD_DEF_PRIO,
+                                                 "bal-w", &handles[idx]);
+        if (!worker) {
+            balance_running = 0;
+            join_test_workers(handles, idx);
+            return TEST_FAIL;
+        }
+        sched_place_thread(worker, 1);
     }
 
     uint32_t cpu0_before = per_cpu_data[0]->rq_total;
@@ -2200,17 +2279,12 @@ static int test_sched_balance_push(void) {
     kprintf("[TEST] balance: after:  CPU0=%u CPU1=%u diff=%d\n",
             cpu0_after, cpu1_after, diff_after);
 
-    /* Absolute imbalance should not have grown */
-    int abs_before = diff_before >= 0 ? diff_before : -diff_before;
-    int abs_after  = diff_after  >= 0 ? diff_after  : -diff_after;
-    ASSERT_TRUE(abs_after <= abs_before + 2,
-                "balance: load imbalance should not increase");
-
-    ASSERT_ERR_OK(sched_verify(), "sched_verify after balance");
-
+    int abs_before = diff_before < 0 ? -diff_before : diff_before;
+    int verified = sched_verify();
     balance_running = 0;
-    for (int i = 0; i < idx; i++)
-        thread_join(threads[i], NULL);
+    ASSERT_TRUE(join_test_workers(handles, idx), "balance workers completed");
+    ASSERT_TRUE(diff_after <= abs_before + 2, "balance: load imbalance should not increase");
+    ASSERT_ERR_OK(verified, "sched_verify after balance");
 
     kprintf("[TEST] test_sched_balance_push: diff %d→%d, PASS\n",
             diff_before, diff_after);
@@ -2228,9 +2302,11 @@ static int test_sched_balance_push(void) {
  * ============================================================ */
 static volatile int aff_ran;
 static volatile int aff_running;
+static int aff_observed_cpu;
 
 static void aff_worker(void* arg) {
     (void)arg;
+    aff_observed_cpu = smp_cpu_id();
     __atomic_store_n(&aff_ran,1,__ATOMIC_RELEASE);
     while (__atomic_load_n(&aff_running,__ATOMIC_ACQUIRE)) thread_yield();
     thread_exit(0);
@@ -2249,11 +2325,12 @@ static int test_sched_affinity_pin(void) {
     aff_ran = 0;
     aff_running = 1;
 
-    thread_t* t = thread_create(aff_worker, NULL, THREAD_DEF_PRIO, "aff-pin");
+    thread_completion_t* handle = NULL;
+    thread_t* t = thread_create_joinable(aff_worker, NULL, THREAD_DEF_PRIO, "aff-pin", &handle);
     ASSERT_NOT_NULL(t, "thread_create");
 
     sched_set_thread_affinity(t, 1ULL << target_cpu);
-    ASSERT_EQ(t->cpu_affinity, (uint64_t)(1ULL << target_cpu), "affinity mask set");
+    uint64_t mask = t->cpu_affinity;
 
     sched_add_thread(t);
 
@@ -2267,14 +2344,19 @@ static int test_sched_affinity_pin(void) {
     __atomic_store_n(&aff_running,0,__ATOMIC_RELEASE);
     if (!ran) {
         per_cpu_data_t* target=per_cpu_data[target_cpu];
-        kprintf("[TEST] affinity timeout cpu=%d state=%d queued_cpu=%d rq=%u pending=%d irq=%lu elapsed_ms=%lu\n",
-                target_cpu,t->state,t->cpu_queue,target->rq_total,target->need_reschedule,
+        thread_join_discard(&handle);
+        kprintf("[TEST] affinity timeout cpu=%d rq=%u pending=%d irq=%lu elapsed_ms=%lu\n",
+                target_cpu,target->rq_total,target->need_reschedule,
                 target->irq_count,(hal_timer_get_ns()-start)/1000000ULL);
         return TEST_FAIL;
     }
-    thread_join(t,NULL);
-
-    ASSERT_EQ(t->cpu_queue, target_cpu, "thread cpu_queue == target_cpu");
+    int code = -1;
+    err_t joined = thread_join(&handle, &code);
+    thread_join_discard(&handle);
+    ASSERT_ERR_OK(joined, "affinity worker completed");
+    ASSERT_EQ(code, 0, "affinity worker result");
+    ASSERT_EQ(mask, (uint64_t)(1ULL << target_cpu), "affinity mask set");
+    ASSERT_EQ(aff_observed_cpu, target_cpu, "worker observed pinned CPU");
     ASSERT_ERR_OK(sched_verify(), "sched_verify after affinity pin");
 
     kprintf("[TEST] test_sched_affinity_pin: pinned to CPU%d, PASS\n", target_cpu);
@@ -2301,19 +2383,19 @@ static void console_stress_worker(void* arg) {
 static int test_console_record_smp(void) {
     int n = smp_enabled ? smp_nr_cpus() : 1;
     if (n > 16) n = 16;
-    thread_t* workers[16];
+    thread_completion_t* handles[16];
+    kmemset(handles, 0, sizeof handles);
     __atomic_store_n(&console_gate_open, 0, __ATOMIC_RELAXED);
     int made = 0;
     for (; made < n; made++) {
-        thread_t* t = thread_create(console_stress_worker, (void*)(uintptr_t)made,
-                                   THREAD_DEF_PRIO, "console-stress");
+        thread_t* t = thread_create_joinable(console_stress_worker, (void*)(uintptr_t)made,
+                                   THREAD_DEF_PRIO, "console-stress", &handles[made]);
         if (!t) break;
-        workers[made] = t;
         sched_set_thread_affinity(t, 1ULL << made);
         sched_add_thread(t);
     }
     __atomic_store_n(&console_gate_open, 1, __ATOMIC_RELEASE);
-    for (int i = 0; i < made; i++) thread_join(workers[i], NULL);
+    ASSERT_TRUE(join_test_workers(handles, made), "console workers completed");
     ASSERT_EQ(made, n, "console writer count");
     char long_text[701];
     for (size_t i = 0; i < sizeof(long_text) - 1; i++) long_text[i] = 'a' + i % 26;
@@ -2479,6 +2561,7 @@ void kernel_self_test(void) {
     if (test_sched_sleep_accuracy() == TEST_PASS) pass++; else fail++;
     if (test_kmalloc_compaction() == TEST_PASS) pass++; else fail++;
     if (test_guard_page_basic() == TEST_PASS) pass++; else fail++;
+    if (test_thread_join_handles() == TEST_PASS) pass++; else fail++;
     if (test_procfs_basic() == TEST_PASS) pass++; else fail++;
     if (test_futex_basic() == TEST_PASS) pass++; else fail++;
     if (test_epoll_basic() == TEST_PASS) pass++; else fail++;

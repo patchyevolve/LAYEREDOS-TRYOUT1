@@ -6,3 +6,18 @@ os/*.log
 auditofpmmvmmsched.txt
 os/src/boot/minimal_test.S
 os/iso/
+
+# Generated local outputs
+__pycache__/
+/shell-gate/
+/oper-try1-code.tar.gz
+/oper-try1-fixed.tar.gz
+/source.tar.gz
+/os/srefr.tar.gz
+/os/srr.tar.gz
+/os/serial.out
+*.rej
+
+# Known local console captures
+/os/boot-final.txt
+/os/final.txt

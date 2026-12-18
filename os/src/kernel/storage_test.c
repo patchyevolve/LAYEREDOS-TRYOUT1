@@ -597,6 +597,108 @@ static int test_snapshot_take_info(void) {
     return TEST_PASS;
 }
 
+/* Separate raw mock device: failure at each synchronous sector write
+ * leaves both home sectors old; success publishes both for replay. */
+#define BATCH_START 2
+static uint8_t batch_disk[(JOURNAL_BLOCKS + BATCH_START) * BLOCK_SIZE];
+static unsigned batch_writes, batch_fail_at, batch_reads, batch_read_fail_at;
+static err_t batch_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
+    if (lba >= dev->block_count || count > dev->block_count - lba) return ERR_INVAL;
+    if (++batch_reads == batch_read_fail_at) return ERR_IO;
+    kmemcpy(buf, batch_disk + lba * BLOCK_SIZE, count * BLOCK_SIZE);
+    return ERR_OK;
+}
+static err_t batch_write(block_dev_t* dev, uint64_t lba, uint8_t count, const void* buf) {
+    if (lba >= dev->block_count || count > dev->block_count - lba) return ERR_INVAL;
+    if (++batch_writes == batch_fail_at) return ERR_IO;
+    kmemcpy(batch_disk + lba * BLOCK_SIZE, buf, count * BLOCK_SIZE);
+    return ERR_OK;
+}
+static int test_journal_metadata_batch(void) {
+    static block_dev_t dev = {
+        .name = "journal-batch", .block_count = JOURNAL_BLOCKS + BATCH_START,
+        .block_size = BLOCK_SIZE, .read = batch_read, .write = batch_write,
+    };
+    const uint32_t targets[] = {0, 1};
+    uint8_t sectors[2 * BLOCK_SIZE], old[2 * BLOCK_SIZE];
+    kmemset(old, 0x29, sizeof old);
+    for (unsigned i = 0; i < sizeof sectors; i++)
+        sectors[i] = (uint8_t)((i ^ (i >> 8)) & 0xff);
+    for (unsigned failure = 1; failure <= 7; failure++) {
+        batch_fail_at = 0;
+        kmemcpy(batch_disk, old, sizeof old);
+        if (journal_init(&dev, BATCH_START)) goto fail;
+        batch_writes = 0;
+        batch_fail_at = failure;
+        err_t result = journal_publish_metadata(&dev, BATCH_START, targets, sectors, 2);
+        batch_fail_at = 0;
+        int success = (failure == 7);
+        if (result != (success ? ERR_OK : ERR_IO) ||
+            kmemcmp(batch_disk, old, sizeof old)) goto fail;
+        if (success &&
+            journal_publish_metadata(&dev, BATCH_START, targets, sectors, 2) != ERR_BUSY)
+            goto fail;
+        int dirty = -1;
+        if (journal_recover(&dev, BATCH_START, &dirty) || dirty != success ||
+            kmemcmp(batch_disk, success ? sectors : old, sizeof old)) goto fail;
+    }
+    /* Exercise each ordinary I/O failure, then recover the same journal
+     * with I/O restored. The mock fails before touching its destination. */
+    unsigned read_ops = 0, write_ops = 0;
+    uint8_t before_header[BLOCK_SIZE];
+    for (unsigned case_id = 0; ; case_id++) {
+        kmemcpy(batch_disk, old, sizeof old);
+        if (journal_init(&dev, BATCH_START) ||
+            journal_publish_metadata(&dev, BATCH_START, targets, sectors, 2)) goto fail;
+        kmemcpy(before_header, batch_disk + BATCH_START * BLOCK_SIZE, BLOCK_SIZE);
+        batch_reads = batch_writes = 0;
+        if (case_id > 0 && case_id <= read_ops) batch_read_fail_at = case_id;
+        else if (case_id > read_ops) batch_fail_at = case_id - read_ops;
+        int dirty = -1;
+        err_t result = journal_recover(&dev, BATCH_START, &dirty);
+        if (case_id == 0) {
+            read_ops = batch_reads;
+            write_ops = batch_writes;
+            if (result || dirty != 1 || !read_ops || write_ops != 3) goto fail;
+        } else {
+            batch_read_fail_at = batch_fail_at = 0;
+            if (result != ERR_IO || dirty != -1 ||
+                kmemcmp(before_header, batch_disk + BATCH_START * BLOCK_SIZE, BLOCK_SIZE) ||
+                journal_recover(&dev, BATCH_START, &dirty) || dirty != 1) goto fail;
+        }
+        if (kmemcmp(batch_disk, sectors, sizeof sectors)) goto fail;
+        if (case_id == read_ops + write_ops) break;
+    }
+
+    /* Checkpoint must also surface a scan I/O failure without losing replay. */
+    kmemcpy(batch_disk, old, sizeof old);
+    if (journal_init(&dev, BATCH_START) ||
+        journal_publish_metadata(&dev, BATCH_START, targets, sectors, 2)) goto fail;
+    kmemcpy(before_header, batch_disk + BATCH_START * BLOCK_SIZE, BLOCK_SIZE);
+    batch_reads = 0;
+    batch_read_fail_at = 2; /* JSB read succeeds; first descriptor does not. */
+    err_t checkpoint_result = journal_checkpoint(&dev, BATCH_START);
+    batch_read_fail_at = 0;
+    int checkpoint_dirty = -1;
+    if (checkpoint_result != ERR_IO ||
+        kmemcmp(before_header, batch_disk + BATCH_START * BLOCK_SIZE, BLOCK_SIZE) ||
+        journal_recover(&dev, BATCH_START, &checkpoint_dirty) || checkpoint_dirty != 1 ||
+        kmemcmp(batch_disk, sectors, sizeof sectors)) goto fail;
+    /* A malformed request cannot enter the journal. */
+    const uint32_t invalid[] = {0, BATCH_START};
+    const uint32_t duplicate[] = {0, 0};
+    batch_writes = 0;
+    if (journal_publish_metadata(&dev, BATCH_START, invalid, sectors, 2) != ERR_INVAL ||
+        journal_publish_metadata(&dev, BATCH_START, duplicate, sectors, 2) != ERR_INVAL ||
+        batch_writes != 0) goto fail;
+    kprintf("[TEST] journal_metadata_batch: PASS\n");
+    return TEST_PASS;
+fail:
+    batch_read_fail_at = batch_fail_at = 0;
+    kprintf("[TEST] journal_metadata_batch: FAIL\n");
+    return TEST_FAIL;
+}
+
 void storage_self_test(void) {
     kprintf("[TEST] === Storage self-tests ===\n");
 
@@ -615,6 +717,7 @@ void storage_self_test(void) {
     if (test_journal_multi_txn() == TEST_PASS) pass++; else fail++;
     if (test_journal_full() == TEST_PASS) pass++; else fail++;
     if (test_journal_checkpoint_replay() == TEST_PASS) pass++; else fail++;
+    if (test_journal_metadata_batch() == TEST_PASS) pass++; else fail++;
     if (test_snapshot_take_info() == TEST_PASS) pass++; else fail++;
 
     kprintf("[TEST] === Results: %d pass, %d fail ===\n", pass, fail);

@@ -408,7 +408,8 @@ void kmain(uint64_t magic, uint64_t mb_info) {
             if (mode != BOOT_NORMAL && mode != BOOT_UEFI_DISK) break;
             if (kstrcmp(d->name, "ramdisk") == 0) continue;
             if (!sfs_probe(d)) continue;
-            if (root_dev) kpanic("Ambiguous installed SFS: both IDE and NVMe roots are present");
+            if (root_dev)
+                shell_run_root_recovery("More than one installed SFS root; no disk mounted.");
             root_dev = d;
             if (mode != BOOT_UEFI_DISK) break;
         }
@@ -419,7 +420,8 @@ void kmain(uint64_t magic, uint64_t mb_info) {
                 boot_update_root_ready();
         }
         if (!booted_from_disk) {
-            if (mode == BOOT_UEFI_DISK) kpanic("Missing or unreadable installed SFS on IDE or NVMe");
+            if (mode == BOOT_UEFI_DISK)
+                shell_run_root_recovery("Missing or unreadable installed SFS on IDE or NVMe.");
             kprintf("[BOOT] No SFS found on any block device, formatting ramdisk...\n");
             sfs_format(block_find("ramdisk"));
             sfs_mount(block_find("ramdisk"));

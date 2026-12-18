@@ -28,7 +28,7 @@ def executable(pid):
 
 
 class VM(Guest):
-    def __init__(self, log, disk, variables, cpus, media=None, *, ethernet=False, usb_qmp=None, repository_port=None, udp_echo_port=None, capture=None):
+    def __init__(self, log, disk, variables, cpus, media=None, *, ethernet=False, usb_qmp=None, repository_port=None, udp_echo_port=None, capture=None, dns_port=None, keyboard_qmp=None):
         if any(executable(p.name) == "qemu-system-x86_64"
                for p in Path("/proc").iterdir() if p.name.isdigit()):
             raise RuntimeError("another QEMU is running; refusing to start a guest")
@@ -45,11 +45,22 @@ class VM(Guest):
             "-drive", f"file={disk},format=raw,cache=directsync,if=none,id=testdisk",
             "-device", "nvme,serial=opertur-install,mqes=7,drive=testdisk",
         ]
+        if keyboard_qmp is not None:
+            if usb_qmp is not None:
+                raise ValueError("only one fixture QMP socket is supported")
+            args += ["-qmp", f"unix:{keyboard_qmp},server=on,wait=off"]
         if usb_qmp is not None:
             args += ["-device", "qemu-xhci,id=watcher,p2=4,p3=0",
                      "-device", "usb-tablet,id=fixture-4,bus=watcher.0,port=4",
                      "-qmp", f"unix:{usb_qmp},server=on,wait=off"]
-        if repository_port is not None:
+        if dns_port is not None:
+            if (type(dns_port) is not int or not 1 <= dns_port <= 65535 or
+                    ethernet or repository_port is not None or udp_echo_port is not None or
+                    capture is not None):
+                raise ValueError("invalid dedicated loopback DNS fixture configuration")
+            args += ["-netdev", f"socket,id=dns,connect=127.0.0.1:{dns_port}",
+                     "-device", "e1000,netdev=dns"]
+        elif repository_port is not None:
             if type(repository_port) is not int or not 1 <= repository_port <= 65535:
                 raise ValueError("invalid loopback fixture port")
             rule = ("user,id=repo,restrict=on,guestfwd=tcp:10.0.2.100:8443-"

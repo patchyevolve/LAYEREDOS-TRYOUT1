@@ -187,6 +187,31 @@ void tty_input_push(char c) {
     sched_wake(&t->raw_waitq);
 }
 
+/* Put the whole three-byte arrow in the raw ring, or none of it.
+ * Never send keyboard escape sequences to canonical login or applications.
+ * Match the documented raw_lock -> state_lock order. */
+void tty_input_history_key(int up) {
+    tty_t* t = &tty_console;
+    cpu_flags_t raw_flags, state_flags;
+    int ready = 0;
+    spinlock_acquire(&t->raw_lock, &raw_flags);
+    spinlock_acquire(&t->state_lock, &state_flags);
+    if (t->fg_pgid && !(t->lflag & TTY_ICANON)) {
+        int head = t->raw_head, tail = t->raw_tail;
+        int free = (tail - head - 1 + TTY_BUF_SIZE) % TTY_BUF_SIZE;
+        if (free >= 3) {
+            t->raw_buf[head] = 27;
+            t->raw_buf[(head+1) % TTY_BUF_SIZE] = '[';
+            t->raw_buf[(head+2) % TTY_BUF_SIZE] = up ? 'A' : 'B';
+            __atomic_store_n(&t->raw_head, (head+3) % TTY_BUF_SIZE, __ATOMIC_RELEASE);
+            ready = 1;
+        }
+    }
+    spinlock_release(&t->state_lock, state_flags);
+    spinlock_release(&t->raw_lock, raw_flags);
+    if (ready) sched_wake(&t->raw_waitq);
+}
+
 /* ── Raw byte read (for shell – bypasses line discipline) ───────────────── */
 
 char tty_getchar(void) {
@@ -252,11 +277,11 @@ static int tty_process_canon(char* buf, uint64_t count, uint32_t lflag, const ch
                     buf[nread++] = t->line_buf[i];
 
                 /* Remove the completed line from the buffer */
-                int remaining = t->line_pos - (end + 1); /* skip past \0 */
-                if (remaining > 0) {
-                    for (int i = 0; i < remaining; i++)
-                        t->line_buf[i] = t->line_buf[end + 1 + i];
-                }
+                /* Only skip a terminator that is present. */
+                int consumed = end + (end < t->line_pos);
+                int remaining = t->line_pos - consumed;
+                for (int i = 0; i < remaining; i++)
+                    t->line_buf[i] = t->line_buf[consumed + i];
                 t->line_pos = remaining;
                 t->line_count--;
 
@@ -304,8 +329,9 @@ static int tty_process_canon(char* buf, uint64_t count, uint32_t lflag, const ch
             if (c == '\r') c = '\n';
 
             if (c == '\n') {
-                /* End of line */
-                if (t->line_pos < (int)sizeof(t->line_buf) - 1) {
+                /* Regular characters reserve the final byte precisely
+                 * so a full line can still be terminated. */
+                if (t->line_pos < (int)sizeof(t->line_buf)) {
                     t->line_buf[t->line_pos] = '\0';
                     t->line_pos++;
                 }
@@ -352,6 +378,46 @@ static int tty_process_canon(char* buf, uint64_t count, uint32_t lflag, const ch
     }
 }
 
+/* Enabled before userspace starts in the opt-in login profile. */
+static int protected_console; /* under tty_console.state_lock */
+
+void tty_protect_login_console(void) {
+    cpu_flags_t flags;
+    spinlock_acquire(&tty_console.state_lock, &flags);
+    protected_console = 1;
+    spinlock_release(&tty_console.state_lock, flags);
+}
+
+/* Called only after all prior login processes and readers are gone. Use
+ * separate locks: ISR input takes state and raw locks sequentially. */
+void tty_reset_login_console(void) {
+    tty_t* t = &tty_console;
+    cpu_flags_t flags;
+    spinlock_acquire(&t->state_lock, &flags);
+    t->fg_pgid = 0;
+    t->sig_pending = 0;
+    t->sig_pgid = 0;
+    t->lflag = TTY_ECHO | TTY_ICANON | TTY_ISIG | TTY_ECHOE;
+    kmemset(t->cc, 0, sizeof t->cc);
+    t->cc[TTY_VINTR] = TTY_DEF_INTR;
+    t->cc[TTY_VQUIT] = TTY_DEF_QUIT;
+    t->cc[TTY_VERASE] = TTY_DEF_ERASE;
+    t->cc[TTY_VEOF] = TTY_DEF_EOF;
+    t->cc[TTY_VSUSP] = TTY_DEF_SUSP;
+    spinlock_release(&t->state_lock, flags);
+    spinlock_acquire(&t->raw_lock, &flags);
+    t->raw_head = t->raw_tail = t->line_pos = t->line_count = 0;
+    kmemset(t->raw_buf, 0, sizeof t->raw_buf);
+    kmemset(t->line_buf, 0, sizeof t->line_buf);
+    spinlock_release(&t->raw_lock, flags);
+}
+
+/* Caller holds the state lock. The foreground group owns input and echo. */
+static int tty_login_foreground(tty_t* t) {
+    process_t* proc = current_thread ? current_thread->proc : NULL;
+    return !protected_console || !proc || (t->fg_pgid && proc->pgid == t->fg_pgid);
+}
+
 /* ── Helper: check if calling process is in background ────────────────── */
 static int tty_is_bg(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
@@ -385,6 +451,10 @@ int64_t tty_vfs_read(vfs_node_t* node, void* buf, uint64_t count, uint64_t offse
     uint32_t lflag;
     char cc[TTY_CC_NCCS];
     spinlock_acquire(&t->state_lock, &_sf);
+    if (!tty_login_foreground(t)) {
+        spinlock_release(&t->state_lock, _sf);
+        return ERR_PERM;
+    }
     lflag = t->lflag;
     kmemcpy(cc, t->cc, TTY_CC_NCCS);
     spinlock_release(&t->state_lock, _sf);
@@ -478,6 +548,10 @@ int tty_vfs_ioctl(vfs_node_t* node, uint64_t request, void* argp) {
             if (copy_from_user(&ti, argp, sizeof(ti)) != 0)
                 return -1;
             spinlock_acquire(&t->state_lock, &_sf);
+            if (!tty_login_foreground(t)) {
+                spinlock_release(&t->state_lock, _sf);
+                return ERR_PERM;
+            }
             t->lflag = ti.c_lflag;
             for (int i = 0; i < TTY_CC_NCCS; i++)
                 t->cc[i] = ti.c_cc[i];
@@ -497,6 +571,11 @@ int tty_vfs_ioctl(vfs_node_t* node, uint64_t request, void* argp) {
             if (copy_from_user(&pgid, argp, sizeof(pgid)) != 0)
                 return -1;
             spinlock_acquire(&t->state_lock, &_sf);
+            /* Protected console transfers use the session-owner API. */
+            if (protected_console) {
+                spinlock_release(&t->state_lock, _sf);
+                return ERR_PERM;
+            }
             t->fg_pgid = (uint64_t)pgid;
             spinlock_release(&t->state_lock, _sf);
             return 0;

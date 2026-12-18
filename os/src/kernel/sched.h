@@ -23,6 +23,7 @@ typedef enum {
 } thread_state_t;
 
 typedef struct thread thread_t;
+typedef struct thread_completion thread_completion_t;
 
 typedef struct wait_queue {
     thread_t*      waiters;
@@ -54,11 +55,10 @@ typedef struct thread {
     err_t               timed_wait_result;
     thread_t*           all_next;
     thread_t*           all_prev;
-    wait_queue_t        join_queue;
+    thread_completion_t* completion; /* opt-in, independently owned */
     char                name[THREAD_NAME_MAX];
     void*               kernel_stack;
     uint64_t            kernel_stack_size;
-    int                 exit_code;
     uint64_t            user_code_page;
     uint64_t            user_stack_page;
     struct list_head    threads_node; /* for process thread list */
@@ -124,7 +124,17 @@ void  thread_yield(void);
 void  thread_exit(int exit_code);
 void  thread_sleep(uint64_t ms);
 void  thread_sleep_monotonic(uint64_t ns);
-err_t  thread_join(thread_t* t, int* exit_code);
+/* Optional, single-owner completion. Pass an initialized empty out slot.
+ * The returned TCB is for setup before
+ * runnable publication only; a joinable handle survives TCB reclamation.
+ * Successful join consumes/nulls the handle. Discard consumes it without
+ * waiting or stopping the worker. Do not copy the handle or join oneself.
+ * For normally exiting kernel threads, not process wait or cancellation. */
+thread_t* thread_create_joinable(void (*func)(void*), void* arg,
+                                 int priority, const char* name,
+                                 thread_completion_t** out);
+err_t  thread_join(thread_completion_t** handle, int* exit_code);
+void   thread_join_discard(thread_completion_t** handle);
 void  sched_add_thread(thread_t* t);
 void  all_threads_add(thread_t* t);
 void  sched_set_kernel_cr3(uint64_t cr3);

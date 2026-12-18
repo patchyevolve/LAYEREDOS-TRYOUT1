@@ -624,127 +624,75 @@ uint64_t pmm_alloc_pages(uint32_t count) {
     return first * PAGE_SIZE;
 }
 
-/* NUMA-aware page allocation — O(1) pop from per-node list.
- * Falls back to pmm_alloc_pages() if NUMA not available or if per-node
- * list is exhausted (refills from nearest node). */
+/* Under the global lock, find an entire contiguous run on one node.
+ * No partial reservation is published if the node cannot satisfy it. */
+static uint64_t pmm_find_node_run(int node, uint32_t count) {
+    uint64_t first = 0;
+    uint32_t found = 0;
+    for (uint64_t i = 1; i < total_page_count; i++) {
+        if (!bitmap_test(i) && page_node(i * PAGE_SIZE) == node) {
+            if (found++ == 0) first = i;
+            if (found == count) return first;
+        } else {
+            found = 0;
+        }
+    }
+    return 0;
+}
+
 uint64_t pmm_alloc_node_pages(uint32_t count, int node) {
-    if (count == 0) return 0;
-    if (!numa_available || node < 0 || node >= MAX_NUMA_NODES)
+    if (!count) return 0;
+    if (!numa_available || node < 0 || node >= numa_node_count)
         return pmm_alloc_pages(count);
 
     cpu_flags_t flags;
     spinlock_acquire(&pmm_global_lock, &flags);
-
     uint64_t first = 0;
-    uint32_t found = 0;
-    int src_node = node;
-
-    /* Pass 1: try preferred node list */
-    while (found < count) {
-        free_page_t* fp = node_free_lists[src_node];
-        if (!fp) break;
-        uint64_t pa = VIRT_TO_PHYS(fp);
-        uint64_t pidx = pa / PAGE_SIZE;
-        if (pidx >= total_page_count || bitmap_test(pidx)) {
-            /* Corrupted list — remove the entry */
-            node_free_lists[src_node] = fp->next;
-            node_free_counts[src_node]--;
-            list_free_count--;
-            continue;
-        }
-        if (found == 0) first = pa;
-        node_free_lists[src_node] = fp->next;
-        node_free_counts[src_node]--;
-        list_free_count--;
-        bitmap_set(pidx);
-        owner_set(pidx, (uint64_t)current_thread);
-        found++;
-    }
-
-    /* Pass 2: try nearest node */
-    if (found < count && numa_node_count > 1) {
-        int best = -1, best_dist = 999;
-        for (int n = 0; n < numa_node_count; n++) {
-            if (n == src_node || !node_free_lists[n]) continue;
-            int d = acpi_node_distance(src_node, n);
-            if (best < 0 || d < best_dist) { best = n; best_dist = d; }
-        }
-        if (best >= 0) src_node = best;
-        while (found < count) {
-            free_page_t* fp = node_free_lists[src_node];
-            if (!fp) break;
-            uint64_t pa = VIRT_TO_PHYS(fp);
-            uint64_t pidx = pa / PAGE_SIZE;
-            if (pidx >= total_page_count || bitmap_test(pidx)) {
-                node_free_lists[src_node] = fp->next;
-                node_free_counts[src_node]--;
-                list_free_count--;
-                continue;
-            }
-            if (found == 0) first = pa;
-            node_free_lists[src_node] = fp->next;
-            node_free_counts[src_node]--;
-            list_free_count--;
-            bitmap_set(pidx);
-            owner_set(pidx, (uint64_t)current_thread);
-            found++;
-        }
-    }
-
-    /* Pass 3: any node */
-    if (found < count) {
-        for (int n = 0; n < MAX_NUMA_NODES && found < count; n++) {
-            if (n == src_node) continue;
-            while (found < count) {
-                free_page_t* fp = node_free_lists[n];
-                if (!fp) break;
-                uint64_t pa = VIRT_TO_PHYS(fp);
-                uint64_t pidx = pa / PAGE_SIZE;
-                if (pidx >= total_page_count || bitmap_test(pidx)) {
-                    node_free_lists[n] = fp->next;
-                    node_free_counts[n]--;
+    uint8_t visited[MAX_NUMA_NODES] = {0};
+    int candidate = node;
+    while (candidate >= 0) {
+        visited[candidate] = 1;
+        if (node_free_counts[candidate] >= count) {
+            if (count == 1) {
+                free_page_t* fp = node_free_lists[candidate];
+                if (fp) first = VIRT_TO_PHYS(fp) / PAGE_SIZE;
+                if (first && first < total_page_count && !bitmap_test(first)) {
+                    node_free_lists[candidate] = fp->next;
+                    node_free_counts[candidate]--;
                     list_free_count--;
-                    continue;
+                } else {
+                    first = 0;
                 }
-                if (found == 0) first = pa;
-                node_free_lists[n] = fp->next;
-                node_free_counts[n]--;
-                list_free_count--;
-                bitmap_set(pidx);
-                owner_set(pidx, (uint64_t)current_thread);
-                found++;
-            }
-        }
-    }
-
-    /* Pass 4: fallback to bitmap scan (contiguous) */
-    if (found < count) {
-        first = 0;
-        found = 0;
-        for (uint64_t i = 0; i < total_page_count && found < count; i++) {
-            if (!bitmap_test(i)) {
-                if (found == 0) first = i;
-                found++;
             } else {
-                found = 0;
+                first = pmm_find_node_run(candidate, count);
+                if (first) remove_from_node_lists(first, count);
             }
+            if (first) break;
         }
-        if (found >= count) {
-            for (uint32_t j = 0; j < count; j++) {
-                bitmap_set(first + j);
-                owner_set(first + j, (uint64_t)current_thread);
+        candidate = -1;
+        int best_dist = 256;
+        for (int n = 0; n < numa_node_count; n++) {
+            if (visited[n]) continue;
+            int d = acpi_node_distance(node, n);
+            if (d < best_dist) {
+                best_dist = d;
+                candidate = n;
             }
-            remove_from_node_lists(first, count);
         }
     }
 
-    if (found < count) { spinlock_release(&pmm_global_lock, flags); return 0; }
-
+    if (!first) {
+        spinlock_release(&pmm_global_lock, flags);
+        return pmm_alloc_pages(count);
+    }
+    for (uint32_t j = 0; j < count; j++) {
+        bitmap_set(first + j);
+        owner_set(first + j, (uint64_t)current_thread);
+    }
     spinlock_release(&pmm_global_lock, flags);
 
     for (uint32_t j = 0; j < count; j++)
         page_zero((first + j) * PAGE_SIZE);
-
     return first * PAGE_SIZE;
 }
 

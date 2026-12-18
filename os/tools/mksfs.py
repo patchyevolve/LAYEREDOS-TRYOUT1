@@ -10,6 +10,7 @@ from version_info import version
 
 # Keep these in sync with src/kernel/sfs.h and journal.h.
 SFS_MAGIC = 0x53465302
+SFS_MAGIC_OWNERS = 0x53465303
 SFS_BLOCK_SIZE = 512
 SFS_MAX_INODES = 1024
 SFS_NAME_MAX = 64
@@ -63,12 +64,69 @@ def set_bit(buf, bit):
     buf[bit // 8] |= 1 << (bit % 8)
 
 
-def build_sfs(files, out_path, total_blocks, reserve_bitmap_bits=0):
+def build_sfs(files, out_path, total_blocks, reserve_bitmap_bits=0, *,
+              format_magic=SFS_MAGIC, directories=None, file_modes=None):
+    if format_magic not in (SFS_MAGIC, SFS_MAGIC_OWNERS):
+        raise ValueError("unsupported SFS output format")
     usable = total_blocks - JOURNAL_BLOCKS
     if not 16 <= usable <= 0xffffffff:
         raise ValueError("invalid SFS image size")
-    if len(files) >= SFS_MAX_INODES:
-        raise ValueError("too many SFS files")
+
+    # Preserve inode ordering for existing flat inputs. Hierarchical seeds
+    # insert each parent before its children; no path can escape the image.
+    entries = [("", SFS_TYPE_DIR, None)]
+    indices = {"": 0}
+    children = {0: []}
+    metadata = {}
+
+    def checked_path(path):
+        parts = path.split("/")
+        if (len(path.encode("utf-8")) > 254 or
+            any(not part or part in (".", "..") or "\x00" in part or
+                len(part.encode("utf-8")) >= SFS_NAME_MAX for part in parts)):
+            raise ValueError(f"invalid SFS path: {path!r}")
+        return parts
+
+    def add(path, kind, payload):
+        parent, _, leaf = path.rpartition("/")
+        if path in indices:
+            raise ValueError(f"conflicting SFS path: {path!r}")
+        if len(entries) >= SFS_MAX_INODES:
+            raise ValueError("too many SFS entries")
+        inum = len(entries)
+        indices[path] = inum
+        entries.append((path, kind, payload))
+        children[indices[parent]].append((inum, leaf.encode("utf-8")))
+        if kind == SFS_TYPE_DIR:
+            children[inum] = []
+
+    def ensure_dirs(parts):
+        path = ""
+        for part in parts:
+            path = f"{path}/{part}" if path else part
+            if path not in indices:
+                add(path, SFS_TYPE_DIR, None)
+            elif entries[indices[path]][1] != SFS_TYPE_DIR:
+                raise ValueError(f"SFS parent is not a directory: {path!r}")
+
+    for path, attributes in (directories or {}).items():
+        uid, gid, mode = attributes
+        if not all(isinstance(value, int) for value in attributes):
+            raise ValueError("SFS directory metadata must contain integers")
+        if not (0 <= uid <= 0xffffffff and 0 <= gid <= 0xffffffff and 0 <= mode <= 0o777):
+            raise ValueError("SFS directory metadata out of range")
+        if (uid or gid) and format_magic != SFS_MAGIC_OWNERS:
+            raise ValueError("SFS directory ownership needs the v3 format")
+        ensure_dirs(checked_path(path))
+        metadata[path] = (uid, gid, mode)
+    for path, payload in files.items():
+        parts = checked_path(path)
+        ensure_dirs(parts[:-1])
+        add(path, SFS_TYPE_FILE, payload)
+    for path, mode in (file_modes or {}).items():
+        if path not in files or not isinstance(mode, int) or not 0 <= mode <= 0o777:
+            raise ValueError("invalid SFS file mode")
+        metadata[path] = (0, 0, mode)
 
     # Inodes never cross sector boundaries; the kernel leaves sector-end padding.
     inode_bmap_start = 1
@@ -104,7 +162,7 @@ def build_sfs(files, out_path, total_blocks, reserve_bitmap_bits=0):
             *pointers, *([0] * (SFS_INDIRECT_PTRS - len(pointers)))
         ))
 
-    def write_inode(inum, kind, data):
+    def write_inode(inum, kind, data, attributes):
         block_count = ceil_div(len(data), SFS_BLOCK_SIZE)
         if block_count > SFS_DIRECT + SFS_INDIRECT_PTRS + SFS_INDIRECT_PTRS ** 2 + SFS_INDIRECT_PTRS ** 3:
             raise ValueError("SFS file exceeds the kernel's block addressing limit")
@@ -134,31 +192,25 @@ def build_sfs(files, out_path, total_blocks, reserve_bitmap_bits=0):
 
         sector, slot = divmod(inum, SFS_INODES_PER_BLOCK)
         offset = (inode_table_start + sector) * SFS_BLOCK_SIZE + slot * SFS_INODE.size
-        mode = 0o644 if kind == SFS_TYPE_FILE else 0o755
+        uid, gid, mode = attributes
         SFS_INODE.pack_into(image, offset, kind, mode, len(data), *direct,
                             indirect, double_indirect, triple_indirect, 0, 0, 0, 1, 0)
+        if format_magic == SFS_MAGIC_OWNERS:
+            owner = ((inode_table_start + sector) * SFS_BLOCK_SIZE +
+                     SFS_INODES_PER_BLOCK * SFS_INODE.size + slot * 8)
+            struct.pack_into("<II", image, owner, uid, gid)
         set_bit(inode_bmap, inum)
 
-    # Dirents, unlike inodes, are a continuous byte stream across data blocks.
-    names = []
-    for name in files:
-        encoded = name.encode("utf-8")
-        if (not encoded or len(encoded) >= SFS_NAME_MAX or "/" in name
-                or "\x00" in name or name in (".", "..")):
-            raise ValueError(f"invalid SFS filename: {name!r}")
-        names.append(encoded)
-    # Inode 0 is reserved as the root and denotes an unused directory entry.
-    dirents = b"".join(
-        SFS_DIRENT.pack(inum, name) for inum, name in enumerate(names, 1)
-    )
-    write_inode(0, SFS_TYPE_DIR, dirents)
-    for inum, data in enumerate(files.values(), 1):
-        write_inode(inum, SFS_TYPE_FILE, data)
+    for inum, (path, kind, payload) in enumerate(entries):
+        if kind == SFS_TYPE_DIR:
+            payload = b"".join(SFS_DIRENT.pack(child, name) for child, name in children[inum])
+        default = (0, 0, 0o644 if kind == SFS_TYPE_FILE else 0o755)
+        write_inode(inum, kind, payload, metadata.get(path, default))
 
     image[inode_bmap_start * SFS_BLOCK_SIZE:block_bmap_start * SFS_BLOCK_SIZE] = inode_bmap
     image[block_bmap_start * SFS_BLOCK_SIZE:inode_table_start * SFS_BLOCK_SIZE] = block_bmap
 
-    words = (SFS_MAGIC, SFS_MAX_INODES, usable, inode_bmap_start,
+    words = (format_magic, SFS_MAX_INODES, usable, inode_bmap_start,
              block_bmap_start, inode_table_start, data_start, 0)
     checksum = 0
     for word in words:
@@ -185,12 +237,14 @@ def build_sfs(files, out_path, total_blocks, reserve_bitmap_bits=0):
     print(f"  SFS image: {out_path} ({total_blocks} blocks, {len(files)} files, {usable} usable)")
 
 
-def build_boot_sfs(build_dir, output, extra_files=None, *, total_blocks=4096):
+def build_boot_sfs(build_dir, output, extra_files=None, *, total_blocks=4096,
+                   format_magic=SFS_MAGIC, directories=None, file_modes=None):
     files = {name: (build_dir / elf).read_bytes() for name, elf in BOOT_ELFS.items()}
     files.update(BOOT_TEXT)
     if extra_files:
         files.update(extra_files)
-    build_sfs(files, output, total_blocks, INSTALL_BITMAP_RESERVE_BYTES // SFS_BLOCK_SIZE)
+    build_sfs(files, output, total_blocks, INSTALL_BITMAP_RESERVE_BYTES // SFS_BLOCK_SIZE,
+              format_magic=format_magic, directories=directories, file_modes=file_modes)
 
 
 def main():

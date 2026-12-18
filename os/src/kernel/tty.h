@@ -87,6 +87,7 @@ struct process_t;
 void tty_init(void);
 int tty_bind_stdio(struct process_t* proc);
 void tty_input_push(char c);
+void tty_input_history_key(int up);
 char tty_getchar(void);
 
 /* VFS operations */
@@ -98,6 +99,8 @@ int64_t tty_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_
 /* Job control */
 uint64_t tty_get_fg_pgid(void);
 void  tty_set_fg_pgid(uint64_t pgid);
+void  tty_protect_login_console(void);
+void  tty_reset_login_console(void);
 void  tty_dispatch_signals(void);
 
 #endif

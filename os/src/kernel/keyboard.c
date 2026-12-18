@@ -2,7 +2,7 @@
 #include "keyboard.h"
 #include "hal.h"
 
-extern void tty_input_push(char c);
+#include "tty.h"
 static int diagnostic_tty;
 
 void keyboard_diagnostic_tty(void) { diagnostic_tty = 1; }
@@ -40,6 +40,8 @@ static const char kc_map_shift[128] = {
 static volatile int shift_pressed = 0;
 static volatile int ctrl_pressed  = 0;
 static volatile int alt_pressed   = 0;
+static uint8_t extended_key;
+static uint8_t pause_bytes;
 
 void keyboard_irq_handler(int_frame_t* frame, void* data) {
     (void)frame;
@@ -47,8 +49,26 @@ void keyboard_irq_handler(int_frame_t* frame, void* data) {
 
     if (diagnostic_tty && (inb(PS2_STATUS) & 0x21) != 0x01) return;
     uint8_t scancode = inb(PS2_DATA);
+    if (pause_bytes) { pause_bytes--; return; }
+    if (scancode == 0xe1) {
+        /* Pause's remaining five translated set-1 bytes include fake Ctrl. */
+        pause_bytes = 5;
+        extended_key = 0;
+        return;
+    }
+    if (scancode == 0xe0) { extended_key = 1; return; }
+    int extended = extended_key;
+    extended_key = 0;
     int released = scancode & 0x80;
     uint8_t key = scancode & 0x7F;
+
+    if (extended && key != 0x1d && key != 0x38 && key != 0x1c && key != 0x35) {
+        /* Extended arrows share codes with numeric keypad digits. Do not
+         * emit digits on a release or turn Print Screen's fake shift on. */
+        if (!released && diagnostic_tty && (key == 0x48 || key == 0x50))
+            tty_input_history_key(key == 0x48);
+        return;
+    }
 
     if (key == 0x2A || key == 0x36) {
         shift_pressed = !released;
@@ -88,6 +108,7 @@ void keyboard_irq_handler(int_frame_t* frame, void* data) {
 
 void keyboard_init(void) {
     keybuf_head = keybuf_tail = 0;
+    extended_key = pause_bytes = 0;
 
     uint8_t status = inb(PS2_STATUS);
     (void)status;
