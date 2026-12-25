@@ -28,11 +28,17 @@ static int non_root_home(const struct account *a, char path[40]) {
 
 static int provision_owner(struct database *db) {
     puts("OPERtur first boot: create the owner account.");
+    puts("Username: 1 to 31 lowercase letters, digits, hyphens or underscores; start with a letter.");
+    puts("Passphrase: 15 to 128 printable ASCII characters; typing is hidden.");
     for (;;) {
         char name[32] = {0};
         if (write(1, "Choose username: ", 17) != 17) return -1;
         int n = read(0, name, sizeof name);
-        if (n <= 0) return -1;
+        if (n < 0) return -1;
+        if (n == 0) {
+            puts("No username entered; try again.");
+            continue;
+        }
         if (n >= (int)sizeof name || (size_t)n != strlen(name) || !valid_name(name, sizeof name)) {
             puts("Use 1 to 31 lowercase letters, digits, hyphens or underscores; start with a letter.");
             continue;
@@ -57,6 +63,7 @@ static int provision_owner(struct database *db) {
         struct account *a = &db->accounts[0];
         memcpy(a->name, name, sizeof name);
         a->uid = a->gid = OWNER_ID;
+        puts("Saving owner account. This may take a few minutes.");
         int derived = psa_generate_random(a->salt, sizeof a->salt) == PSA_SUCCESS &&
                       derivation(a, pass, (size_t)len, a->verifier);
         mbedtls_platform_zeroize(pass, sizeof pass);

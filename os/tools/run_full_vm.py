@@ -369,6 +369,18 @@ def qualify_owner(a, work, qemu, firmware, revision, reference, token, repo):
         with stage(f"cold-{index}", work, qemu, firmware, a.accel, repository_port=port) as guest:
             ram = boot(guest, start if index == 1 else login)
             if index == 1:
+                # Empty input and EOF must not abandon first-boot setup.
+                for value in (b"\r", b"\x04"):
+                    guest.send(value)
+                    guest.wait_for(b"No username entered; try again.", 40)
+                    guest.wait_for(start, 40)
+                # The IRQ path dispatches Ctrl+C to the protected login process,
+                # which ignores it and continues the same pending terminal read.
+                guest.send(b"\x03")
+                guest.wait_for(b"^C", 40)
+                guest.send(b"Owner\r")
+                guest.wait_for(b"Use 1 to 31 lowercase letters", 40)
+                guest.wait_for(start, 40)
                 guest.send(b"owner\r")
                 guest.wait_for(b"Choose passphrase: ", 40)
                 guest.send(secret + b"\r")
@@ -411,7 +423,8 @@ def qualify_owner(a, work, qemu, firmware, revision, reference, token, repo):
         paths = {record[1] for record in repo.requests}
         require({"/repo/index", "/repo/index.sig", "/repo/sudo-demo-1.0.pkg"} <= paths,
                 "Repository log does not show signed artifact retrieval")
-    tests = ["signed install", "setup restarts after interrupted confirmation", "owner login",
+    tests = ["signed install", "setup restarts after interrupted confirmation",
+             "setup survives blank and EOF, ignored Ctrl+C, and invalid username", "owner login",
              "two-node SRAT/SLIT", "dynamic ELF as UID 1000", "public IPv4 HTTPS",
              "locked logout", "disk-only reboot and persistent home file"]
     if repo:
