@@ -804,6 +804,8 @@ static int sfs_vfs_rename_local(vfs_node_t* dir, const char* old_name, const cha
 static int sfs_vfs_symlink(vfs_node_t* dir, const char* name, const char* target);
 static int sfs_vfs_readlink(vfs_node_t* node, char* buf, uint64_t size);
 
+static int sfs_vfs_create_setup_home(vfs_node_t* dir, const char* name);
+
 static vfs_file_ops_t sfs_ops = {
     .open    = sfs_vfs_open,
     .close   = sfs_vfs_close,
@@ -812,6 +814,7 @@ static vfs_file_ops_t sfs_ops = {
     .append  = sfs_vfs_append,
     .readdir = sfs_vfs_readdir,
     .create  = sfs_vfs_create,
+    .create_setup_home = sfs_vfs_create_setup_home,
     .unlink  = sfs_vfs_unlink,
     .link    = sfs_vfs_link,
     .rename  = sfs_vfs_rename,
@@ -1003,7 +1006,7 @@ static err_t sfs_set_creator(sfs_fs_t* fs, sfs_inode_t* inode) {
     return ERR_OK;
 }
 
-static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
+static int sfs_create_entry(vfs_node_t* dir, const char* name, int is_dir, int setup_home) {
     if (!dir || !name) return -1;
     sfs_file_t dir_local;
     sfs_file_t* f = (sfs_file_t*)dir->private_data;
@@ -1017,8 +1020,14 @@ static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
     if (found != ERR_NOENT) return found < 0 ? found : ERR_EXIST;
     sfs_inode_t inode;
     kmemset(&inode, 0, sizeof(inode));
-    err_t owner = sfs_set_creator(f->fs, &inode);
-    if (owner) return owner;
+    if (setup_home) {
+        if (f->fs->sb.magic != SFS_MAGIC_OWNERS) return ERR_NOSYS;
+        inode.uid = 1000;
+        inode.gid = 1000;
+    } else {
+        err_t owner = sfs_set_creator(f->fs, &inode);
+        if (owner) return owner;
+    }
     err_t begin = sfs_begin_op(f->fs);
     if (begin != ERR_OK) return begin;
 
@@ -1029,7 +1038,7 @@ static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
     }
 
     inode.type = (uint16_t)(is_dir ? SFS_TYPE_DIR : SFS_TYPE_FILE);
-    inode.mode = is_dir && f->fs->sb.magic == SFS_MAGIC_OWNERS ? 0755 : 0644;
+    inode.mode = setup_home ? 0700 : (is_dir && f->fs->sb.magic == SFS_MAGIC_OWNERS ? 0755 : 0644);
     inode.size = 0;
     uint64_t now = hal_timer_get_ticks();
     inode.atime = (uint32_t)now;
@@ -1040,6 +1049,14 @@ static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
     if (!err) err = sfs_add_dirent(f->fs, f->inum, name, inum);
     if (err && !f->fs->journal_failed) sfs_free_inode(f->fs, inum);
     return (int)sfs_end_op(f->fs, err ? err : inum);
+}
+
+static int sfs_vfs_create(vfs_node_t* dir, const char* name, int is_dir) {
+    return sfs_create_entry(dir, name, is_dir, 0);
+}
+
+static int sfs_vfs_create_setup_home(vfs_node_t* dir, const char* name) {
+    return sfs_create_entry(dir, name, 1, 1);
 }
 
 static int sfs_vfs_unlink(vfs_node_t* dir, const char* name) {

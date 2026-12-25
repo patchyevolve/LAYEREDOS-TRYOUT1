@@ -35,6 +35,10 @@
 #define PCI_CLASS_BRIDGE      0x06
 #define PCI_CLASS_SERIAL      0x0C
 #define PCI_SUBCLASS_USB      0x03
+#define PCI_PROG_IF_UHCI      0x00
+#define PCI_PROG_IF_OHCI      0x10
+#define PCI_PROG_IF_EHCI      0x20
+#define PCI_PROG_IF_XHCI      0x30
 #define PCI_SUBCLASS_SATA     0x04
 
 #define MAX_PCI_DEVICES 64
@@ -94,5 +98,8 @@ err_t pci_find_cap(uint8_t bus, uint8_t slot, uint8_t func, uint8_t cap_id, uint
 err_t pci_msix_probe(pci_device_t* dev, pci_msix_info_t* out);
 err_t pci_msix_enable(pci_device_t* dev, pci_msix_info_t* info, uint8_t vector);
 err_t pci_msi_enable(pci_device_t* dev, uint8_t vector);
+
+/* Map the 4 KB MMIO page containing phys into the kernel address space */
+uint64_t pci_map_mmio(uint64_t phys);
 
 #endif

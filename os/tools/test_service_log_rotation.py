@@ -28,16 +28,18 @@ def executable(pid):
 
 
 class VM(Guest):
-    def __init__(self, log, disk, variables, cpus, media=None, *, ethernet=False, usb_qmp=None, repository_port=None, udp_echo_port=None, capture=None, dns_port=None, keyboard_qmp=None):
+    def __init__(self, log, disk, variables, cpus, media=None, *, ethernet=False, usb_qmp=None, repository_port=None, udp_echo_port=None, capture=None, dns_port=None, keyboard_qmp=None, public_ipv4=False, two_node=False, accel="tcg"):
         if any(executable(p.name) == "qemu-system-x86_64"
                for p in Path("/proc").iterdir() if p.name.isdigit()):
             raise RuntimeError("another QEMU is running; refusing to start a guest")
         if int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) < 6291456:
             raise RuntimeError("below 6 GiB available on the host")
+        if accel not in ("tcg", "kvm") or (media is not None and accel != "tcg"):
+            raise ValueError("install uses TCG; installed guests may use KVM")
         args = [
-            "qemu-system-x86_64", "-accel", "tcg,thread=multi",
+            "qemu-system-x86_64", "-accel", "kvm" if accel == "kvm" else "tcg,thread=multi",
             "-machine", "q35,smm=off", "-smp", str(cpus), "-m", "1024",
-            "-cpu", "qemu64,+rdrand", "-display", "none", "-monitor", "none",
+            "-cpu", "host" if accel == "kvm" else "qemu64,+rdrand", "-display", "none", "-monitor", "none",
             "-no-reboot", "-chardev", "stdio,id=serial,signal=off",
             "-serial", "chardev:serial",
             "-bios", str(OVMF/"OVMF.qemuvars.fd"),
@@ -45,6 +47,17 @@ class VM(Guest):
             "-drive", f"file={disk},format=raw,cache=directsync,if=none,id=testdisk",
             "-device", "nvme,serial=opertur-install,mqes=7,drive=testdisk",
         ]
+        if two_node:
+            if cpus != 4:
+                raise ValueError("two-node profile requires four vCPUs")
+            args[args.index("-smp") + 1] = "4,sockets=2,cores=2,threads=1"
+            args += [
+                "-object", "memory-backend-ram,id=ram0,size=512M",
+                "-object", "memory-backend-ram,id=ram1,size=512M",
+                "-numa", "node,nodeid=0,cpus=0-1,memdev=ram0",
+                "-numa", "node,nodeid=1,cpus=2-3,memdev=ram1",
+                "-numa", "dist,src=0,dst=1,val=24",
+            ]
         if keyboard_qmp is not None:
             if usb_qmp is not None:
                 raise ValueError("only one fixture QMP socket is supported")
@@ -53,7 +66,13 @@ class VM(Guest):
             args += ["-device", "qemu-xhci,id=watcher,p2=4,p3=0",
                      "-device", "usb-tablet,id=fixture-4,bus=watcher.0,port=4",
                      "-qmp", f"unix:{usb_qmp},server=on,wait=off"]
-        if dns_port is not None:
+        if public_ipv4:
+            if media is not None or ethernet or any(x is not None for x in
+                    (repository_port, udp_echo_port, capture, dns_port)):
+                raise ValueError("public IPv4 must be an installed boot without fixture forwards")
+            args += ["-netdev", "user,id=wan,ipv6=off,restrict=off",
+                     "-device", "e1000,netdev=wan"]
+        elif dns_port is not None:
             if (type(dns_port) is not int or not 1 <= dns_port <= 65535 or
                     ethernet or repository_port is not None or udp_echo_port is not None or
                     capture is not None):

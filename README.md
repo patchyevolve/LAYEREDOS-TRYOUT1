@@ -1,25 +1,23 @@
 # OPERtur / TRY1
 
-OPERtur is an experimental x86-64 operating system with a freestanding C and assembly kernel. Its reference target is a disposable QEMU guest with 1 GiB of RAM and a blank 2 GiB virtual NVMe disk. Tests that require Secure Boot use OVMF with a temporary test trust store.
+OPERtur is an experimental x86-64 operating system. It boots its own C and assembly kernel, mounts a journaled filesystem, runs native ELF programs and supervises services from PID 1. The user console and the privileged kernel recovery shell are separate.
 
-The system has a journaled filesystem, native ELF programs, networking, PID 1 and service supervision, and a separate privileged kernel recovery shell. The [architecture map](os/docs/ARCHITECTURE.md) explains how the pieces fit. The [verification record](os/docs/VERIFICATION.md) identifies which build each test actually qualified.
+## Build and boot
 
-## Build from source
-
-On x86-64 Linux with GNU Make, GCC, GNU binutils, and Python 3, run one configuration at a time from the repository root:
+On x86-64 Linux with GNU Make, GCC and GNU binutils:
 
     make -C os -j4 all
-    make -C os -j4 BUILD=release all
+    make -C os run
 
-The debug and release configurations write under `os/build/`. Keep the standard build directory: some embedded ELF link symbols depend on the built file paths.
+The second command starts the development kernel in QEMU. This is a quick boot, not an installation or a NUMA test. Build one configuration at a time; release builds use BUILD=release. See the [build guide](os/docs/Makefile.md) for artifacts and the test target.
 
-For an unsigned development ISO with the GRUB image tools and xorriso:
+For a persistent system, follow the [signed UEFI installer guide](os/docs/UEFI_SECURE_BOOT.md) with OVMF and a blank disposable virtual disk. The guide covers test trust enrollment. Never select a host disk. See the [network image guide](os/docs/NETWORK_ISO.md) for the HTTPS profile.
 
-    make -C os -j4 BUILD=release iso
+## Where to look
 
-This is not the Secure Boot installer. For signed images, see the [Secure Boot guide](os/docs/UEFI_SECURE_BOOT.md) for signing, VM profiles, and temporary firmware trust. Test only on a disposable guest with a blank virtual disk. Keep signing keys outside the repository. Signing a QEMU test image does not establish stock hardware trust.
+- [Architecture](os/docs/ARCHITECTURE.md): boot, memory, processes, filesystems, networking and services.
+- [Verification](os/docs/VERIFICATION.md): exact revisions, what ran and what those runs did not establish.
+- [Documentation index](os/docs/README.md): build, installation, packaging and subsystem guides.
+- [Roadmap](os/docs/ROADMAP.md): supported VM paths, open work and parked graphics.
 
-- [Architecture and build map](os/docs/ARCHITECTURE.md)
-- [Verification and open gates](os/docs/VERIFICATION.md)
-- [Source documentation index](os/docs/README.md)
-- [Kernel reliability audit](os/docs/KERNEL_RELIABILITY_AUDIT.md)
+The VM results do not establish bare-metal compatibility or trust on stock firmware.

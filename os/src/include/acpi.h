@@ -115,7 +115,7 @@ typedef struct {
 extern int iso_count;
 extern iso_entry_t isos[MAX_ISOS];
 
-/* ---- NUMA (SRAT / SLIT) ---- */
+/* NUMA (SRAT / SLIT) */
 
 #define MAX_NUMA_NODES 8
 #define MAX_MEMORY_AFFINITIES 32
@@ -235,7 +235,7 @@ typedef struct __attribute__((packed)) {
 /* Use ACPI FADT reset register to reboot. Returns 0 on success, -1 on failure. */
 int acpi_fadt_reset(void);
 
-/* ---- PCIe ECAM (MCFG) ---- */
+/* PCIe ECAM (MCFG) */
 
 /* MCFG (PCI Express Memory-Mapped Configuration Space) */
 typedef struct {

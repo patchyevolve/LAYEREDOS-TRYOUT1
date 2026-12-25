@@ -59,3 +59,9 @@ not the manifest or firmware signing keys.
 
 `tools/test_guest_os_update.py` exercises the installed CLI through the
 exact Secure Boot QEMU launcher; it writes only a disposable test disk.
+
+The full negative-test workflow uses a private, disposable signed A/B image
+with `OPERTUR_TEST_STALE_UPDATER=1` and a local update seed. This puts the
+old verifier on the mutable disk solely to verify that it can execute but
+cannot stage a slot through an alternate path. Default images do not seed
+this file; the trusted updater is embedded in the signed boot slot.

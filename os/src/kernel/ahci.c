@@ -298,7 +298,7 @@ static int ahci_port_init(ahci_port_t* port) {
     return 0;
 }
 
-/* ---- Block device operations ---- */
+/* Block device operations */
 
 static err_t ahci_blk_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
     uint32_t port_idx = (uint32_t)(uintptr_t)dev->private_data;
@@ -378,7 +378,7 @@ static err_t ahci_blk_write(block_dev_t* dev, uint64_t lba, uint8_t count, const
     return (ret > 0) ? ERR_OK : ERR_IO;
 }
 
-/* ---- Initialisation ---- */
+/* Initialisation */
 
 err_t ahci_init(void) {
     kmemset(&ahci_ctrl, 0, sizeof(ahci_ctrl));

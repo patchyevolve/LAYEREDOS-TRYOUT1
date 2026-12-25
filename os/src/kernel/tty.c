@@ -50,7 +50,7 @@ static vfs_fs_t tty_fs = {
     .ops  = &tty_file_ops,
 };
 
-/* ── Worker (process context) for ISR-detected signals ────────────────── */
+/* Worker (process context) for ISR-detected signals */
 
 static void tty_signal_fg(int sig);
 /* Drain deferred control characters in process context. In recovery the
@@ -149,7 +149,7 @@ void tty_init(void) {
     kprintf("[TTY] Console terminal initialised\n");
 }
 
-/* ── ISR interface: push byte into raw ring buffer ──────────────────────── */
+/* ISR interface: push byte into raw ring buffer */
 
 void tty_input_push(char c) {
     tty_t* t = &tty_console;
@@ -212,7 +212,7 @@ void tty_input_history_key(int up) {
     if (ready) sched_wake(&t->raw_waitq);
 }
 
-/* ── Raw byte read (for shell – bypasses line discipline) ───────────────── */
+/* Raw byte read (for shell – bypasses line discipline) */
 
 char tty_getchar(void) {
     tty_t* t = &tty_console;
@@ -231,13 +231,13 @@ char tty_getchar(void) {
     }
 }
 
-/* ── Internal: read one raw byte (used by line discipline) ──────────────── */
+/* Internal: read one raw byte (used by line discipline) */
 
 static char tty_read_raw_byte(void) {
     return tty_getchar();
 }
 
-/* ── Internal: send signal to foreground process group ──────────────────── */
+/* Internal: send signal to foreground process group */
 
 static void tty_signal_fg(int sig) {
     cpu_flags_t _sf;
@@ -248,7 +248,7 @@ static void tty_signal_fg(int sig) {
     signal_send_pgid((pid_t)pgid, sig);
 }
 
-/* ── Line discipline processing (returns when a line is ready) ──────────── */
+/* Line discipline processing (returns when a line is ready) */
 
 static int tty_process_canon(char* buf, uint64_t count, uint32_t lflag, const char* cc) {
     tty_t* t = &tty_console;
@@ -418,7 +418,7 @@ static int tty_login_foreground(tty_t* t) {
     return !protected_console || !proc || (t->fg_pgid && proc->pgid == t->fg_pgid);
 }
 
-/* ── Helper: check if calling process is in background ────────────────── */
+/* Helper: check if calling process is in background */
 static int tty_is_bg(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) return 0;
@@ -430,7 +430,7 @@ static int tty_is_bg(void) {
     return (proc->pgid != fg) ? 1 : 0;
 }
 
-/* ── VFS operations ─────────────────────────────────────────────────────── */
+/* VFS operations */
 
 int tty_vfs_open(vfs_node_t* node) {
     (void)node;
@@ -524,7 +524,7 @@ int64_t tty_vfs_write(vfs_node_t* node, const void* buf, uint64_t count, uint64_
     return (int64_t)count;
 }
 
-/* ── TTY ioctl ──────────────────────────────────────────────────────────── */
+/* TTY ioctl */
 
 int tty_vfs_ioctl(vfs_node_t* node, uint64_t request, void* argp) {
     (void)node;
@@ -585,7 +585,7 @@ int tty_vfs_ioctl(vfs_node_t* node, uint64_t request, void* argp) {
     }
 }
 
-/* ── Job control ────────────────────────────────────────────────────────── */
+/* Job control */
 
 uint64_t tty_get_fg_pgid(void) {
     cpu_flags_t _sf;

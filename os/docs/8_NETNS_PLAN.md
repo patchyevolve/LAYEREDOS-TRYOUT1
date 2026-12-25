@@ -1,5 +1,7 @@
 # OPERtur Network Namespaces Implementation Plan
 
+Historical implementation plan. The checklist is not an acceptance report. Use [Architecture](ARCHITECTURE.md) for current entry points and [Verification](VERIFICATION.md) for tested network profiles.
+
 **Version:** 1.0
 **Target:** Per-process network stack isolation via `CLONE_NEWNET`
 **Architecture:** Kernel-level — add `net_ns` struct containing per-namespace copies of network state

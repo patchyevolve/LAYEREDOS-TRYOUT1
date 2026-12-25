@@ -16,10 +16,63 @@ if [[ -n "${OPERTUR_OS_UPDATE_SEED:-}" ]]; then
     [[ "${OPERTUR_AB_LAYOUT:-0}" == 1 && -n "${OPERTUR_UEFI_CERT:-}" ]]
     export OPERTUR_OS_UPDATE_SEED="$(realpath -e -- "$OPERTUR_OS_UPDATE_SEED")"
 fi
+# A disposable OTA negative-test image may contain the mutable verifier.
+# Never include this fixture in the default build or a regular-user image.
+if [[ "${OPERTUR_TEST_STALE_UPDATER:-0}" == 1 ]]; then
+    [[ -n "${OPERTUR_OS_UPDATE_SEED:-}" && "${OPERTUR_AB_LAYOUT:-0}" == 1 &&
+       -n "${OPERTUR_UEFI_CERT:-}" && -z "${OPERTUR_LOGIN_DB:-}" &&
+       "${OPERTUR_FIRST_BOOT_SETUP:-0}" == 0 && ! -L "$1" && -O "$out" &&
+       $(stat -c %a -- "$out") == 700 ]]
+elif [[ "${OPERTUR_TEST_STALE_UPDATER:-0}" != 0 ]]; then
+    echo "OPERTUR_TEST_STALE_UPDATER must be 0 or 1." >&2; exit 2
+fi
+if [[ -n "${OPERTUR_VM_TEST_REPO_SEED:-}" ]]; then
+    [[ "${OPERTUR_FIRST_BOOT_SETUP:-0}" == 1 && "${OPERTUR_ENABLE_SUDO:-0}" == 1 &&
+       -n "${OPERTUR_UEFI_CERT:-}" ]]
+    export OPERTUR_VM_TEST_REPO_SEED="$(realpath -e -- "$OPERTUR_VM_TEST_REPO_SEED")"
+fi
 if [[ -n "${OPERTUR_UEFI_CERT:-}" || -n "${OPERTUR_UEFI_KEY:-}" ]]; then
     [[ -n "${OPERTUR_UEFI_CERT:-}" && -n "${OPERTUR_UEFI_KEY:-}" ]]
     export OPERTUR_UEFI_CERT="$(realpath -e -- "$OPERTUR_UEFI_CERT")"
     export OPERTUR_UEFI_KEY="$(realpath -e -- "$OPERTUR_UEFI_KEY")"
+fi
+case "${OPERTUR_FIRST_BOOT_SETUP:-0}" in
+    0) ;;
+    1)
+        [[ -z "${OPERTUR_LOGIN_DB:-}" ]] || {
+            echo "First-boot setup and a pre-provisioned database are mutually exclusive." >&2
+            exit 2
+        }
+        ;;
+    *) echo "OPERTUR_FIRST_BOOT_SETUP must be 0 or 1." >&2; exit 2 ;;
+esac
+case "${OPERTUR_ENABLE_SUDO:-0}" in
+    0) ;;
+    1) [[ "${OPERTUR_FIRST_BOOT_SETUP:-0}" == 1 ]] || {
+        echo "Scoped sudo requires the first-boot owner profile." >&2
+        exit 2
+    } ;;
+    *) echo "OPERTUR_ENABLE_SUDO must be 0 or 1." >&2; exit 2 ;;
+esac
+login_profile=0
+if [[ -n "${OPERTUR_LOGIN_DB:-}" || "${OPERTUR_FIRST_BOOT_SETUP:-0}" == 1 ]]; then
+    login_profile=1
+fi
+if [[ "$login_profile" == 1 ]]; then
+    if [[ -z "${OPERTUR_UEFI_CERT:-}" || "${OPERTUR_RECOVERY_CONSOLE:-0}" == 1 ]]; then
+        echo "Regular-user images require signing and cannot select the recovery-only profile." >&2
+        exit 2
+    fi
+    [[ ! -L "$1" && -O "$out" && $(stat -c %a -- "$out") == 700 ]] || {
+        echo "Use a private output directory (mode 700) for regular-user images." >&2
+        exit 2
+    }
+    # Keep the final component unresolved: provision() rejects symlinks.
+    if [[ -n "${OPERTUR_LOGIN_DB:-}" ]]; then
+        OPERTUR_LOGIN_DB="$(realpath -e -- "$(dirname -- "$OPERTUR_LOGIN_DB")")/$(basename -- "$OPERTUR_LOGIN_DB")"
+        export OPERTUR_LOGIN_DB
+    fi
+    umask 077
 fi
 cd "$(dirname "$0")/.."
 repo="$PWD"
@@ -29,7 +82,12 @@ tar -xjf "$archive" -C "$src"
 m="$src/mbedtls-4.1.2"; b="$src/build"; p="$repo/src/https"
 builtin=$(cc -print-file-name=include)
 flags=(-ffreestanding -fno-stack-protector -fPIC -nostdinc -I"$p/include" -I"$repo/src/include" -isystem "$builtin")
-cmake -S "$m" -B "$b" -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+tls_build_type=()
+if [[ "$login_profile" == 1 ]]; then
+    # Match build_login_console.sh; keep the standard image's build unchanged.
+    tls_build_type=(-DCMAKE_BUILD_TYPE=Release)
+fi
+cmake -S "$m" -B "$b" "${tls_build_type[@]}" -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
  -DCMAKE_SYSTEM_NAME=Generic -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
  -DCMAKE_C_FLAGS="${flags[*]}" -DMBEDTLS_USER_CONFIG_FILE="$p/mbedtls_user.h" \
  -DTF_PSA_CRYPTO_USER_CONFIG_FILE="$p/psa_user.h"
@@ -53,6 +111,27 @@ if readelf -d "$out/https-get.elf" | grep NEEDED; then
     exit 1
 fi
 [[ "$(stat -c %s "$out/https-get.elf")" -le 1048576 ]]
+if [[ "$login_profile" == 1 ]]; then
+    cc -O2 -Wall -Wextra -Werror "${flags[@]}" -c "$p/login_console.c" -o "$src/login_console.o"
+    ld -nostdlib -pie -e _tls_entry -z stack-size=131072 --no-dynamic-linker -z max-page-size=0x1000 \
+     -o "$out/login-console.elf" build/lib/libuser/crt0.o "$src"/{login_console,platform,self_relocate,tls_entry}.o \
+     --start-group "$b/tf-psa-crypto/core/libtfpsacrypto.a" build/libuser/libc.a "$(cc -print-libgcc-file-name)" --end-group
+    [[ -z "$(nm -u "$out/login-console.elf")" ]]
+    if readelf -d "$out/login-console.elf" | grep NEEDED; then exit 1; fi
+    strip --strip-all "$out/login-console.elf"
+fi
+
+if [[ "${OPERTUR_ENABLE_SUDO:-0}" == 1 ]]; then
+    cc -O2 -Wall -Wextra -Werror "${flags[@]}" -c "$p/admin_sudo.c" -o "$src/admin_sudo.o"
+    ld -nostdlib -pie -e _tls_entry -z stack-size=131072 --no-dynamic-linker -z max-page-size=0x1000 \
+     -o "$out/sudo.elf" build/lib/libuser/crt0.o "$src"/{admin_sudo,platform,self_relocate,tls_entry}.o \
+     --start-group "$b/tf-psa-crypto/core/libtfpsacrypto.a" build/libuser/libc.a "$(cc -print-libgcc-file-name)" --end-group
+    [[ -z "$(nm -u "$out/sudo.elf")" ]]
+    if readelf -d "$out/sudo.elf" | grep NEEDED; then exit 1; fi
+    strip --strip-all "$out/sudo.elf"
+    [[ "$(stat -c %s "$out/sudo.elf")" -le 1048576 ]]
+fi
+
 # Use the same pinned maintained crypto build for signed offline packages.
 # Fault injection belongs only in a non-release fixture pkg.elf.
 dep_flags=()
@@ -112,6 +191,10 @@ extra = {"stage8-build.txt": msg,
          "https-get.elf": (iso.parent/"https-get.elf").read_bytes(),
          "pkg.elf": (iso.parent/"pkg.elf").read_bytes(),
          "ca-bundle.pem": ca.read_bytes(), "mbedtls-license.txt": (mbed/"LICENSE").read_bytes()}
+if os.environ.get("OPERTUR_TEST_STALE_UPDATER") == "1":
+    # Same executable as the base signed slot, but intentionally mutable
+    # disk bytes. After promotion it remains the old verifier.
+    extra["os-update.elf"] = (iso.parent/"os-update.elf").read_bytes()
 if os.environ.get("OPERTUR_OS_UPDATE_SEED"):
     profile = Path(os.environ["OPERTUR_OS_UPDATE_SEED"])
     for name, ceiling in (("os-update.conf", 1024), ("os-update-ca.der", 262144),
@@ -127,13 +210,49 @@ if os.environ.get("OPERTUR_OS_UPDATE_SEED"):
                 raise ValueError(f"invalid package test profile: {name}")
             extra[name] = contents
 from stage8_init_image import native_init_seed
-extra.update(native_init_seed(work, recovery_only=os.environ.get("OPERTUR_RECOVERY_CONSOLE") == "1"))
+login_db = os.environ.get("OPERTUR_LOGIN_DB")
+setup = os.environ.get("OPERTUR_FIRST_BOOT_SETUP") == "1"
+extra.update(native_init_seed(work, recovery_only=bool(login_db) or setup or
+                             os.environ.get("OPERTUR_RECOVERY_CONSOLE") == "1"))
+sfs_options = {}
+if login_db:
+    from regular_user_image import provision
+    account_files, sfs_options = provision(Path(login_db), iso.parent / "login-console.elf")
+    extra.update(account_files)
+if setup:
+    from mksfs import SFS_MAGIC_OWNERS
+    extra.update({"init.login": b"required\n", "etc/opertu-first-boot": b"owner-v1\n",
+                  "login-console.elf": (iso.parent / "login-console.elf").read_bytes()})
+    sfs_options = {"format_magic": SFS_MAGIC_OWNERS,
+                   "directories": {"home": (0, 0, 0o755)},
+                   "file_modes": {"etc/opertu-first-boot": 0o600}}
+if os.environ.get("OPERTUR_ENABLE_SUDO") == "1":
+    extra.update({"init.sudo": b"required\n", "sudo.elf": (iso.parent / "sudo.elf").read_bytes()})
+    sfs_options["file_modes"]["init.sudo"] = 0o600
+# The launcher may enroll a disposable repository for acceptance only.
+if os.environ.get("OPERTUR_VM_TEST_REPO_SEED"):
+    import hashlib
+    seed = Path(os.environ["OPERTUR_VM_TEST_REPO_SEED"])
+    for name, target, cap in (
+        ("pkg-repo.conf", "pkg-repo.conf", 1024),
+        ("repo-ca.der", "repo-ca.der", 8192),
+        ("publisher.der", "pkg-keys/publisher.der", 1024),
+    ):
+        contents = (seed/name).read_bytes()
+        if not 0 < len(contents) <= cap:
+            raise ValueError(f"invalid disposable package fixture: {name}")
+        extra[target] = contents
+    extra["pkg-repo.pin"] = hashlib.sha256(extra["pkg-repo.conf"]).hexdigest().encode() + b"\n"
+    sfs_options["file_modes"]["pkg-repo.pin"] = 0o600
+    sfs_options["directories"]["packages"] = (0, 0, 0o755)
 for name in ("dns-fixture", "ipv6-route-fixture"):
     extra[name + ".elf"] = (work / (name + "-c.elf")).read_bytes()
 root = iso.with_suffix(".sfs")
 # The maintained TLS client and CA store need a larger installer seed.
-build_boot_sfs(work, root, extra, total_blocks=12288 if os.environ.get("OPERTUR_AB_LAYOUT") == "1" else 8192)
-build(work/"kernel.elf", root, iso, Path("boot/grub.cfg").resolve(), uefi_kernel=work/"kernel-uefi.elf")
+build_boot_sfs(work, root, extra, total_blocks=12288 if os.environ.get("OPERTUR_AB_LAYOUT") == "1" else 8192,
+               **sfs_options)
+if not login_db and not setup:
+    build(work/"kernel.elf", root, iso, Path("boot/grub.cfg").resolve(), uefi_kernel=work/"kernel-uefi.elf")
 if os.environ.get("OPERTUR_UEFI_CERT"):
     from mk_secure_install_iso import build as build_secure
     secure = iso.parent / f"opertur-secure-install-{sys.argv[2]}.iso"
@@ -145,4 +264,9 @@ if os.environ.get("OPERTUR_UEFI_CERT"):
                  efi_copy=iso.parent/"signed-installer.efi" if os.environ.get("OPERTUR_VERIFY_MEDIA") == "1" else None,
                  slot_output=iso.parent/"os-update.efi" if os.environ.get("OPERTUR_AB_LAYOUT") == "1" else None)
 PY
-(cd "$out" && sha256sum "$(basename "$iso")" > "$(basename "$iso").sha256")
+if [[ "$login_profile" == 1 ]]; then
+    name="opertur-secure-install-$revision.iso"
+    (cd "$out" && sha256sum "$name" > "$name.sha256")
+else
+    (cd "$out" && sha256sum "$(basename "$iso")" > "$(basename "$iso").sha256")
+fi

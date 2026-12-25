@@ -3,7 +3,7 @@
 
 #include "types.h"
 
-/* ── PCI Vendor/Device IDs ──────────────────────────────────────────────── */
+/* PCI Vendor/Device IDs */
 #define E1000_VENDOR_INTEL  0x8086
 #define E1000_DEV_82540EM   0x100E   /* QEMU default 'e1000' */
 #define E1000_DEV_82545EM   0x100F
@@ -20,7 +20,7 @@
 #define E1000_DEV_I218V     0x15A1   /* e1000e family */
 #define E1000_DEV_I219V     0x15BC   /* e1000e family (modern consumer) */
 
-/* ── Controller model families ──────────────────────────────────────────── */
+/* Controller model families */
 typedef enum {
     E1000_MODEL_LEGACY = 0,   /* 82540EM/82545EM: 82540-class register set */
     E1000_MODEL_E1000E,       /* 82571/82572/82573/82574/82579/I217/I218/I219 */
@@ -30,7 +30,7 @@ typedef enum {
 const char* e1000_model_name(e1000_model_t m);
 e1000_model_t e1000_model_for_devid(uint16_t devid);
 
-/* ── MMIO Register Offsets ──────────────────────────────────────────────── */
+/* MMIO Register Offsets */
 #define E1000_CTRL      0x0000
 #define E1000_STATUS    0x0008
 #define E1000_EECD      0x0010
@@ -71,7 +71,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_RJC       0x40B0   /* Receive Jabber Count - R/clr */
 #define E1000_RNBC      0x40A0   /* Receive No Buffers Count - R/clr */
 
-/* ── CTRL register bits ─────────────────────────────────────────────────── */
+/* CTRL register bits */
 #define E1000_CTRL_FD       (1 << 0)
 #define E1000_CTRL_LRST     (1 << 3)
 #define E1000_CTRL_ASDE     (1 << 5)
@@ -81,16 +81,16 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_CTRL_VME      (1 << 30)
 #define E1000_CTRL_PHY_RST  (1 << 31)
 
-/* ── CTRL_EXT register (e1000e/igb, offset 0x18) ───────────────────────── */
+/* CTRL_EXT register (e1000e/igb, offset 0x18) */
 #define E1000_CTRL_EXT      0x0018
 #define E1000_CTRL_EXT_EXTDE (1 << 30)  /* Extended descriptors; 0 = legacy */
 
-/* ── TIPG register (e1000e/igb, offset 0x0410) ─────────────────────────── */
+/* TIPG register (e1000e/igb, offset 0x0410) */
 #define E1000_TIPG          0x0410
 /* Linux e1000e: IPGT=8, IPGR1=8, IPGR2=2 for 1 Gb/s links */
 #define E1000_TIPG_1000     0x0A0806
 
-/* ── MDIC register (e1000e/igb, offset 0x20) — PHY access ─────────────── */
+/* MDIC register (e1000e/igb, offset 0x20) — PHY access */
 #define E1000_MDIC          0x0020
 #define E1000_MDIC_DATA_MASK 0x0000FFFF
 #define E1000_MDIC_REG_SHIFT 16
@@ -102,13 +102,13 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_MDIC_READY     0x10000000
 #define E1000_MDIC_ERROR     0x20000000
 
-/* ── MII PHY BMCR bits (written via MDIC) ─────────────────────────────── */
+/* MII PHY BMCR bits (written via MDIC) */
 #define E1000_BMCR_SPEED1000 0x0040
 #define E1000_BMCR_FD        0x0100
 #define E1000_BMCR_ANRESTART 0x0200
 #define E1000_BMCR_AUTOEN    0x1000
 
-/* ── Advanced (extended) TX descriptor bits (igb family) ──────────────── */
+/* Advanced (extended) TX descriptor bits (igb family) */
 #define E1000_ADVTXD_DTYP_CTXT 0x00200000
 #define E1000_ADVTXD_DTYP_DATA 0x00300000
 #define E1000_ADVTXD_DCMD_EOP  0x01000000
@@ -119,7 +119,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 /* ── SRRCTL0 (igb): Rx descriptor type, shares offset 0x100 with RCTL ─── */
 #define E1000_SRRCTL_DESCTYPE_ADV_ONEBUF 0x02000000
 
-/* ── STATUS register bits ───────────────────────────────────────────────── */
+/* STATUS register bits */
 #define E1000_STATUS_FD      (1 << 0)
 #define E1000_STATUS_LU      (1 << 1)
 #define E1000_STATUS_SPEED_MASK (0xC0)
@@ -127,7 +127,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_STATUS_SPEED_100  (0x40)
 #define E1000_STATUS_SPEED_1000 (0x80)
 
-/* ── EECD register bits (EEPROM) ────────────────────────────────────────── */
+/* EECD register bits (EEPROM) */
 #define E1000_EECD_SK       (1 << 0)
 #define E1000_EECD_CS       (1 << 1)
 #define E1000_EECD_DI       (1 << 2)
@@ -136,13 +136,13 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_EECD_GNT      (1 << 7)
 #define E1000_EECD_PRES     (1 << 8)
 
-/* ── EERD register bits (EEPROM read) ───────────────────────────────────── */
+/* EERD register bits (EEPROM read) */
 #define E1000_EERD_START    (1 << 0)
 #define E1000_EERD_DONE     (1 << 4)
 #define E1000_EERD_ADDR_SH  8
 #define E1000_EERD_DATA_SH  16
 
-/* ── RCTL register bits ─────────────────────────────────────────────────── */
+/* RCTL register bits */
 #define E1000_RCTL_EN       (1 << 1)
 #define E1000_RCTL_SBP      (1 << 2)
 #define E1000_RCTL_UPE      (1 << 3)
@@ -160,7 +160,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_RCTL_BSIZE_2048  (0 << 16)
 #define E1000_RCTL_SECRC    (1 << 26)
 
-/* ── TCTL register bits ─────────────────────────────────────────────────── */
+/* TCTL register bits */
 #define E1000_TCTL_EN       (1 << 1)
 #define E1000_TCTL_PSP      (1 << 3)
 #define E1000_TCTL_CT_SH    4
@@ -168,7 +168,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_TCTL_SWXOFF   (1 << 22)
 #define E1000_TCTL_RTLC     (1 << 24)
 
-/* ── Interrupt bits ─────────────────────────────────────────────────────── */
+/* Interrupt bits */
 #define E1000_ICR_TXDW      (1 << 0)
 #define E1000_ICR_TXQE      (1 << 1)
 #define E1000_ICR_LSC       (1 << 2)
@@ -176,7 +176,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_ICR_RXT0      (1 << 7)
 #define E1000_ICR_RXQ0      (1 << 20)   /* e1000e: per-queue RX cause (QEMU/Intel) */
 
-/* ── TX descriptor command bits ─────────────────────────────────────────── */
+/* TX descriptor command bits */
 #define E1000_TXD_CMD_EOP    (1 << 0)
 #define E1000_TXD_CMD_IFCS   (1 << 1)
 #define E1000_TXD_CMD_IC     (1 << 2)
@@ -186,24 +186,24 @@ e1000_model_t e1000_model_for_devid(uint16_t devid);
 #define E1000_TXD_CMD_VLE    (1 << 6)
 #define E1000_TXD_CMD_IDE    (1 << 7)
 
-/* ── TX descriptor status bits ──────────────────────────────────────────── */
+/* TX descriptor status bits */
 #define E1000_TXD_STAT_DD    (1 << 0)
 #define E1000_TXD_STAT_EC    (1 << 1)
 #define E1000_TXD_STAT_LC    (1 << 2)
 
-/* ── RX descriptor status bits ──────────────────────────────────────────── */
+/* RX descriptor status bits */
 #define E1000_RXD_STAT_DD    (1 << 0)
 #define E1000_RXD_STAT_EOP   (1 << 1)
 #define E1000_RXD_STAT_IXSM  (1 << 2)
 #define E1000_RXD_STAT_VP    (1 << 3)
 
-/* ── Descriptor ring sizes ──────────────────────────────────────────────── */
+/* Descriptor ring sizes */
 #define E1000_NUM_RX_DESC    32
 #define E1000_NUM_TX_DESC    32
 #define E1000_RX_BUF_SIZE    2048
 #define E1000_TX_BUF_SIZE    2048
 
-/* ── Descriptor structures ──────────────────────────────────────────────── */
+/* Descriptor structures */
 typedef struct __attribute__((packed)) {
     uint64_t addr;
     uint16_t length;
@@ -223,7 +223,7 @@ typedef struct __attribute__((packed)) {
     uint16_t special;
 } e1000_rx_desc_t;
 
-/* ── Advanced descriptor structures (igb family, 16 bytes each) ────────── */
+/* Advanced descriptor structures (igb family, 16 bytes each) */
 typedef struct __attribute__((packed)) {
     uint64_t buffer_addr;    /* offset 0 */
     uint32_t cmd_type_len;   /* offset 8: len[15:0] | DEXT | DTYP=DATA | EOP | IFCS | RS */

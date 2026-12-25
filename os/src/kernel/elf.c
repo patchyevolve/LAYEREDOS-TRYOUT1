@@ -128,28 +128,33 @@ err_t elf_load(process_t* proc, const void* elf_data, size_t elf_len) {
         return ERR_INVAL;
 
     if (hdr->phentsize != sizeof(elf64_phdr_t)) return ERR_INVAL;
-    if ((uint64_t)hdr->phnum > ~0ULL / (uint64_t)hdr->phentsize) return ERR_INVAL;
-    if (hdr->phoff + (uint64_t)hdr->phnum * hdr->phentsize > elf_len)
+    if (hdr->phoff > elf_len ||
+        (uint64_t)hdr->phnum * hdr->phentsize > elf_len - hdr->phoff)
         return ERR_INVAL;
 
-    /* For PIE, compute a random base offset within user space */
+    const elf64_phdr_t* ph = (const elf64_phdr_t*)((const uint8_t*)elf_data + hdr->phoff);
+    uint64_t image_end = 0;
+    const uint64_t user_end = 0x0000800000000000ULL;
+    for (uint16_t i = 0; i < hdr->phnum; ++i) {
+        if (ph[i].type != PT_LOAD) continue;
+        if (ph[i].vaddr >= user_end || ph[i].memsz > user_end - ph[i].vaddr ||
+            ph[i].filesz > ph[i].memsz || ph[i].offset > elf_len ||
+            ph[i].filesz > elf_len - ph[i].offset)
+            return ERR_INVAL;
+        if (ph[i].memsz) image_end = max_u64(image_end, ph[i].vaddr + ph[i].memsz);
+    }
+    if (!image_end) return ERR_INVAL;
+
     uint64_t base_offset = 0;
     if (hdr->type == ELF_DYN) {
-        /* Range: [0x40000000, 0x60000000) in page increments */
-        base_offset = 0x40000000 + aslr_offset(0x20000); /* 0x20000 pages = 512 MiB */
+        uint64_t slots = elf_pie_slot_count(image_end);
+        if (!slots) return ERR_INVAL;
+        base_offset = ELF_PIE_BASE + aslr_offset(slots);
     }
-
-    const elf64_phdr_t* ph = (const elf64_phdr_t*)((uint64_t)elf_data + hdr->phoff);
-    for (uint16_t i = 0; i < hdr->phnum; i++) {
-        if (ph->type == PT_LOAD) {
-            if (ph->vaddr + ph->memsz > 0x00007FFFFFFFFFFFULL)
-                return ERR_INVAL;
-            if (ph->offset + ph->filesz > elf_len)
-                return ERR_INVAL;
-            err_t e = elf_map_segment(proc, ph, proc->cr3, elf_data, base_offset);
-            if (e) return e;
-        }
-        ph = (const elf64_phdr_t*)((uint8_t*)ph + hdr->phentsize);
+    for (uint16_t i = 0; i < hdr->phnum; ++i) {
+        if (ph[i].type != PT_LOAD || !ph[i].memsz) continue;
+        err_t e = elf_map_segment(proc, &ph[i], proc->cr3, elf_data, base_offset);
+        if (e) return e;
     }
 
     uint64_t first=~0ULL,last=0;

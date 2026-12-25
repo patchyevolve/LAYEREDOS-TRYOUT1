@@ -18,7 +18,7 @@
 
 .section .trampoline, "awx", @progbits
 
-/* ===== offset 0x000: 16-bit real-mode entry ===== */
+/* offset 0x000: 16-bit real-mode entry */
 .org 0x000
 .global _trampoline_start
 _trampoline_start:
@@ -56,7 +56,7 @@ real_entry:
     .long   0x4130
     .word   0x08
 
-/* ===== offset 0x100: GDT ===== */
+/* offset 0x100: GDT */
 .org 0x100
 gdt_start:
     .quad 0x0000000000000000        /* 0x00: Null descriptor */
@@ -69,7 +69,7 @@ gdt_desc:
     .word gdt_end - gdt_start - 1   /* limit = 31 */
     .long 0x4100                    /* base = 0x4000 + 0x100 = 0x4100 */
 
-/* ===== offset 0x130: protected mode code ===== */
+/* offset 0x130: protected mode code */
 .org 0x130
 .code32
 pm_entry:
@@ -108,12 +108,12 @@ pm_entry:
     .long   0x4300
     .word   0x18
 
-/* ===== offset 0x200: BSP-filled data fields ===== */
+/* offset 0x200: BSP-filled data fields */
 .org 0x210
 kernel_cr3:
     .quad 0
 
-/* ===== offset 0x300: 64-bit entry code ===== */
+/* offset 0x300: 64-bit entry code */
 .org 0x300
 .code64
 lm_entry:
@@ -149,7 +149,7 @@ lm_entry:
 1:  hlt
     jmp     1b
 
-/* ===== end marker ===== */
+/* end marker */
 .org 0x400
 .global _trampoline_end
 _trampoline_end:

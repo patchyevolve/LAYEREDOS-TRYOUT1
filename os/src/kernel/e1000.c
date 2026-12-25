@@ -45,7 +45,7 @@ static volatile uint32_t e1000_msix_irq_count = 0;
 static err_t e1000_send(const struct nic* nic, const uint8_t* frame, uint32_t len);
 static int   e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len);
 
-/* ── Model identification ───────────────────────────────────────────────── */
+/* Model identification */
 const char* e1000_model_name(e1000_model_t m) {
     switch (m) {
     case E1000_MODEL_E1000E: return "e1000e";
@@ -75,7 +75,7 @@ e1000_model_t e1000_model_for_devid(uint16_t devid) {
     }
 }
 
-/* ── MMIO helpers ───────────────────────────────────────────────────────── */
+/* MMIO helpers */
 static inline uint32_t e1000_reg_read(uint32_t off) {
     return e1000_regs[off / 4];
 }
@@ -84,7 +84,7 @@ static inline void e1000_reg_write(uint32_t off, uint32_t val) {
     e1000_regs[off / 4] = val;
 }
 
-/* ── DMA page allocator ─────────────────────────────────────────────────── */
+/* DMA page allocator */
 static void* e1000_alloc_page(uint64_t* out_phys) {
     if (e1000_next_vaddr >= E1000_VADDR_LIMIT) return NULL;
     uint64_t phys = pmm_alloc_page();
@@ -102,7 +102,7 @@ static void* e1000_alloc_page(uint64_t* out_phys) {
     return (void*)virt;
 }
 
-/* ── EEPROM read (via EERD register) ────────────────────────────────────── */
+/* EEPROM read (via EERD register) */
 static uint16_t e1000_eeprom_read(uint32_t addr) {
     uint32_t val = (addr << E1000_EERD_ADDR_SH) | E1000_EERD_START;
     e1000_reg_write(E1000_EERD, val);
@@ -116,7 +116,7 @@ static uint16_t e1000_eeprom_read(uint32_t addr) {
     return 0;
 }
 
-/* ── Read MAC address ───────────────────────────────────────────────────── */
+/* Read MAC address */
 static void e1000_read_mac(uint8_t* mac) {
     uint32_t ral = e1000_reg_read(E1000_RAL0);
     uint32_t rah = e1000_reg_read(E1000_RAH0);
@@ -132,7 +132,7 @@ static void e1000_read_mac(uint8_t* mac) {
     mac[5] = (rah >> 8)  & 0xFF;
 }
 
-/* ── E1000 soft reset ───────────────────────────────────────────────────── */
+/* E1000 soft reset */
 static err_t e1000_reset(void) {
     e1000_reg_write(E1000_CTRL, E1000_CTRL_RST);
     hal_udelay(1000);
@@ -145,7 +145,7 @@ static err_t e1000_reset(void) {
     return ERR_OK;
 }
 
-/* ── PHY auto-negotiation restart (e1000e/igb) ─────────────────────────── */
+/* PHY auto-negotiation restart (e1000e/igb) */
 static void e1000_phy_autoneg_restart(void) {
     /* QEMU's e1000e/igb models use the MDIC OP bits SWAPPED vs. real Intel
      * silicon (QEMU: WRITE=0x04000000, READ=0x08000000; Intel: READ=0x04000000,
@@ -165,7 +165,7 @@ static void e1000_phy_autoneg_restart(void) {
     }
 }
 
-/* ── Wait for link up, returns 1 on success ────────────────────────────── */
+/* Wait for link up, returns 1 on success */
 static int e1000_wait_link(int timeout_ms) {
     for (int i = 0; i < timeout_ms; i += 50) {
         if (e1000_reg_read(E1000_STATUS) & E1000_STATUS_LU) return 1;
@@ -174,7 +174,7 @@ static int e1000_wait_link(int timeout_ms) {
     return e1000_reg_read(E1000_STATUS) & E1000_STATUS_LU ? 1 : 0;
 }
 
-/* ── Initialize descriptor rings ────────────────────────────────────────── */
+/* Initialize descriptor rings */
 static err_t e1000_init_rings(void) {
     /* Allocate TX descriptor ring (must be 16-byte aligned) */
     e1000_tx_ring = e1000_alloc_page(&e1000_tx_ring_phys);
@@ -221,7 +221,7 @@ static err_t e1000_init_rings(void) {
     return ERR_OK;
 }
 
-/* ── E1000 initialization ──────────────────────────────────────────────── */
+/* E1000 initialization */
 static err_t e1000_init_nic(pci_device_t* dev) {
     /* Enable bus mastering */
     pci_enable_bus_mastering(dev);
@@ -401,7 +401,7 @@ static err_t e1000_init_nic(pci_device_t* dev) {
     return ERR_OK;
 }
 
-/* ── NIC abstraction ────────────────────────────────────────────────────── */
+/* NIC abstraction */
 nic_t nic;
 
 static inline cpu_flags_t e1000_tx_lock_acquire(void) {
@@ -579,7 +579,7 @@ static int e1000_poll(const struct nic* nic, uint8_t* buf, uint32_t max_len) {
     return (int)len;
 }
 
-/* ── IRQ handler ────────────────────────────────────────────────────────── */
+/* IRQ handler */
 void nic_handle_irq(int_frame_t* frame, void* data) {
     (void)frame;
     (void)data;
@@ -615,7 +615,7 @@ static void e1000_msix_isr(int_frame_t* frame, void* data) {
 int e1000_msix_active(void) { return e1000_msix_on; }
 uint32_t e1000_msix_count(void) { return e1000_msix_irq_count; }
 
-/* ── Debug register access ──────────────────────────────────────────────── */
+/* Debug register access */
 uint32_t nic_reg_read(uint32_t off) {
     if (!e1000_regs) return 0xFFFFFFFF;
     return e1000_reg_read(off);
@@ -638,7 +638,7 @@ void nic_dump_tx_ring(void) {
             e1000_tx_head, e1000_tx_tail);
 }
 
-/* ── Multicast Table Array programming ──────────────────────────────────── */
+/* Multicast Table Array programming */
 void e1000_mta_set(const uint8_t* mac) {
     uint32_t crc = 0xFFFFFFFF;
     for (int i = 0; i < 6; i++) {
@@ -659,7 +659,7 @@ void e1000_mta_set(const uint8_t* mac) {
     e1000_reg_write(E1000_MTA + reg_idx * 4, reg);
 }
 
-/* ── Public API ─────────────────────────────────────────────────────────── */
+/* Public API */
 err_t nic_init(void) {
     kmemset(&nic, 0, sizeof(nic));
 

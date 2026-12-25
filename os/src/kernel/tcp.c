@@ -842,7 +842,7 @@ void tcp_init(void) {
     tcp_initialized = 1;
 }
 
-/* ---- Stable transport API ---- */
+/* Stable transport API */
 
 tcp_conn_t* tcp_conn_create(int af) {
     if (!tcp_initialized) return NULL;

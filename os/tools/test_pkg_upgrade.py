@@ -88,6 +88,10 @@ def run(a,iso,server,pin,secure_seed=None):
             assert b"[BOOT] Firmware: UEFI (serial disk mode)" in log
             assert f"[BOOT] Source revision: {a.revision}".encode() in log
             g.wait_for(b"Try version or help.",130)
+            # This secure fixture boots native init without the session console.
+            # Let its empty supervisor finish before probing the UART.
+            g.wait_for(b"SERVICED: finished successfully",90)
+            g.wait_for(b"INIT: supervisor exited 0; remaining as reaper",45)
         else:
             g.wait_for(b"Try version or help.",130)
         g.send(b"echo UPGRADE_GATE_READY\r")

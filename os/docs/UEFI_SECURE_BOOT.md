@@ -1,5 +1,7 @@
 # Secure Boot diagnostics: owner-trusted UEFI image
 
+This is the signed installed-VM path. Use a disposable NVMe image with a private OVMF trust store. The GRUB development ISO and a stock firmware boot are different paths; see [image types](ISO_RELEASES.md).
+
 This target is separate from the ordinary GRUB diagnostics ISO. The UEFI
 firmware verifies one PE/COFF application containing the loader and its
 embedded OPERtur diagnostic kernel. It opens no external kernel, config,

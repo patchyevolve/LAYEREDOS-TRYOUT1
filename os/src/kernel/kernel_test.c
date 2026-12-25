@@ -9,6 +9,7 @@
 #include "net.h"
 #include "sync.h"
 #include "process.h"
+#include "elf.h"
 #include "udp.h"
 #include "block.h"
 #include "veth.h"
@@ -16,6 +17,7 @@
 #include "pci.h"
 #include "apic.h"
 #include "e1000.h"
+#include "xhci.h"
 #include "arp.h"
 #include "route.h"
 #include "ipv4.h"
@@ -48,13 +50,13 @@ static int join_test_workers(thread_completion_t** handles, int count) {
     return ok;
 }
 
-/* ============================================================
+/*
  * Test 1: kmalloc/kfree roundtrip
  *
  * Verifies basic heap operations: alloc a buffer, write a
  * known pattern, read it back, free it. Double-free is not
  * tested (it's undefined behaviour).
- * ============================================================ */
+ **/
 static int test_kmalloc_free_roundtrip(void) {
     uint8_t* buf = (uint8_t*)kmalloc(256);
     ASSERT_NOT_NULL(buf, "kmalloc(256) failed");
@@ -83,13 +85,13 @@ static int test_kmalloc_free_roundtrip(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: kmalloc zero-size and large allocation
  *
  * Verifies edge cases: zero-size returns a valid non-NULL
  * pointer (or NULL is also acceptable), and very large
  * requests correctly return NULL.
- * ============================================================ */
+ **/
 static int test_kmalloc_edge_cases(void) {
     /* Zero-size: implementation-defined, but must not crash */
     void* z = kmalloc(0);
@@ -107,13 +109,13 @@ static int test_kmalloc_edge_cases(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: VMA add / find / remove cycle
  *
  * Verifies the VMA tracking layer against the init process.
  * Add a mapping, find it by address, check its fields,
  * remove it, verify it's gone.
- * ============================================================ */
+ **/
 static int test_vma_add_find_remove(void) {
     process_t* proc = process_find(1);
     ASSERT_NOT_NULL(proc, "init process not found");
@@ -145,12 +147,12 @@ static int test_vma_add_find_remove(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: TCP connection create / destroy
  *
  * Verifies the TCP transport-layer API: create a connection,
  * verify it's marked used, destroy it, verify used=0.
- * ============================================================ */
+ **/
 static int test_tcp_conn_create_destroy(void) {
     tcp_conn_t* c = tcp_conn_create(AF_INET);
     ASSERT_NOT_NULL(c, "tcp_conn_create failed");
@@ -166,12 +168,12 @@ static int test_tcp_conn_create_destroy(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 5: TCP connection bind / state
  *
  * Verifies binding a connection to a port and checking that
  * the state machine transitions correctly for bind + listen.
- * ============================================================ */
+ **/
 static int test_tcp_conn_bind_listen(void) {
     tcp_conn_t* c = tcp_conn_create(AF_INET);
     ASSERT_NOT_NULL(c, "tcp_conn_create failed");
@@ -191,14 +193,14 @@ static int test_tcp_conn_bind_listen(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 6: Socket alloc / retain / release lifecycle
  *
  * Extended socket lifecycle test: alloc, verify refcount=1,
  * retain (2), release (1), release frees, verify sock_lookup
  * after unregister returns NULL. Also tests that a UDP socket
  * can be allocated and released.
- * ============================================================ */
+ **/
 static int test_socket_lifecycle_extended(void) {
     /* TCP socket */
     socket_t* tcp_s = socket_alloc(AF_INET, SOCK_STREAM, 0);
@@ -231,13 +233,13 @@ static int test_socket_lifecycle_extended(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 7: Spinlock acquire/release balance
  *
  * Verifies basic spinlock operation: acquire, release,
  * acquire/release on error-path simulation. This validates
  * the CLI/STI-based locking primitive.
- * ============================================================ */
+ **/
 static int test_spinlock_acquire_release(void) {
     static spinlock_t test_lock;
     cpu_flags_t flags;
@@ -250,13 +252,13 @@ static int test_spinlock_acquire_release(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 8: TCP data retransmission via tcp_tick
  *
  * Verifies that a connection with expired RTO triggers data
  * retransmission. Sets up retrans_len > 0, rto_remaining = 0,
  * calls tcp_tick, then checks rto_remaining was reset.
- * ============================================================ */
+ **/
 static int test_tcp_retransmission(void) {
     tcp_conn_t* c = tcp_conn_create(AF_INET);
     ASSERT_NOT_NULL(c, "tcp_conn_create failed");
@@ -289,13 +291,13 @@ static int test_tcp_retransmission(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 9: Mutex init / lock / unlock
  *
  * Verifies the mutex API: initialize, acquire, release.
  * Uses infinite timeout. On single-core this tests basic
  * synchronization state machine.
- * ============================================================ */
+ **/
 static int test_mutex_lock_unlock(void) {
     mutex_t m;
     mutex_init(&m);
@@ -310,13 +312,13 @@ static int test_mutex_lock_unlock(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 10: UDP endpoint multi-packet enqueue/dequeue
  *
  * Extends the existing roundtrip test: enqueue 3 datagrams
  * with different payloads, dequeue them in order, verify
  * each payload matches exactly.
- * ============================================================ */
+ **/
 static int test_udp_endpoint_multi(void) {
     udp_endpoint_t ep;
     kmemset(&ep, 0, sizeof(ep));
@@ -352,12 +354,12 @@ static int test_udp_endpoint_multi(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 11: Block cache eviction (write more than cache size)
  *
  * Writes to 100 blocks (cache is ~64 entries), forcing LRU
  * eviction, then reads back and verifies data integrity.
- * ============================================================ */
+ **/
 static int test_block_cache_eviction(void) {
     block_dev_t* dev = block_find("ramdisk");
     ASSERT_NOT_NULL(dev, "ramdisk device not found");
@@ -385,13 +387,13 @@ static int test_block_cache_eviction(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 12: kmalloc allocation pattern stress
  *
  * Allocates/frees many small blocks in alternating patterns
  * to stress slab allocator coalescing and fragmentation
  * handling. Interleaves different sizes.
- * ============================================================ */
+ **/
 static int test_kmalloc_stress(void) {
     void* ptrs[64];
 
@@ -433,14 +435,14 @@ static int test_kmalloc_stress(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 13: kmalloc various sizes
  *
  * Tests allocation with many different sizes to exercise
  * different slab classes: 1, 2, 3, 5, 7, 8, 15, 16, 31, 32,
  * 63, 64, 127, 128, 255, 256, 511, 512, 1023, 1024, 2047.
  * Each is written to and read back.
- * ============================================================ */
+ **/
 static int test_kmalloc_sizes(void) {
     size_t sizes[] = {1, 2, 3, 5, 7, 8, 15, 16, 31, 32, 63, 64,
                       127, 128, 255, 256, 511, 512, 1023, 1024, 2047};
@@ -467,12 +469,12 @@ static int test_kmalloc_sizes(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 14: Mutex stress (many lock/unlock cycles)
  *
  * Verifies that repeated mutex lock/unlock does not leak
  * locks or corrupt state. Runs 500 cycles.
- * ============================================================ */
+ **/
 static int test_mutex_stress(void) {
     mutex_t m;
     mutex_init(&m);
@@ -494,14 +496,14 @@ static int test_mutex_stress(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 15: TCP state machine — manual state transitions
  *
  * Tests state-machine transitions without sending packets
  * (avoids ARP/NDP resolution hang in test env). Validates
  * allowed transitions: CLOSED→LISTEN, LISTEN→ESTABLISHED,
  * ESTABLISHED→FIN_WAIT1, FIN_WAIT1→CLOSED (RST path).
- * ============================================================ */
+ **/
 static int test_tcp_state_transitions(void) {
     tcp_conn_t* c = tcp_conn_create(AF_INET);
     ASSERT_NOT_NULL(c, "tcp_conn_create failed");
@@ -527,13 +529,13 @@ static int test_tcp_state_transitions(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 16: UDP endpoint queue full behaviour
  *
  * Fills the endpoint queue to capacity, verifies enqueue
  * returns without overflow (dropped), then dequeues all
  * and verifies first-UDP_DGRAM_QUEUE_SIZE items are intact.
- * ============================================================ */
+ **/
 static int test_udp_endpoint_queue_full(void) {
     udp_endpoint_t ep;
     kmemset(&ep, 0, sizeof(ep));
@@ -570,13 +572,13 @@ static int test_udp_endpoint_queue_full(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 17: Error code verification
  *
  * Tests that kernel APIs return the correct err_t values
  * for well-defined failure scenarios (NULL params, invalid
  * arguments, etc.). This guards the error-propagation path.
- * ============================================================ */
+ **/
 static int test_error_codes(void) {
     /* block_write with NULL dev returns ERR_INVAL */
     err_t e = block_write(NULL, 0, 1, NULL);
@@ -677,13 +679,13 @@ static int test_veth_frame_roundtrip(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * SMP Test: concurrent spinlock stress
  *
  * Creates N kernel threads that all PUSH spinlock-acquire a
  * shared lock, increment a counter, and release. Verifies
  * the final count equals N*100.
- * ============================================================ */
+ **/
 static spinlock_t smp_spin_test;
 static volatile int smp_spin_counter;
 
@@ -726,12 +728,12 @@ static int test_smp_concurrent_spinlock(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * SMP Test: PMM concurrent allocation / free
  *
  * Each thread allocates 16 pages, writes a known pattern,
  * reads it back, then frees them.
- * ============================================================ */
+ **/
 static int smp_pmm_iters = 8;
 
 static void smp_pmm_worker(void* arg) {
@@ -795,12 +797,12 @@ static int test_smp_pmm_concurrent(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * SMP Test: sched_setaffinity basic
  *
  * Creates a thread with affinity restricted to CPU 0 and
  * verifies it can run and complete.
- * ============================================================ */
+ **/
 static volatile int smp_aff_ran;
 
 static void smp_aff_worker(void* arg) {
@@ -833,12 +835,12 @@ static int test_smp_affinity(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: rwlock basic operations
  *
  * Verifies read acquire/release, write acquire/release, and
  * concurrent multiple readers (same thread, recursive read).
- * ============================================================ */
+ **/
 static int test_rwlock_basic(void) {
     rwlock_t rw;
     rwlock_init(&rw, "test-rwlock");
@@ -865,11 +867,11 @@ static int test_rwlock_basic(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: seqlock basic operations
  *
  * Verifies write lock/unlock and read begin/retry cycle.
- * ============================================================ */
+ **/
 static int test_seqlock_basic(void) {
     seqlock_t sql;
     seqlock_init(&sql, "test-seqlock");
@@ -896,13 +898,13 @@ static int test_seqlock_basic(void) {
 }
 
 #ifdef CONFIG_LOCKDEP
-/* ============================================================
+/*
  * Test: lockdep ordering detection
  *
  * Acquires locks in fixed order, then verifies lockdep doesn't
  * false-positive on the same order. Tests that the graph records
  * A->B and does NOT report deadlock on A->B (same order).
- * ============================================================ */
+ **/
 static int test_lockdep_ordering(void) {
     rwlock_t a, b;
     rwlock_init(&a, "lockdep-A");
@@ -929,13 +931,13 @@ static int test_lockdep_ordering(void) {
 }
 #endif
 
-/* ============================================================
+/*
  * Test: PMM single-page alloc/free stress (UP only)
  *
  * Allocates/frees 500 pages with per-page data integrity check.
  * Catches: double-alloc (two allocs returning same page),
  * per-CPU cache corruption, bitmap corruption.
- * ============================================================ */
+ **/
 static int test_pmm_alloc_free_stress(void) {
     uint64_t pages[500];
     int npages = 0;
@@ -967,13 +969,13 @@ cleanup:
     return TEST_FAIL;
 }
 
-/* ============================================================
+/*
  * Test: PMM multi-page alloc/free (block-level stress)
  *
  * Allocates and frees blocks of various sizes (2, 4, 8, 16
  * pages) with data integrity. Catches bugs in the contiguous-
  * page bitmap allocator and free path for multi-page blocks.
- * ============================================================ */
+ **/
 static int test_pmm_multi_page_stress(void) {
     uint32_t sizes[] = {2, 4, 8, 16};
     uint64_t blocks[32][16]; /* max 16 pages per block */
@@ -1026,12 +1028,12 @@ cleanup:
     return TEST_FAIL;
 }
 
-/* ============================================================
+/*
  * Test: PMM accounting consistency
  *
  * Verifies pmm_free_pages_count / pmm_total_pages behave
  * consistently across alloc/free cycles.
- * ============================================================ */
+ **/
 static int test_pmm_accounting(void) {
     uint64_t free_before = pmm_free_pages_count();
     uint64_t total = pmm_total_pages();
@@ -1060,7 +1062,7 @@ static int test_pmm_accounting(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: VMM page table map/unmap stress
  *
  * Creates a fresh PML4, maps 100 pages at various virtual
@@ -1068,7 +1070,7 @@ static int test_pmm_accounting(void) {
  * to verify absence, then frees the page table tree.
  * Catches: page table entry corruption, sub-table leaks,
  * incorrect PML4/PDPT/PD/PT index calculation.
- * ============================================================ */
+ **/
 static int test_vmm_map_unmap_stress(void) {
     uint64_t test_pml4 = vmm_alloc_page_table();
     ASSERT_TRUE(test_pml4 != 0, "vmm_alloc_page_table");
@@ -1129,12 +1131,12 @@ static int test_vmm_map_unmap_stress(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: VMM page permission flags
  *
  * Maps pages with different permission combinations and
  * verifies the PTE flags via vmm_walk_pagetable.
- * ============================================================ */
+ **/
 static int test_vmm_page_permissions(void) {
     uint64_t test_pml4 = vmm_alloc_page_table();
     ASSERT_TRUE(test_pml4 != 0, "vmm_alloc_page_table");
@@ -1200,14 +1202,14 @@ static int test_vmm_page_permissions(void) {
     return ok ? TEST_PASS : TEST_FAIL;
 }
 
-/* ============================================================
+/*
  * Test: Scheduler thread create/join storm
  *
  * Creates N threads that each increment a shared counter and
  * write to a per-thread slot, then joins them all.
  * Catches: thread table leaks, TCB corruption, scheduler
  * queue corruption under high thread count.
- * ============================================================ */
+ **/
 static volatile int storm_count;
 static volatile int storm_slots[32];
 
@@ -1255,13 +1257,13 @@ static int test_sched_thread_storm(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: Scheduler sleep timing accuracy
  *
  * Creates a thread that sleeps for 50ms and measures the
  * actual sleep duration. Verifies it woke up within a
  * reasonable bound (20-500ms).
- * ============================================================ */
+ **/
 static volatile uint64_t sleep_start_tick;
 
 static void sleeper_worker(void* arg) {
@@ -1287,7 +1289,7 @@ static int test_sched_sleep_accuracy(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test: kmalloc compaction stress
  *
  * Allocates 200 blocks of various sizes, frees every other,
@@ -1295,7 +1297,7 @@ static int test_sched_sleep_accuracy(void) {
  * verifies kmalloc still works after compaction.
  * Catches: slab metadata corruption, use-after-free during
  * compaction, dangling slab page references.
- * ============================================================ */
+ **/
 static int test_kmalloc_compaction(void) {
     void* ptrs[200];
     int n = 0;
@@ -1873,7 +1875,7 @@ static int test_numa_basic(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * test_pci_ecam — PCIe ECAM vs legacy config-space equivalence
  *
  * When ACPI MCFG is present (q35), the kernel's pci_config_read/
@@ -1886,7 +1888,7 @@ static int test_numa_basic(void) {
  *     enumeration with identical IDs
  * On platforms without MCFG (i440fx), ECAM is inactive and the
  * test is skipped (still PASS — nothing to verify).
- * ============================================================ */
+ **/
 static int test_pci_ecam(void) {
     if (!pci_ecam_active()) {
         kprintf("[TEST] test_pci_ecam: SKIPPED (no MCFG — legacy 0xCF8/0xCFC only)\n");
@@ -1990,7 +1992,7 @@ static int test_pci_ecam(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * test_pci_msix — MSI-X capability parsing + programming
  *
  * Active on PCIe platforms (ECAM) whose NIC exposes MSI-X/MSI
@@ -2083,7 +2085,82 @@ static int test_pci_msix(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
+ * test_xhci_basic — xHCI host-controller init + USB keyboard enum
+ *
+ * SKIPPED (still PASS) when no xHCI controller is present (i440fx
+ * or q35 without -device qemu-xhci). When present, verifies:
+ *   - controller found on PCI (class 0x0C subclass 0x03 prog_if 0x30)
+ *   - driver init completed (READY) and MSI-X enabled
+ *   - MSI-X table entry 0 programmed: addr=xAPIC base|apic_id<<12,
+ *     data=XHCI_MSIX_VECTOR, vector unmasked
+ *   - device enumeration progression: port connected (CCS) →
+ *     addressed (slot) → EP1 IN configured (usb-kbd attached)
+ */
+static int test_xhci_basic(void) {
+    if (!xhci_present()) {
+        kprintf("[TEST] test_xhci_basic: SKIPPED (no xHCI controller)\n");
+        return TEST_PASS;
+    }
+
+    pci_device_t* xd = NULL;
+    for (int i = 0; i < pci_device_count(); i++) {
+        pci_device_t* d = pci_get_device(i);
+        if (d && d->class_code == PCI_CLASS_SERIAL &&
+            d->subclass == PCI_SUBCLASS_USB && d->prog_if == 0x30) {
+            xd = d;
+            break;
+        }
+    }
+    ASSERT_TRUE(xd != NULL, "xHCI controller on PCI");
+
+    pci_msix_info_t mi;
+    ASSERT_EQ(pci_msix_probe(xd, &mi), ERR_OK, "xHCI MSI-X capability present");
+    uint64_t tbl_phys = (uint64_t)(xd->bar[mi.table_bar] & ~0xF) + mi.table_offset;
+    uint64_t tbl_virt = PHYS_TO_VIRT(tbl_phys & ~0xFFFULL);
+    page_entry_t* pte = vmm_walk_pagetable(vmm_get_kernel_pml4(), tbl_virt);
+    if (!pte) {
+        vmm_map_page(vmm_get_kernel_pml4(), tbl_virt, tbl_phys & ~0xFFFULL,
+                     PAGE_PRESENT | PAGE_WRITE | PAGE_NX);
+    }
+    volatile uint32_t* entry = (volatile uint32_t*)(tbl_virt + (tbl_phys & 0xFFF));
+
+    uint32_t expect_addr = 0xFEE00000u | ((uint32_t)apic_id << 12);
+    ASSERT_EQ(entry[0], expect_addr, "xHCI MSI-X entry 0 addr: xAPIC base + BSP APIC ID");
+    ASSERT_EQ(entry[1], 0u, "xHCI MSI-X entry 0 addr hi = 0");
+    ASSERT_EQ(entry[2], (uint32_t)XHCI_MSIX_VECTOR, "xHCI MSI-X entry 0 data = vector");
+    ASSERT_EQ(entry[3], 0u, "xHCI MSI-X entry 0 vector control unmasked");
+
+    int i;
+    for (i = 0; i < 400 && !(xhci_test_status() & XHCI_ST_READY); i++) {
+        thread_sleep(5);
+    }
+    uint32_t st = xhci_test_status();
+    ASSERT_TRUE((st & XHCI_ST_READY) != 0, "xHCI controller initialized");
+    ASSERT_TRUE((st & XHCI_ST_MSIX) != 0, "xHCI MSI-X enabled by driver");
+
+    kprintf("[TEST] test_xhci_basic: controller status 0x%x (%s)\n",
+            st, (st & XHCI_ST_PORT) ? "device attached" : "no device");
+
+    if (st & XHCI_ST_PORT) {
+        for (i = 0; i < 400 &&
+                !(xhci_test_status() & XHCI_ST_CONFIGURED); i++) {
+            thread_sleep(5);
+        }
+        st = xhci_test_status();
+        ASSERT_TRUE((st & XHCI_ST_ADDRESSED) != 0,
+                    "USB device addressed (slot assigned)");
+        ASSERT_TRUE((st & XHCI_ST_CONFIGURED) != 0,
+                    "EP1 IN configured (device ready)");
+        kprintf("[TEST] test_xhci_basic: key reports received: %s\n",
+                (st & XHCI_ST_KEYS) ? "yes" : "no (press keys via sendkey)");
+    }
+
+    kprintf("[TEST] test_xhci_basic: PASS\n");
+    return TEST_PASS;
+}
+
+/*
  * sched_verify — run queue invariant checker
  *
  * Walks every per-CPU run queue and asserts:
@@ -2095,7 +2172,7 @@ static int test_pci_msix(void) {
  *
  * Returns 0 on success, -1 on first error (prints diagnostics).
  * Safe to call from test context; acquires sched_queue_lock.
- * ============================================================ */
+ **/
 static int sched_verify(void) {
     int ncpus = smp_enabled ? nr_cpus : 1;
     int errors = 0;
@@ -2215,7 +2292,7 @@ static int test_sched_steal(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * SMP Test: load balancing push (sched_balance_push)
  *
  * Places 30 threads on CPU0 and 2 on CPU1, then waits for the
@@ -2223,7 +2300,7 @@ static int test_sched_steal(void) {
  * to underloaded CPU1.  Verifies:
  *   - load imbalance decreases or is already balanced
  *   - sched_verify() invariant passes
- * ============================================================ */
+ **/
 static volatile int balance_running;
 
 static void balance_worker(void* arg) {
@@ -2291,7 +2368,7 @@ static int test_sched_balance_push(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * SMP Test: CPU affinity pinning
  *
  * Creates a thread with affinity restricted to CPU 2 (or the
@@ -2299,7 +2376,7 @@ static int test_sched_balance_push(void) {
  *   - thread runs and completes
  *   - cpu_queue never leaves the pinned CPU
  *   - sched_verify() invariant passes
- * ============================================================ */
+ **/
 static volatile int aff_ran;
 static volatile int aff_running;
 static int aff_observed_cpu;
@@ -2514,10 +2591,29 @@ static int test_inflight_descriptor(void) {
     return TEST_PASS;
 }
 
+static int test_elf_pie_window(void) {
+    const uint64_t window = ELF_STACK_ASLR_BASE - ELF_PIE_BASE;
+    const uint64_t ends[] = {1, PAGE_SIZE, PAGE_SIZE + 1, 0x110620, window - 1, window};
+    for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+        uint64_t slots = elf_pie_slot_count(ends[i]);
+        ASSERT_TRUE(slots > 0, "PIE image fits");
+        uint64_t last = ELF_PIE_BASE + (slots - 1) * PAGE_SIZE;
+        uint64_t rounded = (ends[i] + PAGE_SIZE - 1) & PAGE_MASK;
+        ASSERT_EQ(last + rounded, ELF_STACK_ASLR_BASE, "last PIE slot ends before guard");
+        ASSERT_TRUE(last >= ELF_PIE_BASE, "PIE base remains in range");
+    }
+    ASSERT_EQ(elf_pie_slot_count(0), 0ULL, "empty image refused");
+    ASSERT_EQ(elf_pie_slot_count(window + 1), 0ULL, "oversize image refused");
+    ASSERT_EQ(elf_pie_slot_count(~0ULL), 0ULL, "overflow image refused");
+    kprintf("[TEST] elf_pie_window: PASS\n");
+    return TEST_PASS;
+}
+
 void kernel_self_test(void) {
     kprintf("[TEST] === Kernel self-tests ===\n");
 
     int pass = 0, fail = 0;
+    if (test_elf_pie_window() == TEST_PASS) pass++; else fail++;
     if (test_work_queue_deadlines() == TEST_PASS) pass++; else fail++;
     if (test_console_record_smp() == TEST_PASS) pass++; else fail++;
     if (test_kmalloc_free_roundtrip() == TEST_PASS) pass++; else fail++;
@@ -2571,6 +2667,7 @@ void kernel_self_test(void) {
     if (test_numa_basic() == TEST_PASS) pass++; else fail++;
     if (test_pci_ecam() == TEST_PASS) pass++; else fail++;
     if (test_pci_msix() == TEST_PASS) pass++; else fail++;
+    if (test_xhci_basic() == TEST_PASS) pass++; else fail++;
 
     kprintf("[TEST] === Results: %d pass, %d fail ===\n", pass, fail);
 }

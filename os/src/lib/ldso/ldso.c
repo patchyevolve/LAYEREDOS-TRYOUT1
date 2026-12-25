@@ -7,9 +7,9 @@
  * we jump to the main program's entry (AT_ENTRY from auxv).
  */
 
-/* ------------------------------------------------------------------ */
+
 /*  Syscall wrappers (no libc dependency)                              */
-/* ------------------------------------------------------------------ */
+
 static long syscall3(long n, long a1, long a2, long a3) {
     long r;
     asm volatile("int $0x80" : "=a"(r) : "a"(n), "D"(a1), "S"(a2), "d"(a3) : "memory");
@@ -60,9 +60,9 @@ static void ld_exit(int code) {
     syscall3(SYS_EXIT, code, 0, 0);
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  ELF / auxv types                                                  */
-/* ------------------------------------------------------------------ */
+
 #define ELF_MAGIC    0x464C457Fu
 #define ELF_64       2
 #define ELF_DYN      3
@@ -168,9 +168,9 @@ typedef struct {
 #define STT_OBJECT   1
 #define STT_NOTYPE   0
 
-/* ------------------------------------------------------------------ */
+
 /*  Minimal utility helpers                                           */
-/* ------------------------------------------------------------------ */
+
 static void* memset(void* dst, int c, size_t n) {
     unsigned char* p = (unsigned char*)dst;
     for (size_t i = 0; i < n; i++) p[i] = (unsigned char)c;
@@ -192,9 +192,9 @@ static int strlen(const char* s) {
     return n;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  File operations via kernel syscalls                                */
-/* ------------------------------------------------------------------ */
+
 static int file_size(const char* path) {
     int fd = (int)syscall3(SYS_OPEN, (long)path, 0, 0);
     if (fd < 0) return -1;
@@ -221,9 +221,9 @@ static long file_read_all(const char* path, void* buf, long maxsz) {
     return total;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Loaded shared object tracking                                     */
-/* ------------------------------------------------------------------ */
+
 #define MAX_SO 32
 static struct so_entry {
     uint64_t base;
@@ -320,9 +320,9 @@ static int add_need(struct so_entry *so,uint64_t offset) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Load a shared object from file                                     */
-/* ------------------------------------------------------------------ */
+
 static int load_so(const char* path) {
     for (int i = 0; i < so_count; i++)
         if (strcmp(so_list[i].name, path) == 0) return 0;
@@ -468,9 +468,9 @@ static int load_managed_libraries(void) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Symbol lookup                                                      */
-/* ------------------------------------------------------------------ */
+
 static uint64_t find_sym(const char* name) {
     for (int s = 0; s < so_count; s++) {
         struct so_entry* so = &so_list[s];
@@ -492,9 +492,9 @@ static uint64_t find_sym(const char* name) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Apply relocations                                                  */
-/* ------------------------------------------------------------------ */
+
 static void process_rela(struct so_entry* so) {
     if (so->rela && so->relasz) {
         unsigned long relaent = so->relaent ? so->relaent : 24;
@@ -586,9 +586,9 @@ static void process_rela(struct so_entry* so) {
     }
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  _start — main entry point                                         */
-/* ------------------------------------------------------------------ */
+
 void __attribute__((noinline)) _start(void) {
     /* Read argc/argv[0] and auxv from fixed addresses written by the kernel. */
     unsigned long argc;

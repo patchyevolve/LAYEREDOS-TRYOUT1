@@ -1,5 +1,7 @@
 # OPERtur TLS Implementation Plan
 
+This is a historical design for the experimental in-tree TLS library, not the status of the shipping HTTPS client. For the exercised client and network-enabled VM profile, see [Network image](NETWORK_ISO.md) and [Verification](VERIFICATION.md). Do not use the experimental library as a substitute.
+
 **Runtime status:** Public TLS connections are disabled. The experimental
 implementation does not authenticate the server certificate and
 CertificateVerify. The public client entry point returns EOPNOTSUPP rather

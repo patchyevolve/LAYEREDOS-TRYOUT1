@@ -145,9 +145,9 @@ void condvar_broadcast(condvar_t* cv) {
     spinlock_release(&cv->publication_lock, flags);
 }
 
-/* ============================================================
+/*
  * Read-Write Lock
- * ============================================================ */
+ **/
 void rwlock_init(rwlock_t* rw, const char* name) {
     spinlock_init(&rw->internal, name);
     rw->state = 0;
@@ -203,9 +203,9 @@ void rwlock_write_release(rwlock_t* rw, cpu_flags_t flags) {
     hal_restore_irq(flags);
 }
 
-/* ============================================================
+/*
  * Sequence Lock
- * ============================================================ */
+ **/
 void seqlock_init(seqlock_t* sql, const char* name) {
     sql->sequence = 0;
     spinlock_init(&sql->lock, name);

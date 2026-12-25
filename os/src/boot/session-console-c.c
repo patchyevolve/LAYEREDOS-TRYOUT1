@@ -645,6 +645,12 @@ int main(int ignored_argc, char **ignored_argv, char **env) {
             show("/services.log.1");
         else if (!strcmp(args[0], "net")) net_status(argc, args);
         else if (!strcmp(args[0], "resolve")) resolve_host(argc, args);
+        else if (!strcmp(args[0], "sudo")) {
+            vfs_stat_t marker, binary;
+            if (!account || !system_entry("/init.sudo", 0, &marker) ||
+                !system_entry("/sudo.elf", 0, &binary)) puts("sudo: not enabled for this profile");
+            else run("/sudo.elf", args, env);
+        }
         else if (!strcmp(args[0], "run")) {
             if (argc < 2 || args[1][0] != '/') puts("run: use an absolute ELF path");
             else run(args[1], args + 1, env);

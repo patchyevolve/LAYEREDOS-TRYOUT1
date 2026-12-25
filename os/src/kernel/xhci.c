@@ -70,8 +70,8 @@
 #define TR_STATUS              4
 #define TR_LINK                6
 #define CR_ENABLE_SLOT         9
-#define CR_ADDRESS_DEVICE     12
-#define CR_CONFIGURE_ENDPOINT 13
+#define CR_ADDRESS_DEVICE     11
+#define CR_CONFIGURE_ENDPOINT 12
 #define ER_TRANSFER           32
 #define ER_COMMAND_COMPLETE   33
 #define ER_PORT_STATUS_CHANGE 34
@@ -246,7 +246,18 @@ static void xhci_post_cmd(uint32_t type, uint32_t slotid, uint64_t param) {
 
 static void xhci_ring_ep1_doorbell(void) {
     asm volatile("sfence" ::: "memory");
-    xhci_w32(xhci.dboff + xhci.dev_slot * 0x20, 3);
+    xhci_w32(xhci.dboff + xhci.dev_slot * 4, 3);
+}
+
+static uint32_t xhci_next_ep(uint64_t virt, uint64_t phys, uint32_t idx,
+                             uint32_t* cycle) {
+    if (++idx == EP_RING_TRBS - 1) {
+        xhci_trb_write(virt, idx, phys, 0,
+                       (TR_LINK << XHCI_TRB_TYPE_SHIFT) | XHCI_TRB_TC | *cycle);
+        *cycle ^= 1;
+        return 0;
+    }
+    return idx;
 }
 
 static void xhci_refill_ep1(void) {
@@ -255,10 +266,7 @@ static void xhci_refill_ep1(void) {
     xhci_trb_write(xhci.ep1_virt, idx, buf, XHCI_EP1_MPS,
                    XHCI_TRB_IOC | (TR_NORMAL << XHCI_TRB_TYPE_SHIFT) |
                    xhci.ep1_ccs);
-    xhci.ep1_enq = (xhci.ep1_enq + 1) % EP_RING_TRBS;
-    if (xhci.ep1_enq == 0) {
-        xhci.ep1_ccs ^= 1;
-    }
+    xhci.ep1_enq = xhci_next_ep(xhci.ep1_virt, xhci.ep1_phys, idx, &xhci.ep1_ccs);
 }
 
 static void xhci_start_ep1(void) {
@@ -350,7 +358,7 @@ static void xhci_parse_report(const uint8_t* rep) {
         }
     }
     if (empty && rep[0] == xhci.prev_mods) {
-        xhci.prev_mods = rep[0];
+        kmemset(xhci.prev_keys, 0, sizeof(xhci.prev_keys));
         return;
     }
     xhci_keyboard_report(rep);
@@ -366,8 +374,8 @@ static void xhci_handle_transfer(const xhci_trb_t* t) {
                       (ccode == XHCI_CC_SHORT_PACKET);
     } else if (epid == 3 && ccode == XHCI_CC_SUCCESS) {
         uint32_t idx = (uint32_t)((t->parameter - xhci.ep1_phys) / 16);
-        if (idx < EP1_BUFS) {
-            xhci_parse_report(xhci.ep1_rep[idx]);
+        if (idx < EP_RING_TRBS - 1) {
+            xhci_parse_report((const uint8_t*)(xhci.ep1_virt + 0x100 + idx * 8));
         }
         xhci_refill_ep1();
         xhci_ring_ep1_doorbell();
@@ -436,34 +444,26 @@ static int xhci_ctl_transfer(const xhci_ctl_t* req) {
                      ((uint64_t)req->wValue << 16) |
                      ((uint64_t)req->wIndex << 32) |
                      ((uint64_t)req->wLength << 48);
-    uint32_t trt = req->in ? 2 : (req->data_len ? 3 : 0);
+    uint32_t trt = req->data_len ? (req->in ? 3 : 2) : 0;
 
-    xhci_trb_write(xhci.ep0_virt, idx, setup, 8 | (trt << XHCI_TRB_TRT_SHIFT),
-                   XHCI_TRB_IDT | (TR_SETUP << XHCI_TRB_TYPE_SHIFT) |
+    xhci_trb_write(xhci.ep0_virt, idx, setup, 8,
+                   XHCI_TRB_IDT | (trt << XHCI_TRB_TRT_SHIFT) |
+                   (TR_SETUP << XHCI_TRB_TYPE_SHIFT) |
                    xhci.ep0_ccs);
-    idx = (idx + 1) % EP_RING_TRBS;
-    if (idx == 0) {
-        xhci.ep0_ccs ^= 1;
-    }
+    idx = xhci_next_ep(xhci.ep0_virt, xhci.ep0_phys, idx, &xhci.ep0_ccs);
     if (req->data_len > 0) {
         xhci_trb_write(xhci.ep0_virt, idx, req->data_phys, req->data_len,
                        (req->in ? XHCI_TRB_DIR : 0) |
                        (TR_DATA << XHCI_TRB_TYPE_SHIFT) | xhci.ep0_ccs);
-        idx = (idx + 1) % EP_RING_TRBS;
-        if (idx == 0) {
-            xhci.ep0_ccs ^= 1;
-        }
+        idx = xhci_next_ep(xhci.ep0_virt, xhci.ep0_phys, idx, &xhci.ep0_ccs);
     }
     xhci_trb_write(xhci.ep0_virt, idx, 0, 0,
                    (req->in ? 0 : XHCI_TRB_DIR) | XHCI_TRB_IOC |
                    (TR_STATUS << XHCI_TRB_TYPE_SHIFT) | xhci.ep0_ccs);
-    xhci.ep0_enq = (idx + 1) % EP_RING_TRBS;
-    if (xhci.ep0_enq == 0) {
-        xhci.ep0_ccs ^= 1;
-    }
+    xhci.ep0_enq = xhci_next_ep(xhci.ep0_virt, xhci.ep0_phys, idx, &xhci.ep0_ccs);
     xhci.ctl_done = 0;
     asm volatile("sfence" ::: "memory");
-    xhci_w32(xhci.dboff + xhci.dev_slot * 0x20, 1);
+    xhci_w32(xhci.dboff + xhci.dev_slot * 4, 1);
     return 0;
 }
 
@@ -481,12 +481,12 @@ static int xhci_ctl_wait(void) {
 static void xhci_setup_slot_ctx(uint64_t ictx_virt, uint32_t port,
                                 uint32_t speed) {
     volatile uint32_t* dw = (volatile uint32_t*)ictx_virt;
-    dw[8] = (speed & 0xF) << 20;
+    dw[8] = ((speed & 0xF) << 20) | (1u << 27);
     dw[9] = (port & 0xFF) << 16;
     dw[10] = 0;
-    dw[11] = 1u << 27;
-    kprintf("[XHCI] slot input: port=%u speed=%u DW0=%x DW1=%x DW3=%x\n",
-            port, speed, dw[8], dw[9], dw[11]);
+    dw[11] = 0;
+    kprintf("[XHCI] slot input: port=%u speed=%u DW0=%x DW1=%x\n",
+            port, speed, dw[8], dw[9]);
 }
 
 static void xhci_setup_ep0_ctx(uint64_t ictx_virt) {
@@ -560,7 +560,6 @@ static void xhci_dev_service(void) {
         if (xhci.cmd_done) {
             if (xhci.cmd_ok && xhci.cmd_slot != 0) {
                 xhci.dev_slot = xhci.cmd_slot;
-                xhci.status |= XHCI_ST_ADDRESSED;
                 *(volatile uint64_t*)(xhci.dcbaa_virt + xhci.dev_slot * 8) =
                     xhci.octx_phys;
                 kmemset((void*)xhci.ictx_virt, 0, PAGE_SIZE);
@@ -570,6 +569,17 @@ static void xhci_dev_service(void) {
                                     (xhci_op_r32(XHCI_OP_PORTSC(
                                         xhci.dev_port)) >> 10) & 0xF);
                 xhci_setup_ep0_ctx(xhci.ictx_virt);
+                {
+                    volatile uint32_t* dw = (volatile uint32_t*)xhci.ictx_virt;
+                    uint64_t dcbaap_val = *(volatile uint64_t*)(xhci.dcbaa_virt + xhci.dev_slot * 8);
+                    uint32_t dcbaap_lo = xhci_op_r32(XHCI_OP_DCBAAP);
+                    uint32_t dcbaap_hi = xhci_op_r32(XHCI_OP_DCBAAP + 4);
+                    kprintf("[XHCI] DCBAAP reg=%x %x page[%u]=%x %x\n",
+                            dcbaap_hi, dcbaap_lo, xhci.dev_slot,
+                            (uint32_t)dcbaap_val, (uint32_t)(dcbaap_val >> 32));
+                    kprintf("[XHCI] ictx: [%x %x] [%x %x %x %x]\n",
+                            dw[0], dw[1], dw[8], dw[9], dw[10], dw[11]);
+                }
                 xhci_post_cmd(CR_ADDRESS_DEVICE, xhci.dev_slot, xhci.ictx_phys);
                 xhci.dev_state = XHCI_DEV_ADDRESS;
                 kprintf("[XHCI] slot %u enabled, addressing device\n",
@@ -584,11 +594,14 @@ static void xhci_dev_service(void) {
     case XHCI_DEV_ADDRESS:
         if (xhci.cmd_done) {
             if (xhci.cmd_ok) {
+                xhci.status |= XHCI_ST_ADDRESSED;
                 kmemset((void*)xhci.ictx_virt, 0, PAGE_SIZE);
                 *(volatile uint32_t*)(xhci.ictx_virt + 4) = 0x1 | (1u << 3);
                 xhci_setup_slot_ctx(xhci.ictx_virt, xhci.dev_port,
                                     (xhci_op_r32(XHCI_OP_PORTSC(
                                         xhci.dev_port)) >> 10) & 0xF);
+                ((volatile uint32_t*)xhci.ictx_virt)[8] =
+                    (((volatile uint32_t*)xhci.ictx_virt)[8] & ~(31u << 27)) | (3u << 27);
                 xhci_setup_ep1_ctx(xhci.ictx_virt);
                 xhci_post_cmd(CR_CONFIGURE_ENDPOINT, xhci.dev_slot, xhci.ictx_phys);
                 xhci.dev_state = XHCI_DEV_CONFIG;
@@ -632,7 +645,7 @@ static void xhci_enum_control(void) {
 
     req.bmRequestType = 0x80;
     req.bRequest = 0x06;
-    req.wValue = 0x0000;
+    req.wValue = 0x0100;
     req.wIndex = 0x0000;
     req.wLength = 18;
     req.in = 1;

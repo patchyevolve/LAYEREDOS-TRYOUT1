@@ -3,7 +3,7 @@
 
 #include "types.h"
 
-/* ── Buffer / history sizes ─────────────────────────────────────────────── */
+/* Buffer / history sizes */
 #define SHELL_HISTORY      64          /* number of history entries kept    */
 #define SHELL_LINE_BUF     512         /* max chars per input line          */
 #define SHELL_MAX_ARGS     32          /* max tokens per command            */
@@ -15,7 +15,7 @@
 #define SHELL_ENV_VAL      256         /* max length of a variable value    */
 #define SHELL_SCRIPT_DEPTH 8           /* max nested script/source depth    */
 
-/* ── Lifecycle ──────────────────────────────────────────────────────────── */
+/* Lifecycle */
 void shell_init(void);
 void shell_run(void);
 void shell_run_root_recovery(const char* reason) __attribute__((noreturn));
@@ -40,7 +40,7 @@ void pipe_buf_write(pipe_buf_t* buf, const char* data, int len);
 /* Read one byte; returns -1 on EOF. */
 int  pipe_buf_readc(pipe_buf_t* buf);
 
-/* ── Alias API (usable by other kernel subsystems if needed) ────────────── */
+/* Alias API (usable by other kernel subsystems if needed) */
 typedef struct shell_alias {
     char name[SHELL_ENV_NAME];
     char value[SHELL_ENV_VAL];
@@ -51,17 +51,17 @@ const char* shell_alias_get(const char* name);
 void        shell_alias_del(const char* name);
 void        shell_alias_list(void);
 
-/* ── Environment variable API ───────────────────────────────────────────── */
+/* Environment variable API */
 void        shell_setenv(const char* name, const char* value);
 const char* shell_getenv(const char* name);
 void        shell_unsetenv(const char* name);
 void        shell_printenv(void);
 
-/* ── History API ────────────────────────────────────────────────────────── */
+/* History API */
 void shell_history_print(void);
 void shell_history_clear(void);
 
-/* ── Script execution ───────────────────────────────────────────────────── */
+/* Script execution */
 /* Execute a shell script file from the VFS. Returns 0 on success. */
 int shell_source(const char* path);
 

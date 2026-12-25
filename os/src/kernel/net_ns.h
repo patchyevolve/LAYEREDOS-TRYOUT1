@@ -17,7 +17,7 @@
 /* Forward declaration from sched.h */
 struct thread;
 
-/* ---- Network namespace (per-namespace network state) ---- */
+/* Network namespace (per-namespace network state) */
 
 typedef struct net_ns {
     /* Routing */

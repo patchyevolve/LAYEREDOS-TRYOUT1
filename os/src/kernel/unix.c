@@ -62,7 +62,7 @@ static void path_copy(char* dst, const char* src) {
     }
 }
 
-/* ---- Named socket table operations ---- */
+/* Named socket table operations */
 
 static int unix_named_register(const char* path, socket_t* s) {
     int slot = -1;
@@ -86,7 +86,7 @@ static socket_t* unix_named_find(const char* path) {
     return NULL;
 }
 
-/* ---- Helper: create a socket pair for a new connection ---- */
+/* Helper: create a socket pair for a new connection */
 static int unix_create_connected_pair(socket_t** out_a, socket_t** out_b) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     uid_t uid = proc ? proc->euid : 0;
@@ -145,7 +145,7 @@ static int unix_create_connected_pair(socket_t** out_a, socket_t** out_b) {
     return 0;
 }
 
-/* ---- Helpers ---- */
+/* Helpers */
 
 static unix_endpoint_t* unix_get_ep(socket_t* s) {
     return (unix_endpoint_t*)s->proto;
@@ -153,7 +153,7 @@ static unix_endpoint_t* unix_get_ep(socket_t* s) {
 
 #define OTHER(side) ((side) == 0 ? 1 : 0)
 
-/* ---- Named socket operations ---- */
+/* Named socket operations */
 
 int unix_sock_bind(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     if (!s || !addr) return ERR_INVAL;
@@ -213,6 +213,9 @@ int unix_sock_connect(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     /* Neither endpoint is published yet. Transfer the readiness identity
      * before making the peer reachable through the pending queue. */
     new_ep->pair->poll_owner[new_ep->side]=s;
+    /* A named stream's peer is the listener, not the connecting task
+     * that allocated both endpoints. Bind this before publishing either end. */
+    new_ep->pair->cred[OTHER(new_ep->side)] = lst->cred;
     int first=!lst->q_count;
     lst->pending[lst->q_count++]=their_side;
     if (first) {
@@ -255,6 +258,10 @@ int unix_sock_listen(socket_t* s, int backlog) {
     kmemset(lst, 0, sizeof(unix_listener_t));
     spinlock_init(&lst->lock, "unix_listener_lock");
     path_copy(lst->path, bound_path);
+    const process_t* listener = current_thread ? current_thread->proc : NULL;
+    lst->cred = (ucred_t){ .uid = listener ? listener->euid : 0,
+                           .gid = listener ? listener->egid : 0,
+                           .pid = listener ? listener->pid : 0 };
     lst->backlog = backlog;
     lst->q_count = 0;
     wait_queue_init(&lst->accept_wait);
@@ -320,7 +327,7 @@ static void unix_cleanup_named(socket_t* s) {
     spinlock_release(&unix_named_lock, _sflags);
 }
 
-/* ---- Existing operations (socketpair) ---- */
+/* Existing operations (socketpair) */
 
 static int unix_sock_send(socket_t* s, const uint8_t* buf, uint32_t len) {
     unix_endpoint_t* ep = unix_get_ep(s);

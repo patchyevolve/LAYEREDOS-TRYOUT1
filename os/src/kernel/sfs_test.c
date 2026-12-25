@@ -9,7 +9,7 @@
 
 #ifdef SFS_SELF_TEST
 
-/* ============================================================
+/*
  * Test 1: Create file, write data, read it back
  *
  * Uses VFS API (vfs_create, vfs_open, vfs_write, vfs_read,
@@ -18,7 +18,7 @@
  *
  * Note: vfs_create returns inode number (positive) on success.
  * vfs_open returns fd (>=0) on success.
- * ============================================================ */
+ **/
 static int test_sfs_create_write_read(void) {
     const char* path = "/__test_create.txt";
     const char* data = "SFS test data 12345";
@@ -51,11 +51,11 @@ static int test_sfs_create_write_read(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: Create directory and file inside it
  *
  * Tests mkdir + file creation inside a subdirectory.
- * ============================================================ */
+ **/
 static int test_sfs_mkdir_and_file(void) {
     const char* dir = "/__testdir";
     const char* file = "/__testdir/hello.txt";
@@ -89,12 +89,12 @@ static int test_sfs_mkdir_and_file(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: Rename a file
  *
  * Creates a file, writes data, renames, reads from new
  * name, verifies data, cleans up.
- * ============================================================ */
+ **/
 static int test_sfs_rename(void) {
     const char* dir = "/__test_rename";
     const char* other = "/__test_rename_other";
@@ -157,12 +157,12 @@ static int test_sfs_rename(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: Hard link and symlink
  *
  * Creates an original file, creates a hard link and a
  * symlink, reads through each, verifies content matches.
- * ============================================================ */
+ **/
 static int test_sfs_links(void) {
     const char* orig = "/__test_orig.txt";
     const char* hard = "/__test_hard.txt";
@@ -215,11 +215,11 @@ static int test_sfs_links(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 5: stat a file
  *
  * Creates a file, writes data, stats it, verifies size.
- * ============================================================ */
+ **/
 static int test_sfs_stat(void) {
     const char* path = "/__test_stat.txt";
     const char* text = "size check";
@@ -244,13 +244,13 @@ static int test_sfs_stat(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 6: VFS/SFS error paths
  *
  * Tests error handling: open nonexistent file, stat
  * nonexistent path, readlink on non-symlink, link to
  * nonexistent. Guards error-propagation correctness.
- * ============================================================ */
+ **/
 static int test_sfs_error_paths(void) {
     int fd = vfs_open("/__nonexistent_file_xyz", O_RDONLY);
     ASSERT_TRUE(fd < 0, "vfs_open nonexistent should fail");

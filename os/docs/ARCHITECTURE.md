@@ -1,5 +1,7 @@
 # Architecture and build map
 
+The [build guide](Makefile.md) maps entry points to artifacts. Runtime details that are easy to miss live next to the code: the [kernel invariants](../src/kernel/INVARIANTS.md) describe memory ownership and locking, and the [reliability audit](KERNEL_RELIABILITY_AUDIT.md) records why several normal-exit and disk-error paths were changed.
+
 Start with [kernel main](../src/kernel/main.c) for the initialization order. The important dependencies are platform and physical memory, then virtual memory and scheduling, then processes and I/O, then native userspace.
 
 | Component | Source entry points | Responsibility |

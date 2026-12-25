@@ -18,7 +18,7 @@
 
 /* ASLR helpers */
 #define ASLR_STACK_PAGES 0x100
-#define ASLR_STACK_BASE  0x60000000ULL
+#define ASLR_STACK_BASE  ELF_STACK_ASLR_BASE
 
 uint64_t aslr_rand(void) {
     uint32_t lo, hi;
@@ -305,7 +305,7 @@ err_t process_prepare_image(process_t* proc, const void* elf_data, size_t elf_le
             interp_base = interp_load_at; /* for EXEC the base is the linked address itself */
     }
 
-    /* Step 4: Set heap base (brk) to just after the ELF's last mapped page */
+    /* Place the initial heap above the highest mapped load segment. */
     {
         uint64_t max_addr = 0x40000000; /* safe fallback */
         const elf64_hdr_t* eh = (const elf64_hdr_t*)elf_data;

@@ -27,7 +27,7 @@ static int af_to_user(int af_kernel) {
     return af_kernel;                      /* AF_UNIX (1) is same */
 }
 
-/* ---- TCP socket operations ---- */
+/* TCP socket operations */
 
 static int tcp_sock_bind(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     tcp_conn_t* c = (tcp_conn_t*)s->proto;
@@ -392,7 +392,7 @@ static sock_ops_t tcp_ops = {
     .poll_edge  = tcp_sock_poll_state,
 };
 
-/* ---- UDP socket operations ---- */
+/* UDP socket operations */
 
 static int udp_sock_bind(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     uint16_t port;
@@ -682,7 +682,7 @@ static sock_ops_t udp_ops = {
     .poll_edge  = udp_sock_poll_state,
 };
 
-/* ---- Socket alloc/retain/release ---- */
+/* Socket alloc/retain/release */
 
 extern sock_ops_t unix_ops;
 
@@ -737,7 +737,7 @@ void socket_release(socket_t* s) {
     }
 }
 
-/* ---- Socket operations (called by syscalls) ---- */
+/* Socket operations (called by syscalls) */
 
 int sock_bind(socket_t* s, const sockaddr_t* addr, socklen_t len) {
     if (!s || !addr || !s->ops || !s->ops->bind) return ERR_INVAL;
@@ -911,7 +911,7 @@ void sock_validate_fd_table(void) {
     }
 }
 
-/* ---- Net subsystem init ---- */
+/* Net subsystem init */
 
 void net_init(void) {
     if (net_initialized) return;

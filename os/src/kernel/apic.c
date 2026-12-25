@@ -215,7 +215,7 @@ void apic_disable_pic(void) {
     kprintf("[APIC] Legacy PIC reconfigured: PIT unmasked, LINT0=ExtINT, LINT1=NMI\n");
 }
 
-/* ----- IPI Support ----- */
+/* IPI Support */
 
 void apic_send_ipi(uint32_t apic_id_dest, uint8_t vector, uint32_t delivery_mode) {
     if (apic_x2apic) {
@@ -304,7 +304,7 @@ void apic_send_sipi_ipi(uint32_t apic_id_dest, uint8_t vector) {
     }
 }
 
-/* ----- I/O APIC ----- */
+/* I/O APIC */
 
 #define IOAPIC_IOREGSEL 0x00
 #define IOAPIC_IOWIN    0x10

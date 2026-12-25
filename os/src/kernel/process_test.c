@@ -7,13 +7,13 @@
 
 #ifdef PROCESS_SELF_TEST
 
-/* ============================================================
+/*
  * Test 1: Process create / find / reap cycle
  *
  * Creates a new process, verifies it exists via process_find,
  * then exits and reaps it. Guards against PID leaks and
  * stale process table entries.
- * ============================================================ */
+ **/
 static int test_process_create_find_exit(void) {
     process_t* p = process_create("test-proc", 1);
     ASSERT_NOT_NULL(p, "process_create failed");
@@ -37,12 +37,12 @@ static int test_process_create_find_exit(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: Process exit code propagation
  *
  * Creates a process, exits with a specific code, reaps it,
  * verifies the exit code was stored and propagated.
- * ============================================================ */
+ **/
 static int test_process_exit_code(void) {
     process_t* p = process_create("test-exit", 1);
     ASSERT_NOT_NULL(p, "process_create failed");
@@ -58,13 +58,13 @@ static int test_process_exit_code(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: Fork (duplicate process) — basic sanity
  *
  * Creates a process, duplicates it via process_fork syscall,
  * verifies the child exists and has different PID.
  * After verification, cleanup both.
- * ============================================================ */
+ **/
 static int test_process_fork_basic(void) {
     process_t* parent = process_create("fork-parent", 1);
     ASSERT_NOT_NULL(parent, "parent process_create failed");
@@ -99,13 +99,13 @@ static int test_process_fork_basic(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: Zombie cleanup via process_reap
  *
  * Exits a process (zombie state), verifies it stays in
  * the process table, then reaps it and verifies it's gone.
  * Guards against zombie process table exhaustion.
- * ============================================================ */
+ **/
 static int test_process_zombie_cleanup(void) {
     process_t* p = process_create("zombie-test", 1);
     ASSERT_NOT_NULL(p, "process_create failed");

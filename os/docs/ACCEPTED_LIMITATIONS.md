@@ -1,5 +1,7 @@
 # Accepted Limitations and Known Behaviors
 
+For current supported scope, read [Verification](VERIFICATION.md) first. The numbered entries below are investigation records. A result reported for one QEMU model, firmware, or accelerator is not a blanket statement about all current guests or physical hardware.
+
 This document is a permanent project record separating **kernel defects**,
 **environmental limitations**, and **intentional design tradeoffs**. A known
 limitation is not the same as broken: every entry records what works, what is
@@ -160,9 +162,8 @@ Distinguish precisely:
 - **x2APIC hardware validation:** not performed.
 
 **Proof:** Boot log (all runs): `[APIC] Base MSR=0xFEE00900,
-phys=0xFEE00000`; AGENTS.md invariant: "On TCG, x2APIC is disabled. All
-APIC access goes through MMIO. `apic_mmio` must be mapped. `apic_write()` is
-a no-op without it."
+phys=0xFEE00000`; Kernel invariant: on TCG, x2APIC is disabled and APIC access uses MMIO. `apic_mmio` must be mapped; `apic_write()` is
+a no-op without it.
 
 ---
 
@@ -273,8 +274,7 @@ This is an explicit, valid consistency model for a teaching OS (metadata
 integrity first, data with bounded loss), not an emulator problem.
 
 **Proof:** Code: `sfs_end_op()` → `journal_commit()` + `journal_checkpoint()`;
-`sfs_write_meta()` → `journal_log()` + `block_write()`; AGENTS.md session
-2026-08-16.
+`sfs_write_meta()` → `journal_log()` + `block_write()`.
 
 ---
 

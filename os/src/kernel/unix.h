@@ -18,6 +18,7 @@ typedef struct {
     gid_t    gid;
     uint64_t pid; /* kernel pid_t = uint64_t */
 } ucred_t;
+_Static_assert(sizeof(ucred_t) == 16, "local socket credential ABI");
 
 /* One direction's ring buffer */
 typedef struct {
@@ -55,6 +56,7 @@ typedef struct {
 /* Listener state for named AF_UNIX sockets */
 typedef struct {
     char       path[UNIX_PATH_MAX];
+    ucred_t    cred; /* effective credentials at listen, immutable */
     int        backlog;
     int        q_count;
     uint64_t   read_epoch;

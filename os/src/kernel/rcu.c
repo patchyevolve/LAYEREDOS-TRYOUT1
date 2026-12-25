@@ -5,7 +5,7 @@
 #include "sync.h"
 #include "hal.h"
 
-/* ============================================================
+/*
  * Minimal RCU (Read-Copy-Update) implementation
  *
  * Design:
@@ -16,7 +16,7 @@
  *     rcu_quiescent_state() (called from schedule() and idle loop)
  *   - Once all CPUs have QS >= the current GP number, the saved
  *     callbacks execute and the kthread moves on
- * ============================================================ */
+ **/
 
 /* Grace-period batch progression */
 #define RCU_GP_INTERVAL_MS  50     /* kthread polling interval */

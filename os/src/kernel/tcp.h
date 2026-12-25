@@ -111,7 +111,7 @@ typedef struct tcp_conn {
     uint32_t fin_rto_ms;
 } tcp_conn_t;
 
-/* ---- Stable transport API (sockets will wrap this) ---- */
+/* Stable transport API (sockets will wrap this) */
 void tcp_init(void);
 
 /* Create/destroy a transport connection */
@@ -142,11 +142,11 @@ int tcp_conn_recv(tcp_conn_t* c, uint8_t* buf, uint32_t size, int timeout_ms);
 /* Graceful close */
 int tcp_conn_close(tcp_conn_t* c);
 
-/* ---- Internal (used by net.c and packet handler) ---- */
+/* Internal (used by net.c and packet handler) */
 tcp_conn_t* tcp_find_conn(int af, const void* src_ip,
                           uint16_t src_port, uint16_t dst_port);
 
-/* ---- Legacy API (kept for backward compat during migration) ---- */
+/* Legacy API (kept for backward compat during migration) */
 tcp_conn_t* tcp_listen(int af, uint16_t port,
                         void (*on_connect)(tcp_conn_t* conn));
 tcp_conn_t* tcp_connect(int af, const void* dst_ip, uint16_t dst_port,

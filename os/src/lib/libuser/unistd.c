@@ -148,7 +148,7 @@ int pty_pair(int fds[2]) {
     return (int)ret;
 }
 
-/* ---- Socket wrappers ---- */
+/* Socket wrappers */
 
 int socket(int domain, int type, int protocol) {
     long ret = __syscall3(SYS_SOCKET, domain, type, protocol);
@@ -252,7 +252,7 @@ int poll(struct pollfd* fds, int nfds, int timeout_ms) {
     return (int)ret;
 }
 
-/* ---- Memory mapping ---- */
+/* Memory mapping */
 
 void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
     long ret = __syscall6(SYS_MMAP, (long)addr, length, prot, flags, fd, offset);
@@ -272,7 +272,7 @@ int mprotect(void* addr, size_t len, int prot) {
     return 0;
 }
 
-/* ---- fcntl ---- */
+/* fcntl */
 
 int fcntl(int fd, int cmd, long arg) {
     long ret = __syscall3(SYS_FCNTL, fd, cmd, arg);
@@ -280,7 +280,7 @@ int fcntl(int fd, int cmd, long arg) {
     return (int)ret;
 }
 
-/* ---- Threading ---- */
+/* Threading */
 
 pid_t clone(int (*fn)(void*), void* stack, int flags, void* arg) {
     long ret = __syscall2(SYS_CLONE, flags, (long)stack);
@@ -293,7 +293,7 @@ pid_t clone(int (*fn)(void*), void* stack, int flags, void* arg) {
     return (pid_t)ret;
 }
 
-/* ---- Security / Capabilities ---- */
+/* Security / Capabilities */
 
 int capget(unsigned long pid, unsigned long* caps) {
     long ret = __syscall2(SYS_CAPGET, pid, (long)caps);
@@ -313,7 +313,7 @@ int audit_read(audit_entry_t* buf, unsigned long count) {
     return (int)ret;
 }
 
-/* ---- UID/GID ---- */
+/* UID/GID */
 
 uid_t getuid(void) {
     return (uid_t)__syscall0(SYS_GETUID);
@@ -343,7 +343,7 @@ int setgid(gid_t gid) {
     return 0;
 }
 
-/* ---- Random ---- */
+/* Random */
 
 ssize_t getrandom(void* buf, size_t count, unsigned int flags) {
     long ret = __syscall3(SYS_GETRANDOM, (long)buf, count, flags);
@@ -351,7 +351,7 @@ ssize_t getrandom(void* buf, size_t count, unsigned int flags) {
     return (ssize_t)ret;
 }
 
-/* ---- Syscall filter ---- */
+/* Syscall filter */
 
 int set_syscall_filter(const unsigned long long* masks, size_t count) {
     long ret = __syscall2(SYS_SET_SSF, (long)masks, count);
@@ -359,14 +359,14 @@ int set_syscall_filter(const unsigned long long* masks, size_t count) {
     return 0;
 }
 
-/* ---- socketpair ---- */
+/* socketpair */
 int socketpair(int domain, int type, int protocol, int sv[2]) {
     long ret = __syscall5(SYS_SOCKETPAIR, domain, type, protocol, (long)sv, 0);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return 0;
 }
 
-/* ---- prctl ---- */
+/* prctl */
 int prctl(int option, unsigned long arg2, unsigned long arg3,
           unsigned long arg4, unsigned long arg5) {
     long ret = __syscall5(SYS_PRCTL, option, arg2, arg3, arg4, arg5);
@@ -374,28 +374,28 @@ int prctl(int option, unsigned long arg2, unsigned long arg3,
     return (int)ret;
 }
 
-/* ---- veth_pair ---- */
+/* veth_pair */
 int veth_pair(netconfig_req_t* req) {
     long ret = __syscall1(SYS_VETH_PAIR, (long)req);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return (int)ret;
 }
 
-/* ---- netconfig ---- */
+/* netconfig */
 int netconfig(netconfig_req_t* req) {
     long ret = __syscall1(SYS_NETCONFIG, (long)req);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return (int)ret;
 }
 
-/* ---- veth_move ---- */
+/* veth_move */
 int veth_move(int pair_idx, int end_sel) {
     long ret = __syscall2(SYS_VETH_MOVE, pair_idx, end_sel);
     if (ret < 0) { errno = (int)(-ret); return -1; }
     return (int)ret;
 }
 
-/* ---- extra POSIX wrappers ---- */
+/* extra POSIX wrappers */
 int chmod(const char* path, unsigned int mode) {
     long ret = __syscall2(SYS_CHMOD, (long)path, mode);
     if (ret < 0) { errno = (int)(-ret); return -1; }
@@ -472,7 +472,7 @@ void sync(void) {
     __syscall0(SYS_SYNC);
 }
 
-/* ---- secure_boot ---- */
+/* secure_boot */
 int unshare(int flags) {
     long ret = __syscall1(SYS_UNSHARE, flags);
     if (ret < 0) { errno = (int)(-ret); return -1; }
@@ -485,7 +485,7 @@ int secure_boot(int cmd, unsigned long arg) {
     return (int)ret;
 }
 
-/* ---- futex ---- */
+/* futex */
 long futex(int* uaddr, int op, int val,
            const struct timespec* timeout,
            int* uaddr2, int val3)
@@ -494,7 +494,7 @@ long futex(int* uaddr, int op, int val,
                       (long)timeout, (long)uaddr2, val3);
 }
 
-/* ---- epoll ---- */
+/* epoll */
 int epoll_create1(int flags) {
     long ret = __syscall1(SYS_EPOLL_CREATE1, flags);
     if (ret < 0) { errno = (int)(-ret); return -1; }

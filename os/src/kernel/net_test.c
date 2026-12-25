@@ -15,13 +15,13 @@
 #define TEST_PASS 0
 #define TEST_FAIL 1
 
-/* ============================================================
+/*
  * Test 1: tcp_find_conn IPv6 matching
  *
  * Verifies that tcp_find_conn() can locate an IPv6 connection
  * by its 5-tuple (af, src_ip, src_port, dst_port). This was
  * the root cause of IPv6 TCP failure — only AF_INET was checked.
- * ============================================================ */
+ **/
 static int test_tcp_find_conn_ipv6(void) {
     uint8_t dummy_v6[16];
     kmemset(dummy_v6, 0, 16);
@@ -52,14 +52,14 @@ static int test_tcp_find_conn_ipv6(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: NDP resolve cache miss behavior
  *
  * Verifies that ndp_cache_lookup returns 0 for an unknown
  * address, and that ndp_cache_update then ndp_cache_lookup
  * returns 1. This validates the cache population path that
  * ndp_resolve relies on after receiving an NA.
- * ============================================================ */
+ **/
 static int test_ndp_cache_miss(void) {
     uint8_t test_ip[16];
     uint8_t test_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x57};
@@ -94,7 +94,7 @@ static int test_ndp_cache_miss(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: ICMPv6 NS target address parsing
  *
  * Verifies that the NS target address is correctly read
@@ -102,7 +102,7 @@ static int test_ndp_cache_miss(void) {
  * Earlier bug: was reading from data+0 (hdr->data), which
  * overlaps the reserved field with the first 4 bytes of the
  * target address.
- * ============================================================ */
+ **/
 static int test_icmpv6_ns_parse(void) {
     /* Build an NS packet: ICMPv6 hdr (4) + reserved (4) + target (16) */
     uint8_t ns_buf[24];
@@ -138,14 +138,14 @@ static int test_icmpv6_ns_parse(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: Socket alloc/retain/release refcounting
  *
  * Verifies that socket_alloc gives refcount 1, retain bumps it,
  * and release only frees at count 0. Also tests that an
  * allocated release doesn't crash, and a retained/released
  * socket stays alive.
- * ============================================================ */
+ **/
 static int test_socket_refcount(void) {
     socket_t* s = socket_alloc(AF_INET, SOCK_STREAM, 0);
     if (!s) {
@@ -201,7 +201,7 @@ static int test_socket_refcount(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 5: UDP endpoint enqueue/dequeue roundtrip
  *
  * Verifies the endpoint-based datagram queue used by the
@@ -209,7 +209,7 @@ static int test_socket_refcount(void) {
  * check payload, src addr, and src port match exactly.
  * Also verifies empty-queue returns ERR_TIMEOUT immediately
  * (no NIC poll needed since timeout=0).
- * ============================================================ */
+ **/
 static int test_udp_queue_roundtrip(void) {
     udp_endpoint_t ep;
     kmemset(&ep, 0, sizeof(ep));
@@ -280,14 +280,14 @@ static int test_udp_queue_roundtrip(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 6: E1000 device-ID model classification
  *
  * Verifies the e1000e/igb probe table used by nic_init(): every
  * supported device ID maps to the expected controller family
  * (legacy / e1000e / igb), and unknown IDs are not accepted as
  * legacy NICs. Guards the Phase 3.1 bare-metal NIC support.
- * ============================================================ */
+ **/
 static int test_e1000_model_table(void) {
     if (e1000_model_for_devid(E1000_DEV_82540EM) != E1000_MODEL_LEGACY) {
         kprintf("[TEST] e1000_model_table: FAIL — 82540EM not legacy\n");

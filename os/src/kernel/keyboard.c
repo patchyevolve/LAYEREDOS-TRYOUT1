@@ -1,7 +1,6 @@
 #include "kernel.h"
 #include "keyboard.h"
 #include "hal.h"
-
 #include "tty.h"
 static int diagnostic_tty;
 
@@ -42,6 +41,18 @@ static volatile int ctrl_pressed  = 0;
 static volatile int alt_pressed   = 0;
 static uint8_t extended_key;
 static uint8_t pause_bytes;
+
+void keyboard_push_char(char c) {
+    if (diagnostic_tty) {
+        if (c != 0x1b) tty_input_push(c);
+        return;
+    }
+    int next = (keybuf_head + 1) % KEYBUF_SIZE;
+    if (next != keybuf_tail) {
+        keybuf[keybuf_head] = c;
+        keybuf_head = next;
+    }
+}
 
 void keyboard_irq_handler(int_frame_t* frame, void* data) {
     (void)frame;
@@ -98,11 +109,7 @@ void keyboard_irq_handler(int_frame_t* frame, void* data) {
         return;
     }
     if (c) {
-        int next = (keybuf_head + 1) % KEYBUF_SIZE;
-        if (next != keybuf_tail) {
-            keybuf[keybuf_head] = c;
-            keybuf_head = next;
-        }
+        keyboard_push_char(c);
     }
 }
 
@@ -111,12 +118,15 @@ void keyboard_init(void) {
     extended_key = pause_bytes = 0;
 
     uint8_t status = inb(PS2_STATUS);
-    (void)status;
-
-    do {
-        if (inb(PS2_STATUS) & 1)
-            inb(PS2_DATA);
-    } while (inb(PS2_STATUS) & 1);
+    if (status == 0xff) {
+        kprintf("[KEYBOARD] PS/2 controller absent; leaving USB/serial input available\n");
+        return;
+    }
+    for (unsigned i = 0; i < 256 && (status & 1); i++) {
+        inb(PS2_DATA);
+        status = inb(PS2_STATUS);
+        if (status == 0xff) return;
+    }
 
     hal_irq_register(KB_IRQ, keyboard_irq_handler, NULL);
 

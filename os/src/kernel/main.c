@@ -24,6 +24,10 @@
 #include "syscall.h"
 #include "process.h"
 #include "keyboard.h"
+#include "xhci.h"
+#include "uhci.h"
+#include "usb.h"
+#include "usb_hid.h"
 #include "ata.h"
 #include "ahci.h"
 #include "nvme.h"
@@ -277,6 +281,15 @@ void kmain(uint64_t magic, uint64_t mb_info) {
     if (!boot_info_is_efi() || inb(0x64) != 0xff) keyboard_init();
     if (!opertur_diag_build) ata_init();
     pci_init();
+    xhci_init();
+    uhci_init();
+    usb_init();
+    if (uhci_present()) {
+        if (usb_enumerate(0) == 0) {
+            usb_hid_init();
+            usb_hid_keyboard_start();
+        }
+    }
     vfs_init();
     futex_init();
     epoll_init();
@@ -645,7 +658,18 @@ void kmain(uint64_t magic, uint64_t mb_info) {
      * Explicit acceptance fixtures run the installed hello ELF and reap it. */
     usb_presence_start();
 
-    /* ---- Start NIC poll thread before network services ---- */
+    /* Start USB HID poll thread when a UHCI controller is present. */
+    if (uhci_present()) {
+        extern void usb_hid_poll_thread(void* arg);
+        thread_t* up = thread_create(usb_hid_poll_thread, NULL,
+                                     THREAD_DEF_PRIO, "usb-hid-poll");
+        if (up) {
+            sched_add_thread(up);
+            kprintf("[USB] HID poll thread created\n");
+        }
+    }
+
+    /* Start NIC poll thread before network services */
     {
         thread_t* np = thread_create(nic_poll_thread, NULL, THREAD_DEF_PRIO, "nic-poll");
         if (np) {
@@ -655,7 +679,7 @@ void kmain(uint64_t magic, uint64_t mb_info) {
         }
     }
 
-    /* ---- Set up network services ---- */
+    /* Set up network services */
 
     /* Set up TCP echo listener on port 80 (IPv4) */
     tcp_conn_t* ls = tcp_listen(AF_INET, 80, on_tcp_echo_connect);

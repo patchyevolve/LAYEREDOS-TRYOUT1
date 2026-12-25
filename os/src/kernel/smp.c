@@ -555,9 +555,9 @@ uint64_t smp_get_tss_ist(int cpu, int ist_idx) {
     return per_cpu_data[cpu]->tss.ist[ist_idx];
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  CPU hotplug — offline/online a specific CPU                       */
-/* ------------------------------------------------------------------ */
+
 
 /* Hotplug IPI handler: called from interrupt_handler via IPI_VEC_OFFLINE.
  * Sets the CPU state to OFFLINE and forces a reschedule.

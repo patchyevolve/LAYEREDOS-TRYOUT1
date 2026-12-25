@@ -971,6 +971,30 @@ int vfs_mkdir(const char* path) {
     return vfs_create(trimmed,1);
 }
 
+/* Only the admitted first-boot console can enter this operation. Never
+ * follow a replacement /home, change an existing entry, or create elsewhere. */
+int vfs_create_setup_home(const char* name) {
+    if (!name || name[0] < 'a' || name[0] > 'z') return ERR_INVAL;
+    for (size_t i = 1; name[i]; ++i) {
+        char c = name[i];
+        if (i >= 31 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                          c == '_' || c == '-')) return ERR_INVAL;
+    }
+    int rc = mutex_lock(&vfs_create_lock, (uint64_t)-1);
+    if (rc) return rc;
+    vfs_node_t* parent = vfs_find_nofollow("/home");
+    vfs_stat_t st;
+    rc = ERR_PERM;
+    if (parent && parent->fs && !parent->fs->read_only && parent->fs->strict_dir_search &&
+        parent->fs->ops && parent->fs->ops->create_setup_home && parent->fs->ops->stat &&
+        !parent->fs->ops->stat(parent, &st) && st.uid == 0 && st.gid == 0 && !(st.mode & 022) &&
+        (st.flags & (OP_FILE_DIRECTORY | OP_FILE_SYMLINK)) == OP_FILE_DIRECTORY) {
+        rc = parent->fs->ops->create_setup_home(parent, name);
+    }
+    mutex_unlock(&vfs_create_lock);
+    return rc < 0 ? rc : ERR_OK;
+}
+
 static int vfs_remove(const char* path, int directory);
 
 int vfs_rmdir(const char* path) {

@@ -21,3 +21,6 @@ __pycache__/
 # Known local console captures
 /os/boot-final.txt
 /os/final.txt
+
+# Local development journal (not part of public source)
+/AGENTS.md

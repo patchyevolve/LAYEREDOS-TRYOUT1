@@ -1,5 +1,7 @@
 # Installing an OPERtur native command
 
+This guide packages a native command. For dependencies and repository setup, see [package repository](PKG_REPO.md). For what was verified when installing and authorizing packages, see [Verification](VERIFICATION.md); this guide does not define a general sudo policy.
+
 `tree` is an example native program, not a kernel builtin. Build it from the
 OPERtur tree with its native libc. A Linux binary is not an OPERtur program,
 even if both run on x86-64.

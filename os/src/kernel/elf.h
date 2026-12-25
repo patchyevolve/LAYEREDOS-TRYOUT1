@@ -11,6 +11,17 @@ struct process_t;
 #define ELF_EXEC        2
 #define ELF_DYN         3
 
+#define ELF_PIE_BASE           0x40000000ULL
+#define ELF_STACK_ASLR_BASE    0x60000000ULL
+
+/* Count page-aligned bases that fit the entire image below the stack guard. */
+static inline uint64_t elf_pie_slot_count(uint64_t image_end) {
+    const uint64_t window = ELF_STACK_ASLR_BASE - ELF_PIE_BASE;
+    if (!image_end || image_end > window) return 0;
+    uint64_t extent = (image_end + PAGE_SIZE - 1) & PAGE_MASK;
+    return (window - extent) / PAGE_SIZE + 1;
+}
+
 typedef struct {
     uint32_t  magic;
     uint8_t   cls;

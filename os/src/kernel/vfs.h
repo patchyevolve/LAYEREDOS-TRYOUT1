@@ -86,6 +86,7 @@ typedef struct vfs_file_ops {
     /* Most backends allocate each result; ramdisk returns tree-owned nodes. */
     int readdir_borrowed;
     int     (*create)(vfs_node_t* dir, const char* name, int is_dir);
+    int     (*create_setup_home)(vfs_node_t* dir, const char* name);
     int     (*unlink)(vfs_node_t* dir, const char* name);
     int     (*link)(vfs_node_t* dir, const char* name, vfs_node_t* target);
     int     (*rename)(vfs_node_t* old_dir, const char* old_name, vfs_node_t* new_dir, const char* new_name);
@@ -167,6 +168,7 @@ int  vfs_link(const char* target, const char* linkpath);
 int  vfs_rename(const char* oldpath, const char* newpath);
 int  vfs_rename_local(const char* dir, const char* old_name, const char* new_name);
 int  vfs_mkdir(const char* path);
+int  vfs_create_setup_home(const char* name);
 int  vfs_rmdir(const char* path);
 int  vfs_stat(const char* path, vfs_stat_t* st);
 int  vfs_ftruncate(int fd, uint64_t size);

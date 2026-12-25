@@ -312,7 +312,7 @@ void icmpv6_send_rs(void) {
     kprintf("[ICMPv6] RS sent: %d\n", e);
 }
 
-/* ── MLDv1 ─────────────────────────────────────────────────────────────── */
+/* MLDv1 */
 void mldv1_send_report(const uint8_t* group_addr) {
     if (!icmpv6_initialized) return;
     uint8_t buf[4 + 20]; /* hdr(4) + maxresp(2) + reserved(2) + addr(16) */

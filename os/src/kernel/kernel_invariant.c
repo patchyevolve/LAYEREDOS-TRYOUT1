@@ -8,9 +8,9 @@
 
 #ifndef NDEBUG
 
-/* ------------------------------------------------------------------ */
+
 /* Scheduler: walk run queues, verify rq_counts match linked-list     */
-/* ------------------------------------------------------------------ */
+
 
 static void sched_validate_rq(void) {
     if (!sched_running) return;
@@ -77,9 +77,9 @@ static void sched_validate_all(void) {
     }
 }
 
-/* ------------------------------------------------------------------ */
+
 /* PMM: verify per-CPU cache page_owner consistency                   */
-/* ------------------------------------------------------------------ */
+
 
 static void pmm_validate_pages(void) {
     /* Only check the current CPU's cache (hot path, avoid iterating all) */
@@ -101,13 +101,13 @@ static void pmm_validate_pages(void) {
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Socket: verify fd table integrity                                  */
-/* ------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ */
+/* Socket: verify fd table integrity                                  */
+
+
+
 /* Top-level: called from schedule() once per context switch          */
-/* ------------------------------------------------------------------ */
+
 
 void kernel_validate_invariants(void) {
     sched_validate_rq();

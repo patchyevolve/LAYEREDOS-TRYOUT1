@@ -6,7 +6,7 @@
  * shell.c — Interactive kernel shell
  *
  * Features
- * ────────
+ *
  *  • Full readline-style line editing  (backspace, arrow keys, Home/End)
  *  • 64-entry circular command history  (↑/↓ navigation, `history` command)
  *  • Tab completion  — commands AND VFS paths (files + directories)
@@ -62,9 +62,9 @@
 extern char _binary_build_user_program_elf_start[];
 extern char _binary_build_user_program_elf_end[];
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Internal state
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 #define SHELL_PROMPT   "\nOS> "
 
@@ -95,9 +95,9 @@ static int last_exit_code = 0;
 /* Script nesting depth */
 static int script_depth = 0;
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Pipe buffer helpers
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 void pipe_buf_write(pipe_buf_t* buf, const char* data, int len) {
     if (!buf) return;
@@ -128,9 +128,9 @@ static void cmd_printf(pipe_buf_t* out, const char* fmt, ...) {
     cmd_puts(out, tmp);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Environment variables
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 void shell_setenv(const char* name, const char* value) {
     for (int i = 0; i < env_count; i++) {
@@ -168,7 +168,7 @@ void shell_printenv(void) {
         kprintf("  %s=%s\n", env_vars[i].name, env_vars[i].val);
 }
 
-/* ── $VAR expansion ──────────────────────────────────────────────────────── */
+/* $VAR expansion */
 /* Expand $NAME in src into dst (dst_size includes NUL terminator).          */
 static void expand_vars(const char* src, char* dst, int dst_size) {
     int d = 0;
@@ -211,9 +211,9 @@ static void expand_vars(const char* src, char* dst, int dst_size) {
     dst[d] = '\0';
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Aliases
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 void shell_alias_set(const char* name, const char* value) {
     for (int i = 0; i < alias_count; i++) {
@@ -252,9 +252,9 @@ void shell_alias_list(void) {
         kprintf("  alias %s='%s'\n", aliases[i].name, aliases[i].value);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * History
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static void add_history(const char* line) {
     if (!line || !*line) return;
@@ -281,9 +281,9 @@ void shell_history_clear(void) {
     kprintf("History cleared.\n");
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Path helpers
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 /* Resolve a possibly-relative path against cwd into dst. */
 static void resolve_path(const char* path, char* dst, int dst_sz) {
@@ -325,9 +325,9 @@ static void resolve_path(const char* path, char* dst, int dst_sz) {
     kstrncpy(dst, tmp, dst_sz - 1);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Tokeniser + pipeline parser
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 typedef struct {
     char*  argv[SHELL_MAX_ARGS];
@@ -417,9 +417,9 @@ static int parse_pipeline(char* line, pipeline_stage_t stages[]) {
     return nstages;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Tab completion
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 typedef struct {
     const char* name;
@@ -549,9 +549,9 @@ static void do_tab_complete(void) {
     }
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Helper tasks (used by demo / compute commands)
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static void demo_task(void* arg) {
     int id = (int)(uint64_t)arg;
@@ -591,11 +591,11 @@ static void mutex_worker(void* arg) {
     kprintf("[Mutex %d] done (counter now %lu)\n", id, shared_counter);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Built-in command implementations
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
-/* ── help ──────────────────────────────────────────────────────────────── */
+/* help */
 static void cmd_help(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out,
@@ -613,7 +613,7 @@ static void cmd_help(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         SHELL_MAX_PIPE);
 }
 
-/* ── echo ──────────────────────────────────────────────────────────────── */
+/* echo */
 static void cmd_echo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     int newline = 1;
@@ -645,7 +645,7 @@ static void cmd_echo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── meminfo ───────────────────────────────────────────────────────────── */
+/* meminfo */
 static void cmd_meminfo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     uint64_t total = pmm_total_pages();
@@ -661,7 +661,7 @@ static void cmd_meminfo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
         free  * 4 / 1024, free,  total ? free  * 100 / total : 0);
 }
 
-/* ── ps ────────────────────────────────────────────────────────────────── */
+/* ps */
 static pipe_buf_t* ps_out_ptr;
 static void ps_cb(thread_t* t, void* ctx) {
     (void)ctx;
@@ -687,7 +687,7 @@ static void cmd_ps(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     sched_foreach(ps_cb, NULL);
 }
 
-/* ── top ───────────────────────────────────────────────────────────────── */
+/* top */
 static void cmd_top(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     uint64_t ticks   = hal_timer_get_ticks();
@@ -712,13 +712,13 @@ static void cmd_top(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
                    current_thread->priority, current_thread->total_ticks);
 }
 
-/* ── clear ─────────────────────────────────────────────────────────────── */
+/* clear */
 static void cmd_clear(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("\033[2J\033[H");
 }
 
-/* ── version ───────────────────────────────────────────────────────────── */
+/* version */
 static void cmd_version(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out,
@@ -729,7 +729,7 @@ static void cmd_version(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
         "Built: %s %s\n", OPERTUR_SOURCE_REV, __DATE__, __TIME__);
 }
 
-/* ── uname ─────────────────────────────────────────────────────────────── */
+/* uname */
 static void cmd_uname(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     int all = (argc == 1);
@@ -744,7 +744,7 @@ static void cmd_uname(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     cmd_puts(out, "\n");
 }
 
-/* ── reboot / poweroff / panic ─────────────────────────────────────────── */
+/* reboot / poweroff / panic */
 static void cmd_reboot(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     err_t err = init_power_request(OP_POWER_REBOOT);
@@ -762,7 +762,7 @@ static void cmd_panic(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kpanic("User-triggered panic for testing");
 }
 
-/* ── uptime ────────────────────────────────────────────────────────────── */
+/* uptime */
 static void cmd_uptime(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     uint64_t ticks   = hal_timer_get_ticks();
@@ -773,7 +773,7 @@ static void cmd_uptime(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
                hours, minutes % 60, seconds % 60, ticks);
 }
 
-/* ── stats ─────────────────────────────────────────────────────────────── */
+/* stats */
 static void cmd_stats(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out,
@@ -794,7 +794,7 @@ static void cmd_stats(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
                    current_thread->priority, current_thread->total_ticks);
 }
 
-/* ── demo ──────────────────────────────────────────────────────────────── */
+/* demo */
 static void cmd_demo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("Starting demo: creating 3 tasks...\n");
@@ -806,7 +806,7 @@ static void cmd_demo(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kprintf("Demo threads scheduled.\n");
 }
 
-/* ── compute ───────────────────────────────────────────────────────────── */
+/* compute */
 static void cmd_compute(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     int n = 3;
@@ -824,7 +824,7 @@ static void cmd_compute(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     }
 }
 
-/* ── mutex ─────────────────────────────────────────────────────────────── */
+/* mutex */
 static void cmd_mutex(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("Mutex contention test: 5 threads\n");
@@ -988,7 +988,7 @@ static void cmd_condtest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
 }
 #endif
 
-/* ── event ─────────────────────────────────────────────────────────────── */
+/* event */
 static void cmd_event(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("Event bus stress test: publishing 100 events...\n");
@@ -999,7 +999,7 @@ static void cmd_event(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kprintf("Published. Total events: %lu\n", eventbus_count());
 }
 
-/* ── cleanup ───────────────────────────────────────────────────────────── */
+/* cleanup */
 static void cmd_cleanup(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     uint32_t before = sched_thread_count();
@@ -1007,7 +1007,7 @@ static void cmd_cleanup(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     kprintf("Threads: %u → %u after reaping\n", before, sched_thread_count());
 }
 
-/* ── kill ──────────────────────────────────────────────────────────────── */
+/* kill */
 static void cmd_kill(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: kill [-signal] <pid>\n"); return; }
@@ -1029,7 +1029,7 @@ static void cmd_kill(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── bg, fg, jobs ─────────────────────────────────────────────────────── */
+/* bg, fg, jobs */
 #define SHELL_MAX_JOBS 16
 static struct {
     pid_t pid;
@@ -1130,7 +1130,7 @@ static void cmd_jobs(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (!found) cmd_puts(out, "No jobs.\n");
 }
 
-/* ── nice ──────────────────────────────────────────────────────────────── */
+/* nice */
 static void cmd_nice(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 3) { kprintf("Usage: nice <thread_id> <priority>\n"); return; }
@@ -1144,7 +1144,7 @@ static void cmd_nice(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kprintf("Thread %lu priority set to %d\n", tid, prio);
 }
 
-/* ── fault ─────────────────────────────────────────────────────────────── */
+/* fault */
 static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc==2 && !kstrcmp(args[1],"pressure")) {
@@ -1197,7 +1197,7 @@ static void cmd_fault(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── usermode / elfload / run ──────────────────────────────────────────── */
+/* usermode / elfload / run */
 static void cmd_usermode(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     process_t* proc = process_create("usermode", 0);
@@ -1298,13 +1298,13 @@ static void cmd_run(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     cmd_run_mode(args, argc, 1);
 }
 
-/* ── pwd ───────────────────────────────────────────────────────────────── */
+/* pwd */
 static void cmd_pwd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out, "%s\n", cwd);
 }
 
-/* ── cd ────────────────────────────────────────────────────────────────── */
+/* cd */
 static void cmd_cd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     const char* dest = (argc < 2) ? "/" : args[1];
@@ -1316,7 +1316,7 @@ static void cmd_cd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kstrncpy(cwd, resolved, SHELL_LINE_BUF - 1);
 }
 
-/* ── ls ────────────────────────────────────────────────────────────────── */
+/* ls */
 static void cmd_ls(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     const char* path  = cwd;
@@ -1386,7 +1386,7 @@ static void cmd_ls(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── cat ───────────────────────────────────────────────────────────────── */
+/* cat */
 static void cmd_cat(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (in && in->len > 0 && argc < 2) {
         if (out) pipe_buf_write(out, in->data, in->len);
@@ -1410,7 +1410,7 @@ static void cmd_cat(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (!out) kputchar('\n');
 }
 
-/* ── head / tail ───────────────────────────────────────────────────────── */
+/* head / tail */
 static void cmd_head(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     int n = 10;
     const char* path = NULL;
@@ -1483,7 +1483,7 @@ static void cmd_tail(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── wc ────────────────────────────────────────────────────────────────── */
+/* wc */
 static void cmd_wc(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     char buf[4096]; int blen = 0;
     if (in && in->len > 0) {
@@ -1511,7 +1511,7 @@ static void cmd_wc(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     cmd_printf(out, "  %6d lines  %6d words  %6d chars\n", lines, words, chars);
 }
 
-/* ── grep (simple substring search) ───────────────────────────────────── */
+/* grep (simple substring search) */
 static void cmd_grep(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (argc < 2) { cmd_puts(out, "Usage: grep <pattern> [file]\n"); return; }
     const char* pat = args[1];
@@ -1547,7 +1547,7 @@ static void cmd_grep(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── find ──────────────────────────────────────────────────────────────── */
+/* find */
 static void find_recurse(const char* dir_path, const char* name_pat,
                          pipe_buf_t* out, int depth) {
     if (depth > 16) return;
@@ -1584,7 +1584,7 @@ static void cmd_find(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     find_recurse(rp, name, out, 0);
 }
 
-/* ── cp ────────────────────────────────────────────────────────────────── */
+/* cp */
 static int file_copy(const char* src, const char* dst, const char* command) {
     int fdsrc = vfs_open(src, O_RDONLY);
     if (fdsrc < 0) { kprintf("%s: '%s' not found\n", command, src); return 0; }
@@ -1626,7 +1626,7 @@ static void cmd_cp(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (file_copy(src, dst, "cp")) kprintf("cp: '%s' -> '%s'\n", src, dst);
 }
 
-/* ── mv ────────────────────────────────────────────────────────────────── */
+/* mv */
 static void cmd_mv(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 3) { kprintf("Usage: mv <src> <dst>\n"); return; }
@@ -1641,7 +1641,7 @@ static void cmd_mv(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     else kprintf("mv: rename failed (%d)\n", err);
 }
 
-/* ── ln ────────────────────────────────────────────────────────────────── */
+/* ln */
 static void cmd_ln(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 3) { kprintf("Usage: ln [-s] <target> <link>\n"); return; }
@@ -1665,7 +1665,7 @@ static void cmd_ln(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── readlink ──────────────────────────────────────────────────────────── */
+/* readlink */
 static void cmd_readlink(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { cmd_puts(out, "Usage: readlink <path>\n"); return; }
@@ -1678,7 +1678,7 @@ static void cmd_readlink(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
         cmd_printf(out, "readlink: %s: not a symlink\n", args[1]);
 }
 
-/* ── touch ─────────────────────────────────────────────────────────────── */
+/* touch */
 static void cmd_touch(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: touch <path>\n"); return; }
@@ -1690,7 +1690,7 @@ static void cmd_touch(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── mkdir ─────────────────────────────────────────────────────────────── */
+/* mkdir */
 static void cmd_mkdir(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: mkdir <path>\n"); return; }
@@ -1700,7 +1700,7 @@ static void cmd_mkdir(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── chmod ────────────────────────────────────────────────────────────── */
+/* chmod */
 static void cmd_chmod(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 3) { cmd_puts(out, "Usage: chmod <mode> <path>\n"); return; }
@@ -1728,7 +1728,7 @@ static void cmd_chmod(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         cmd_printf(out, "chmod: failed for '%s'\n", rp);
 }
 
-/* ── lock ─────────────────────────────────────────────────────────────── */
+/* lock */
 static void cmd_lock(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { cmd_puts(out, "Usage: lock <path>\n"); return; }
@@ -1739,7 +1739,7 @@ static void cmd_lock(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         cmd_printf(out, "lock: '%s' not found\n", rp);
 }
 
-/* ── unlock ───────────────────────────────────────────────────────────── */
+/* unlock */
 static void cmd_unlock(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { cmd_puts(out, "Usage: unlock <path>\n"); return; }
@@ -1750,7 +1750,7 @@ static void cmd_unlock(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         cmd_printf(out, "unlock: '%s' not found\n", rp);
 }
 
-/* ── edit (simple line-based editor) ──────────────────────────────────── */
+/* edit (simple line-based editor) */
 #define EDIT_MAX_LINES 512
 #define EDIT_MAX_LINE  256
 
@@ -1888,7 +1888,7 @@ static void cmd_edit(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         cmd_puts(out, "edit: unsaved changes discarded\n");
 }
 
-/* ── rmdir ─────────────────────────────────────────────────────────────── */
+/* rmdir */
 static void cmd_rmdir(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: rmdir <path>\n"); return; }
@@ -1898,7 +1898,7 @@ static void cmd_rmdir(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── rm ────────────────────────────────────────────────────────────────── */
+/* rm */
 static void cmd_rm(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: rm <path> [path...]\n"); return; }
@@ -1908,7 +1908,7 @@ static void cmd_rm(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── stat ──────────────────────────────────────────────────────────────── */
+/* stat */
 static void cmd_statcmd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { cmd_puts(out, "Usage: stat <path>\n"); return; }
@@ -1938,7 +1938,7 @@ static void cmd_statcmd(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     }
 }
 
-/* ── writefile ─────────────────────────────────────────────────────────── */
+/* writefile */
 static void cmd_writefile(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)out;
     if (argc < 2) { kprintf("Usage: writefile <path> [text...]\n"); return; }
@@ -1962,7 +1962,7 @@ static void cmd_writefile(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out
     kprintf(ok ? "writefile: ok\n" : "writefile: failed (disk full or write error)\n");
 }
 
-/* ── kbtest ────────────────────────────────────────────────────────────── */
+/* kbtest */
 static void cmd_kbtest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     kprintf("Keyboard test (ESC to exit):\n");
@@ -1974,7 +1974,7 @@ static void cmd_kbtest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     kprintf("\nDone.\n");
 }
 
-/* ── atatest ────────────────────────────────────────────────────────────── */
+/* atatest */
 static void cmd_atatest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     for (int i = 0; i < 4; i++) {
@@ -1986,7 +1986,7 @@ static void cmd_atatest(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     }
 }
 
-/* ── format / mount ────────────────────────────────────────────────────── */
+/* format / mount */
 static void cmd_format(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     block_dev_t* bdev = block_find("ramdisk");
@@ -2059,7 +2059,7 @@ static void cmd_fsck(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
         kprintf("fsck: found errors (%d)\n", e);
 }
 
-/* ── df (disk free) ────────────────────────────────────────────────────── */
+/* df (disk free) */
 static void cmd_df(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
     cmd_printf(out, "%-16s %12s %12s %12s %5s  %s\n",
@@ -2110,7 +2110,7 @@ static void cmd_df(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── du (disk usage) ───────────────────────────────────────────────────── */
+/* du (disk usage) */
 static void du_recurse(const char* path, uint64_t* total, pipe_buf_t* out, int depth) {
     if (depth > 20) return;
     vfs_stat_t st;
@@ -2141,9 +2141,9 @@ static void cmd_du(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     cmd_printf(out, "%llu\t%s\n", total, target);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Line processing + background execution
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 /* Forward decls for pipeline executor (defined after command table) */
 static void exec_stage(pipeline_stage_t* st, pipe_buf_t* pipe_in, pipe_buf_t* pipe_out);
@@ -2195,7 +2195,7 @@ static void process_line(const char* line) {
     exec_pipeline(stages, nstages);
 }
 
-/* ── time (execution timer) ────────────────────────────────────────────────── */
+/* time (execution timer) */
 static void cmd_time(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { cmd_printf(out, "Usage: time <command> [args...]\n"); return; }
@@ -2214,7 +2214,7 @@ static void cmd_time(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     cmd_printf(out, "\nreal\t%llu.%03llus\n", ms / 1000, ms % 1000);
 }
 
-/* ── mount ─────────────────────────────────────────────────────────────────── */
+/* mount */
 static void cmd_mount(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc >= 2 && args[1][0] != '-') {
@@ -2233,13 +2233,13 @@ static void cmd_mount(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ── umount ───────────────────────────────────────────────────────────────── */
+/* umount */
 static void cmd_umount(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in; (void)out;
     cmd_printf(out, "umount: not yet implemented (no VFS unmount API)\n");
 }
 
-/* ── history ───────────────────────────────────────────────────────────── */
+/* history */
 static void cmd_history(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc > 1 && kstrcmp(args[1], "-c") == 0) {
@@ -2250,7 +2250,7 @@ static void cmd_history(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
         cmd_printf(out, "  %3d  %s\n", i + 1, history[i % SHELL_HISTORY]);
 }
 
-/* ── alias / unalias ───────────────────────────────────────────────────── */
+/* alias / unalias */
 static void cmd_alias(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) {
@@ -2284,7 +2284,7 @@ static void cmd_unalias(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) 
     shell_alias_del(args[1]);
 }
 
-/* ── set / unset / printenv ────────────────────────────────────────────── */
+/* set / unset / printenv */
 static void cmd_set(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in;
     if (argc < 2) { shell_printenv(); return; }
@@ -2307,7 +2307,7 @@ static void cmd_printenv(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
         cmd_printf(out, "%s=%s\n", env_vars[i].name, env_vars[i].val);
 }
 
-/* ── source ────────────────────────────────────────────────────────────── */
+/* source */
 static void cmd_source(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     if (argc < 2) { kprintf("Usage: source <script>\n"); return; }
@@ -2315,7 +2315,7 @@ static void cmd_source(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     if (shell_source(rp) < 0) kprintf("source: error in '%s'\n", rp);
 }
 
-/* ── type ─────────────────────────────────────────────────────────────── */
+/* type */
 static void cmd_type(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)in; (void)out;
     for (int i = 1; i < argc; i++) {
@@ -2350,9 +2350,9 @@ static void cmd_type(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     }
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Network commands
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static void cmd_nicstat(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out) {
     (void)args; (void)argc; (void)in;
@@ -2455,9 +2455,9 @@ static void cmd_arp_test(char** args, int argc, pipe_buf_t* in, pipe_buf_t* out)
     }
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Command table
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static shell_cmd_t commands[] = {
     {"help",      cmd_help,      "Show command overview"},
@@ -2545,9 +2545,9 @@ static shell_cmd_t commands[] = {
     {NULL, NULL, NULL}
 };
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Pipeline executor
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static int shell_package_stat(const char* path, unsigned flags, unsigned mode) {
     vfs_node_t* node = vfs_find_nofollow(path);
@@ -2748,9 +2748,9 @@ static void exec_pipeline(pipeline_stage_t* stages, int nstages) {
     kfree(bufs);
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Script / source
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 int shell_source(const char* path) {
     if (script_depth >= SHELL_SCRIPT_DEPTH) {
@@ -2779,9 +2779,9 @@ int shell_source(const char* path) {
     return 0;
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * Line editor
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 static void redraw_suffix(void) {
     for (int i = line_pos; i < line_len; i++) kputchar(line_buf[i]);
@@ -2873,9 +2873,9 @@ static void editor_delete_word_left(void) {
     for (int i = line_pos; i < line_len; i++) kprintf("\b");
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
+/*
  * shell_init / shell_run
- * ══════════════════════════════════════════════════════════════════════════ */
+ **/
 
 void shell_init(void) {
     shell_setenv("OS",   "OPERtur");
@@ -2938,6 +2938,16 @@ int shell_console_claim(process_t* self) {
     }
     spinlock_release(&session_console_lock, flags);
     return result;
+}
+
+int shell_console_setup_home(process_t* self, const char* name) {
+    if (!self || self->uid || self->euid || self->ppid != 1 ||
+        self->pid != self->pgid || self->thread_count != 1 || self->no_new_privs ||
+        kstrcmp(self->exe_path, "/login-console.elf") ||
+        !__atomic_load_n(&session_login_required, __ATOMIC_ACQUIRE) ||
+        self->pid != __atomic_load_n(&session_console_pid, __ATOMIC_ACQUIRE) ||
+        !trusted_boot_file("/etc/opertu-first-boot")) return ERR_PERM;
+    return vfs_create_setup_home(name);
 }
 
 int shell_console_enter_user(process_t* self, uint32_t uid, uint32_t gid) {
@@ -3256,11 +3266,11 @@ void shell_run(void) {
          * controls recovery prompt restoration. */
         if (__atomic_exchange_n(&session_console_released, 0, __ATOMIC_ACQ_REL))
             kprintf("\nRecovery console restored.\n" SHELL_PROMPT);
-        if (!hal_uart_data_available()) {
+        if (!hal_uart_data_available() && !keyboard_data_available()) {
             thread_sleep(10);
             continue;
         }
-        int c = hal_uart_getchar();
+        int c = hal_uart_data_available() ? hal_uart_getchar() : keyboard_getchar();
         if (c < 0) { thread_yield(); continue; }
 
         if (c == 0x1B) {

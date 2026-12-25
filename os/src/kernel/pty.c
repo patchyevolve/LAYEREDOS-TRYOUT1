@@ -25,7 +25,7 @@
  * slave_fd duped onto 0/1/2.
  */
 
-/* ── PTY control block ────────────────────────────────────────────────── */
+/* PTY control block */
 
 typedef struct pty {
     int used;
@@ -71,7 +71,7 @@ typedef struct pty {
 static pty_t pty_pool[PTY_MAX];
 static spinlock_t pty_pool_lock;
 
-/* ── Forward declarations ──────────────────────────────────────────────── */
+/* Forward declarations */
 
 static int  pty_master_open(vfs_node_t* node);
 static int  pty_master_close(vfs_node_t* node);
@@ -86,7 +86,7 @@ static int  pty_slave_ioctl(vfs_node_t* node, uint64_t request, void* argp);
 static int  pty_master_poll(vfs_node_t* node, int events, int* revents);
 static int  pty_slave_poll(vfs_node_t* node, int events, int* revents);
 
-/* ── VFS file operations ──────────────────────────────────────────────── */
+/* VFS file operations */
 
 static vfs_file_ops_t pty_master_ops = {
     .open  = pty_master_open,
@@ -115,7 +115,7 @@ static vfs_fs_t pty_slave_fs = {
     .ops  = &pty_slave_ops,
 };
 
-/* ── Initialisation ────────────────────────────────────────────────────── */
+/* Initialisation */
 
 void pty_init(void) {
     kmemset(pty_pool, 0, sizeof(pty_pool));
@@ -123,7 +123,7 @@ void pty_init(void) {
     kprintf("[PTY] Pseudo-terminal subsystem initialized (%d slots)\n", PTY_MAX);
 }
 
-/* ── PTY allocation / deallocation ────────────────────────────────────── */
+/* PTY allocation / deallocation */
 
 static pty_t* pty_alloc(void) {
     cpu_flags_t _sflags;
@@ -162,7 +162,7 @@ static void pty_free(pty_t* p) {
     p->slave_node = NULL;
 }
 
-/* ── Check if background process (helper for slave read/write) ────────── */
+/* Check if background process (helper for slave read/write) */
 
 static int pty_is_bg(pty_t* p) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
@@ -172,7 +172,7 @@ static int pty_is_bg(pty_t* p) {
     return (proc->pgid != fg) ? 1 : 0;
 }
 
-/* ── Send signal to foreground process group of this PTY ──────────────── */
+/* Send signal to foreground process group of this PTY */
 
 static void pty_signal_fg(pty_t* p, int sig) {
     uint64_t pgid = p->fg_pgid;
@@ -180,7 +180,7 @@ static void pty_signal_fg(pty_t* p, int sig) {
     signal_send_pgid((pid_t)pgid, sig);
 }
 
-/* ── Master operations ─────────────────────────────────────────────────── */
+/* Master operations */
 
 static int pty_master_open(vfs_node_t* node) {
     (void)node;
@@ -244,7 +244,7 @@ static int64_t pty_master_write(vfs_node_t* node, const void* buf, uint64_t coun
     return (int64_t)written;
 }
 
-/* ── Slave raw byte read (internal, used by line discipline) ──────────── */
+/* Slave raw byte read (internal, used by line discipline) */
 
 static char pty_read_raw_byte(pty_t* p) {
     for (;;) {
@@ -262,7 +262,7 @@ static char pty_read_raw_byte(pty_t* p) {
     }
 }
 
-/* ── Slave line discipline (canonical mode processing) ─────────────────── */
+/* Slave line discipline (canonical mode processing) */
 
 static int pty_process_canon(pty_t* p, char* buf, uint64_t count) {
     int nread = 0;
@@ -363,7 +363,7 @@ static int pty_process_canon(pty_t* p, char* buf, uint64_t count) {
     }
 }
 
-/* ── Slave operations ──────────────────────────────────────────────────── */
+/* Slave operations */
 
 static int pty_slave_open(vfs_node_t* node) {
     (void)node;
@@ -493,7 +493,7 @@ static int pty_slave_ioctl(vfs_node_t* node, uint64_t request, void* argp) {
     }
 }
 
-/* ── PTY poll ──────────────────────────────────────────────────────────── */
+/* PTY poll */
 
 static int pty_master_poll(vfs_node_t* node, int events, int* revents) {
     pty_t* p = (pty_t*)node->private_data;
@@ -532,7 +532,7 @@ static int pty_slave_poll(vfs_node_t* node, int events, int* revents) {
     return 0;
 }
 
-/* ── PTY pair creation (allocates FDs for master + slave) ──────────────── */
+/* PTY pair creation (allocates FDs for master + slave) */
 
 int pty_pair_create(int fds[2]) {
     pty_t* p = pty_alloc();

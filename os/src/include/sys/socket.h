@@ -16,6 +16,7 @@
 #define SOL_TCP      6
 #define SO_REUSEADDR 2
 #define SO_KEEPALIVE 9
+#define SO_PEERCRED  17
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
 #define IPV6_V6ONLY  26

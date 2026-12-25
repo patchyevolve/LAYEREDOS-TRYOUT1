@@ -292,7 +292,7 @@ const char* ata_drive_model(uint8_t drive) {
     return (drive < 4) ? drives[drive].model : NULL;
 }
 
-/* ---- Block device wrapper ---- */
+/* Block device wrapper */
 
 static err_t ata_blk_read(block_dev_t* dev, uint64_t lba, uint8_t count, void* buf) {
     uint8_t drive_idx = (uint8_t)(uintptr_t)dev->private_data;

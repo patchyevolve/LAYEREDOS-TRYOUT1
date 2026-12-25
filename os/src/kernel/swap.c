@@ -12,8 +12,8 @@ static spinlock_t swap_lock;
 
 err_t swap_init(void) {
     spinlock_init(&swap_lock, "swap_lock");
-    /* Allocate physical pages for swap backing store.
-     * Use 4 pages = 16KB = 4 swap slots for now. */
+    /* Swap slots are backed by physical RAM, not a disk.
+     * Initialization reserves the backing pool up front. */
     swap_nslots = 4;
     swap_pool_phys = pmm_alloc_pages(swap_nslots);
     if (!swap_pool_phys) {

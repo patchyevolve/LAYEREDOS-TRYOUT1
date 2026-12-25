@@ -14,13 +14,13 @@
 
 #ifdef SECURITY_SELF_TEST
 
-/* ============================================================
+/*
  * Test 1: Syscall argument validation — bad fd values
  *
  * Verifies that all VFS operations reject invalid file
  * descriptors with a negative return value. Fuze against
  * kernel crashes from fd -1 or out-of-range values.
- * ============================================================ */
+ **/
 static int test_syscall_bad_fd(void) {
     char buf[16];
 
@@ -47,13 +47,13 @@ static int test_syscall_bad_fd(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: Syscall argument validation — NULL buffer rejection
  *
  * Verifies that copy_from_user / copy_to_user reject NULL
  * pointers and return ERR_FAULT. Also verifies zero-length
  * copies are handled cleanly.
- * ============================================================ */
+ **/
 static int test_syscall_null_buf(void) {
     char buf[16];
     void* user_addr = (void*)0x50000000;
@@ -88,14 +88,14 @@ static int test_syscall_null_buf(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: Kernel/user pointer checks
  *
  * Verifies that is_user_range_valid rejects kernel-range
  * addresses, NULL, underflow/overflow cases, and zero
  * lengths. Cannot call is_user_range_valid directly (static
  * in syscall.c), so tested via copy_from_user which calls it.
- * ============================================================ */
+ **/
 static int test_user_ptr_checks(void) {
     char buf[16];
 
@@ -125,7 +125,7 @@ static int test_user_ptr_checks(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: File permission enforcement
  *
  * Verifies the VFS layer enforces open-mode restrictions:
@@ -136,7 +136,7 @@ static int test_user_ptr_checks(void) {
  * O_WRONLY on a mode-0444 file.
  *
  * This test runs AFTER SFS is mounted (enforced from main.c).
- * ============================================================ */
+ **/
 static int test_file_permissions(void) {
     const char* path = "/__sec_perm_test.txt";
     const char* data = "hello";
@@ -195,7 +195,7 @@ static int test_file_permissions(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 5: Process memory isolation
  *
  * Verifies that forked processes have independent address
@@ -208,7 +208,7 @@ static int test_file_permissions(void) {
  * teardown issues in test context). The process table has
  * ample slots — a few leaked entries are acceptable for a
  * one-shot boot-time self-test.
- * ============================================================ */
+ **/
 static int test_process_memory_isolation(void) {
     process_t* parent = process_create("sec-parent", 1);
     ASSERT_NOT_NULL(parent, "parent process_create failed");
@@ -260,7 +260,7 @@ static int test_process_memory_isolation(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 6: Stack canary verification
  *
  * Verifies that -fstack-protector-strong is active by
@@ -268,7 +268,7 @@ static int test_process_memory_isolation(void) {
  * non-zero value. This is an indirect verification — the
  * compiler inserts canary checks at compile time, so the
  * guard value's existence proves the feature is linked in.
- * ============================================================ */
+ **/
 static int test_stack_canary(void) {
     extern uintptr_t __stack_chk_guard;
 
@@ -281,7 +281,7 @@ static int test_stack_canary(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 7: VFS fd mode enforcement (edge cases)
  *
  * Verifies edge cases for the VFS access-mode check:
@@ -291,7 +291,7 @@ static int test_stack_canary(void) {
  *   - Unused fd returns -1 (not a permission error)
  *
  * Uses vfs_get_fd_table to read raw fd flags for validation.
- * ============================================================ */
+ **/
 static int test_vfs_fd_mode_enforcement(void) {
     const char* path = "/__sec_mode_test.txt";
     int fd;
@@ -338,14 +338,14 @@ static int test_vfs_fd_mode_enforcement(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 8: Capability system
  *
  * Verifies:
  *   - cap_check returns 1 for held capabilities
  *   - Dropping a capability makes cap_check return 0
  *   - Process starts with all capabilities (CAP_ALL)
- * ============================================================ */
+ **/
 static int test_cap_system(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
 
@@ -376,12 +376,12 @@ static int test_cap_system(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 9: Fork limit enforcement
  *
  * Verifies that a process with fork_limit=0 cannot fork,
  * and that fork_count is correctly incremented/decremented.
- * ============================================================ */
+ **/
 static int test_fork_limit(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
 
@@ -449,14 +449,14 @@ static int test_fork_limit(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 10: Audit logging
  *
  * Verifies:
  *   - audit_log writes an entry
  *   - audit_read_next retrieves the entry
  *   - Event type and data match
- * ============================================================ */
+ **/
 static int test_audit_log(void) {
     /* Drain any prior boot events */
     {   audit_entry_t _e;
@@ -492,14 +492,14 @@ static int test_audit_log(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 11: UID/GID syscalls
  *
  * Verifies:
  *   - getuid/geteuid return 0 (root) for init/boot process
  *   - setuid can drop to non-root
  *   - getgid/getegid work
- * ============================================================ */
+ **/
 static int test_uid_gid(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) {
@@ -523,14 +523,14 @@ static int test_uid_gid(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 12: DAC permission model
  *
  * Verifies:
  *   - vfs_access_check allows root to do anything
  *   - vfs_access_check respects mode bits for non-root
  *   - mode=0 (unset) allows everything
- * ============================================================ */
+ **/
 static int test_dac_permissions(void) {
     const char* path = "/__sec_dac_test.txt";
     int fd;
@@ -590,11 +590,11 @@ static int test_dac_permissions(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 13: Syscall filtering
  *
  * Verifies that setting a syscall mask blocks blocked calls.
- * ============================================================ */
+ **/
 static int test_syscall_filtering(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) {
@@ -620,12 +620,12 @@ static int test_syscall_filtering(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 14: SHA-256 hash
  *
  * Verifies SHA-256 produces correct known digest.
  * Test vector: empty string
- * ============================================================ */
+ **/
 static int test_sha256(void) {
     uint8_t hash[SHA256_DIGEST_SIZE];
     sha256((const uint8_t*)"", 0, hash);
@@ -655,11 +655,11 @@ static int test_sha256(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 15: getrandom
  *
  * Verifies random_get_bytes produces non-deterministic output.
- * ============================================================ */
+ **/
 static int test_getrandom(void) {
     uint8_t buf1[16], buf2[16];
 
@@ -680,9 +680,9 @@ static int test_getrandom(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 16a: Direct unix ring buffer test (debug)
- * ============================================================ */
+ **/
 /* Static buffers for ring-buffer self-test (avoids large-kmalloc path) */
 static uint8_t test_buf_a[sizeof(unix_buf_t)] __attribute__((aligned(64)));
 static uint8_t test_buf_b[sizeof(unix_buf_t)] __attribute__((aligned(64)));
@@ -716,14 +716,14 @@ static int test_unix_buf_direct(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 16b: socketpair (AF_UNIX IPC)
  *
  * Verifies:
  *   - unix_socketpair creates two connected fds
  *   - data sent on one fd is received on the other
  *   - SO_PEERCRED returns peer credentials
- * ============================================================ */
+ **/
 static int test_socketpair(void) {
     int sv[2];
     int ret = unix_socketpair(sv);
@@ -785,14 +785,14 @@ static int test_socketpair(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 17: PR_SET_NO_NEW_PRIVS
  *
  * Verifies:
  *   - Process starts with no_new_privs=0
  *   - Setting to 1 works
  *   - Cannot be unset (irreversible)
- * ============================================================ */
+ **/
 static int test_no_new_privs(void) {
     process_t* proc = current_thread ? current_thread->proc : NULL;
     if (!proc) {
@@ -817,14 +817,14 @@ static int test_no_new_privs(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 18: Secure boot / signed binaries
  *
  * Verifies:
  *   - secure_boot_check accepts known-good embedded ELF
  *   - secure_boot_check rejects unknown binary data
  *   - Disabling secure boot allows unknown data
- * ============================================================ */
+ **/
 static int test_secure_boot(void) {
     /* Test 1: known-good embedded ELF should pass */
     extern char _binary_build_user_program_elf_start[];

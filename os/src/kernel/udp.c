@@ -118,7 +118,7 @@ int udp_sendto_from(int af,const uint8_t* source,const void* dst_ip,uint16_t dst
     return (int)len;
 }
 
-/* ---- Endpoint API ---- */
+/* Endpoint API */
 
 int udp_bind_endpoint(int af, const uint8_t* addr, uint16_t port,
                        int recv_timeout, int send_timeout, int ipv6only) {
@@ -296,7 +296,7 @@ int udp_endpoint_dequeue(udp_endpoint_t* ep, uint8_t* buf, uint32_t size,
     }
 }
 
-/* ---- Packet handling ---- */
+/* Packet handling */
 
 static void udp_handle_common(int af, const void* src_ip, const void* dst_ip,
                                const uint8_t* data, uint32_t len) {

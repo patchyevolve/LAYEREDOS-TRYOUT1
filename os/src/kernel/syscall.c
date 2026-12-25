@@ -1479,7 +1479,7 @@ static uint64_t sys_pty_pair(int_frame_t* frame) {
     return 0;
 }
 
-/* ---- Socket syscalls ---- */
+/* Socket syscalls */
 
 /* Translate user-space AF_* to kernel AF_* */
 static int af_from_user(int user_af) {
@@ -2038,20 +2038,22 @@ static uint64_t sys_getrandom(int_frame_t* frame) {
     unsigned int flags = (unsigned int)frame->rdx;
     (void)flags;
     if (!count) return 0;
-    if (!is_user_range_valid((uint64_t)buf, count))
+    if (check_user_write(buf, count))
         return (uint64_t)(int64_t)ERR_FAULT;
-    /* Generate directly into user buffer (SMAP-safe) */
+    /* Use the checked copy path, including SMAP and write protection. */
     uint8_t tmp[64];
     size_t written = 0;
     while (written < count) {
         size_t chunk = count - written;
         if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
         random_get_bytes(tmp, chunk);
-        smap_disable();
-        kmemcpy((uint8_t*)buf + written, tmp, chunk);
-        smap_enable();
+        if (copy_to_user((uint8_t*)buf + written, tmp, chunk)) {
+            kmemset(tmp, 0, sizeof tmp);
+            return written ? written : (uint64_t)(int64_t)ERR_FAULT;
+        }
         written += chunk;
     }
+    kmemset(tmp, 0, sizeof tmp);
     return written;
 }
 
@@ -2087,17 +2089,18 @@ static uint64_t sys_socketpair(int_frame_t* frame) {
     if (type != 1)  return (uint64_t)(int64_t)ERR_INVAL;  /* SOCK_STREAM only */
     (void)protocol;
 
-    if (!is_user_range_valid((uint64_t)user_sv, 2 * sizeof(int)))
+    if (check_user_write(user_sv, 2 * sizeof(int)))
         return (uint64_t)(int64_t)ERR_FAULT;
 
     int sv[2];
     int ret = unix_socketpair(sv);
     if (ret < 0) return (uint64_t)(int64_t)ret;
 
-    smap_disable();
-    user_sv[0] = sv[0];
-    user_sv[1] = sv[1];
-    smap_enable();
+    if (copy_to_user(user_sv, sv, sizeof sv)) {
+        sock_unregister(sv[0]);
+        sock_unregister(sv[1]);
+        return (uint64_t)(int64_t)ERR_FAULT;
+    }
     return 0;
 }
 
@@ -2544,6 +2547,17 @@ static uint64_t sys_console_enter_user(int_frame_t* frame) {
                                                        (uint32_t)frame->rsi);
 }
 
+extern int shell_console_setup_home(process_t* self, const char* name);
+static uint64_t sys_console_setup_home(int_frame_t* frame) {
+    process_t* self = current_thread ? current_thread->proc : NULL;
+    char name[32];
+    if (!self || self->uid || self->euid) return (uint64_t)(int64_t)ERR_PERM;
+    /* This operand is an account name, never a filesystem path. */
+    int e = copy_path_from_user((const char*)frame->rdi, name, sizeof name);
+    if (e) return (uint64_t)(int64_t)e;
+    return (uint64_t)(int64_t)shell_console_setup_home(self, name);
+}
+
 extern int shell_console_restart(process_t* self);
 
 static uint64_t sys_console_restart(int_frame_t* frame) {
@@ -2745,6 +2759,7 @@ static syscall_fn syscall_table[] = {
     sys_console_enter_user,        /* 128 */
     sys_console_restart,           /* 129 */
     sys_rename_local,              /* 130 */
+    sys_console_setup_home,        /* 131 */
 };
 
 void syscall_init(void) {

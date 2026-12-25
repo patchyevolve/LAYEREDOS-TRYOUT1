@@ -1,5 +1,7 @@
 # Opt-in service runner
 
+This guide describes configuration and behavior. For exercised restart, dependency and shutdown cases see [service acceptance](SERVICE_LAYER_GATE.md) and [Stage 8 closeout](STAGE8_CLOSEOUT.md).
+
 Run `run /serviced.elf` from the recovery shell against an installed image
 containing the runner. The supervisor does not replace the shell or itself act as PID 1.
 By default it starts only when directly run. On an installed guest that already

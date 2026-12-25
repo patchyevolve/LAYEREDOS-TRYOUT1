@@ -101,6 +101,8 @@ int main(void) {
     if (supervised < 0) puts("INIT: supervisor unavailable; remaining as reaper");
     int login = trusted_file("/init.login");
     int console_enabled = login || trusted_file("/init.console");
+    int admin = login && !stopping && trusted_file("/init.sudo")
+                ? start_program("/sudo.elf", "--broker") : -1;
     const char *console_path = login ? "/login-console.elf" : "/session-console.elf";
     int console = console_enabled && !stopping ? start_program((char*)console_path, NULL) : -1;
     if (console_enabled && console < 0) puts("INIT: native console unavailable; use recovery shell");
@@ -121,6 +123,9 @@ int main(void) {
             if (child == supervised) {
                 supervised = -1;
                 printf("INIT: supervisor exited %d; remaining as reaper\n", status);
+            } else if (child == admin) {
+                admin = -1;
+                puts("INIT: package admin service stopped");
             } else if (child == console) {
                 console = -1;
                 login_restart = login && status == 0;
@@ -132,6 +137,7 @@ int main(void) {
         }
         if (!power && __syscall1(SYS_INIT_POWER, OP_POWER_QUERY) > 0) {
             puts("INIT: orderly power request received");
+            if (admin > 0) (void)kill(admin, SIGTERM);
             power = 1;
             int64_t now=elapsed_ns();
             power_deadline=now<0?-1:now+100000000000LL;
@@ -187,7 +193,7 @@ int main(void) {
             }
         }
         if (power) {
-            if (supervised <= 0 && console <= 0) {
+            if (supervised <= 0 && console <= 0 && admin <= 0) {
                 puts("INIT: supervisor and console reaped; syncing for power transition");
                 long rc = __syscall1(SYS_INIT_POWER, OP_POWER_FINISH);
                 if (rc < 0) {

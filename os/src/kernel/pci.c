@@ -42,7 +42,7 @@ void pci_config_write_legacy(uint8_t bus, uint8_t slot, uint8_t func, uint8_t of
 }
 
 /* Map the 4 KB page containing phys (MMIO); returns its virtual address. */
-static uint64_t pci_map_mmio_page(uint64_t phys) {
+uint64_t pci_map_mmio(uint64_t phys) {
     uint64_t virt = PHYS_TO_VIRT(phys & ~0xFFFULL);
     page_entry_t* pte = vmm_walk_pagetable(vmm_get_kernel_pml4(), virt);
     if (!pte) {
@@ -65,7 +65,7 @@ static uint32_t pci_ecam_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t o
                   + ((uint64_t)bus << 20)
                   + ((uint64_t)slot << 15)
                   + ((uint64_t)func << 12);
-    uint64_t virt = pci_map_mmio_page(phys) + (phys & 0xFFF) + (offset & 0xFC);
+    uint64_t virt = pci_map_mmio(phys) + (phys & 0xFFF) + (offset & 0xFC);
     return *(volatile uint32_t*)virt;
 }
 
@@ -74,7 +74,7 @@ static void pci_ecam_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offs
                   + ((uint64_t)bus << 20)
                   + ((uint64_t)slot << 15)
                   + ((uint64_t)func << 12);
-    uint64_t virt = pci_map_mmio_page(phys) + (phys & 0xFFF) + (offset & 0xFC);
+    uint64_t virt = pci_map_mmio(phys) + (phys & 0xFFF) + (offset & 0xFC);
     *(volatile uint32_t*)virt = value;
 }
 
@@ -134,7 +134,7 @@ void pci_enable_bus_mastering(pci_device_t* dev) {
     pci_config_write(dev->bus, dev->slot, dev->func, PCI_COMMAND, cmd);
 }
 
-/* ── MSI / MSI-X ────────────────────────────────────────────────────────── */
+/* MSI / MSI-X */
 
 err_t pci_find_cap(uint8_t bus, uint8_t slot, uint8_t func, uint8_t cap_id, uint8_t* out_offset) {
     /* NOTE: pci_config_read() reads the 4-byte-aligned word below the
@@ -196,7 +196,7 @@ err_t pci_msix_enable(pci_device_t* dev, pci_msix_info_t* info, uint8_t vector) 
      * Programming all entries makes delivery independent of the device's
      * internal cause→vector routing (IVAR etc.). */
     uint64_t tbl_phys = (uint64_t)(dev->bar[info->table_bar] & ~0xF) + info->table_offset;
-    uint64_t tbl_virt = pci_map_mmio_page(tbl_phys) + (tbl_phys & 0xFFF);
+    uint64_t tbl_virt = pci_map_mmio(tbl_phys) + (tbl_phys & 0xFFF);
     volatile uint32_t* tbl = (volatile uint32_t*)tbl_virt;
 
     uint32_t addr = pci_msix_addr();

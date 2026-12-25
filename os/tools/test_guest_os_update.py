@@ -28,6 +28,7 @@ p.add_argument("--a", required=True)
 p.add_argument("--b", required=True)
 p.add_argument("--release",type=int,default=6)
 p.add_argument("--cpus",type=int,choices=(1,16),default=16)
+p.add_argument("--recovery-only", action="store_true", help="image intentionally omits the native console")
 p.add_argument("--resume", action="store_true")
 p.add_argument("--smoke-only", action="store_true")
 p.add_argument("--cap-check-only", action="store_true")
@@ -154,12 +155,12 @@ def ready(g, rev, trial=False, flag=None):
     expect(g, b"ready as PID 1")
     if trial:
         expect(g, b"Native PID 1 confirmed trial; new slot active.")
-    # A stock Stage 8 production boot may launch the native shell. Switch
-    # explicitly to verified guest recovery for administrator commands.
-    choice=g.expect_exact([b"USER> ",b"OS> ",pexpect.TIMEOUT],timeout=10)
-    if choice==0:
+    # The early kernel prompt precedes native console acquisition. Do not
+    # send input until the intended foreground console has taken ownership.
+    if not a.recovery_only:
+        expect(g, b"USER> ", 70)
         g.send(b"recovery\r")
-        expect(g,b"Recovery console restored.")
+        expect(g, b"Recovery console restored.")
         prompt(g)
     for _ in range(3):
         g.send(b"echo UPDATE_PROMPT_READY\r")
@@ -233,8 +234,8 @@ with TLSRepo(a.repo, a.profile / "server.pem", a.profile / "server.key", handler
         assert before[0][1:3] == (0, STABLE) and before[1] == a.release
         with guest(server, "unauthorized-launch") as g:
             ready(g, a.a)
-            g.send(b"ln -s /os-update.elf /update-copy.elf\r")
-            prompt(g)
+            command(g, b"ln -s /os-update.elf /update-copy.elf", b"ln: '/update-copy.elf' -> '/os-update.elf'")
+            command(g, b"readlink /update-copy.elf", b"/os-update.elf")
             command(g, b"run /update-copy.elf " + pin,
                     b"slot staging refused (status=-1)", 180)
             assert snapshot() == before
@@ -312,9 +313,12 @@ with TLSRepo(a.repo, a.profile / "server.pem", a.profile / "server.key", handler
         # The old installer still has the stale client on disk. The same
         # file fetched through an alternate name never receives staging
         # authority: only the current boot-slot client does.
-        g.send(b"ln -s /os-update.elf /stale-update.elf\r")
-        prompt(g)
+        before = snapshot()
+        command(g, b"ln -s /os-update.elf /stale-update.elf", b"ln: '/stale-update.elf' -> '/os-update.elf'")
+        command(g, b"readlink /stale-update.elf", b"/os-update.elf")
         command(g, b"run /stale-update.elf " + pin, b"slot staging refused (status=-1)")
+        assert snapshot() == before
+        print("PASS mutable old verifier executed but received no staging authority", flush=True)
         check_files(g)
         power(g)
     assert b"[UPDATE] Using updater from the signed boot slot" in (a.work / "cold.log").read_bytes()

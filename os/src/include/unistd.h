@@ -1,6 +1,7 @@
 #ifndef _UNISTD_H
 #define _UNISTD_H
 
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -89,7 +90,7 @@ extern void (*signal(int sig, void (*handler)(int)))(int);
 /* Threading */
 extern pid_t clone(int (*fn)(void*), void* stack, int flags, void* arg);
 
-/* ---- Security / Capabilities ---- */
+/* Security / Capabilities */
 
 #define AUDIT_DATA_LEN 48
 
@@ -104,7 +105,7 @@ extern int capget(unsigned long pid, unsigned long* caps);
 extern int capset(unsigned long caps);
 extern int audit_read(audit_entry_t* buf, unsigned long count);
 
-/* ---- UID/GID ---- */
+/* UID/GID */
 extern uid_t getuid(void);
 extern uid_t geteuid(void);
 extern gid_t getgid(void);
@@ -113,29 +114,29 @@ extern int setuid(uid_t uid);
 extern int setgid(gid_t gid);
 extern int console_enter_user(uid_t uid, gid_t gid);
 
-/* ---- Random ---- */
+/* Random */
 extern ssize_t getrandom(void* buf, size_t count, unsigned int flags);
 
-/* ---- Syscall filter ---- */
+/* Syscall filter */
 extern int set_syscall_filter(const unsigned long long* masks, size_t count);
 
-/* ---- Socketpair (AF_UNIX only) ---- */
+/* Socketpair (AF_UNIX only) */
 extern int socketpair(int domain, int type, int protocol, int sv[2]);
 
-/* ── ucred structure for SO_PEERCRED ── */
+/* SO_PEERCRED wire format is independent of libc's widened scalar types. */
 struct ucred {
-    uid_t uid;
-    gid_t gid;
-    pid_t pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t pid;
 };
 
-/* ---- prctl ---- */
+/* prctl */
 #define PR_SET_NO_NEW_PRIVS 0
 #define PR_GET_NO_NEW_PRIVS 1
 extern int prctl(int option, unsigned long arg2, unsigned long arg3,
                  unsigned long arg4, unsigned long arg5);
 
-/* ---- netconfig (IP/route/ARP configuration syscall) ---- */
+/* netconfig (IP/route/ARP configuration syscall) */
 #define NETCONFIG_SET_IPV4       1
 #define NETCONFIG_ADD_ROUTE_V4   2
 #define NETCONFIG_DEL_ROUTE_V4   3
@@ -161,17 +162,17 @@ typedef struct {
 extern int netconfig(netconfig_req_t* req);
 extern int veth_move(int pair_idx, int end_sel);
 
-/* ---- Network namespace ---- */
+/* Network namespace */
 #define CLONE_NEWNET  0x40000000
 extern int unshare(int flags);
 extern int veth_pair(netconfig_req_t* req);
 
-/* ---- Secure boot ---- */
+/* Secure boot */
 #define SECURE_BOOT_ENABLE  0  /* cmd for secure_boot(): enable/disable enforcement */
 #define SECURE_BOOT_QUERY   1  /* cmd for secure_boot(): query current state */
 extern int secure_boot(int cmd, unsigned long arg);
 
-/* ---- Extra POSIX syscalls ---- */
+/* Extra POSIX syscalls */
 extern int chmod(const char* path, unsigned int mode);
 extern int link(const char* target, const char* linkpath);
 extern int symlink(const char* target, const char* linkpath);
@@ -194,7 +195,7 @@ extern int uname(struct utsname* buf);
 extern void sync(void);
 extern int fsync(int fd);
 
-/* ---- futex ---- */
+/* futex */
 #define FUTEX_WAIT      0
 #define FUTEX_WAKE      1
 #define FUTEX_REQUEUE   3
@@ -203,7 +204,7 @@ extern long futex(int* uaddr, int op, int val,
                   const struct timespec* timeout,
                   int* uaddr2, int val3);
 
-/* ---- epoll ---- */
+/* epoll */
 #define EPOLL_CTL_ADD 1
 #define EPOLL_CTL_MOD 2
 #define EPOLL_CTL_DEL 3

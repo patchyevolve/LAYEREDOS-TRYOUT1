@@ -258,7 +258,7 @@ int acpi_parse_madt(void) {
     return -1;
 }
 
-/* ---- NUMA Support (SRAT/SLIT) ---- */
+/* NUMA Support (SRAT/SLIT) */
 
 /* Initialize NUMA structures */
 static void numa_init_globals(void) {
@@ -678,7 +678,7 @@ uint64_t acpi_hpet_address(void) {
     return 0;
 }
 
-/* ---- PCIe ECAM (MCFG) ---- */
+/* PCIe ECAM (MCFG) */
 
 uint64_t mcfg_base_addr = 0;
 int mcfg_segment = 0;

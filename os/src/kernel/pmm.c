@@ -47,9 +47,9 @@ static uint64_t      cpu_cache[MAX_CPUS][PMM_PERCPU_CACHE_SIZE];
 static int           cpu_cache_count[MAX_CPUS];
 static spinlock_t    cpu_cache_lock[MAX_CPUS];
 
-/* ------------------------------------------------------------------ */
+
 /*  OOM handling                                                      */
-/* ------------------------------------------------------------------ */
+
 static uint32_t failed_request_pages;
 
 static void pmm_pressure_worker(void* actor) {
@@ -75,9 +75,9 @@ static void pmm_report_oom(uint32_t pages) {
         __atomic_store_n(&oom_scheduled, 0, __ATOMIC_RELEASE);
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Bitmap helpers                                                    */
-/* ------------------------------------------------------------------ */
+
 static void bitmap_set(uint64_t page_idx) {
     used_bitmap[page_idx / 8] |= (1 << (page_idx % 8));
 }
@@ -107,9 +107,9 @@ static void owner_set(uint64_t idx, uint64_t owner) {
     }
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Per-CPU cache helpers                                             */
-/* ------------------------------------------------------------------ */
+
 static int current_cpu(void) {
     return smp_cpu_id();
 }
@@ -413,9 +413,9 @@ static int cache_steal(int victim_cpu) {
     return room;
 }
 
-/* ------------------------------------------------------------------ */
+
 /*  Public API                                                        */
-/* ------------------------------------------------------------------ */
+
 uint64_t pmm_total_pages(void) { return total_page_count; }
 
 uint64_t pmm_free_pages_count(void) {
@@ -798,9 +798,9 @@ void pmm_free_pages(uint64_t phys_addr, uint32_t count) {
 
 
 
-/* ------------------------------------------------------------------ */
+
 /*  Initialisation                                                    */
-/* ------------------------------------------------------------------ */
+
 static void add_region_to_free_list(uint64_t start, uint64_t end) {
     if (start >= end) return;
     uint64_t s = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);

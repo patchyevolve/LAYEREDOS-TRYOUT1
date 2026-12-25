@@ -1,5 +1,7 @@
 # Networking development ISO
 
+This guide covers the VM networking profile and native HTTPS client. It is not the general boot guide. For an installed guest start at [Secure Boot](UEFI_SECURE_BOOT.md); use [Verification](VERIFICATION.md) for the exact profiles that passed.
+
 The qualification profile is QEMU TCG, q35, UEFI, NVMe, 512 MiB, with one and
 two virtual CPUs. Use a new virtual disk. The HTTPS tests use a trusted host
 RTC in UTC and a CPU profile that exposes RDRAND (`qemu64,+rdrand`). HTTPS fails

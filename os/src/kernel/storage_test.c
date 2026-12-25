@@ -10,9 +10,9 @@
 #define TEST_PASS 0
 #define TEST_FAIL 1
 
-/* -----------------------------------------------------------------
+/*
  * Fake block device backed by a static buffer (128 KB = 256 blocks)
- * ----------------------------------------------------------------- */
+ **/
 #define TEST_NDISK_BLOCKS 256
 static uint8_t test_disk[BLOCK_SIZE * TEST_NDISK_BLOCKS];
 static block_dev_t test_bdev;
@@ -42,13 +42,13 @@ static void test_bdev_init(void) {
     kmemset(test_disk, 0, sizeof(test_disk));
 }
 
-/* ============================================================
+/*
  * Test 1: Block cache basic read/write roundtrip
  *
  * Writes a known pattern through the block cache, reads it
  * back, verifies data integrity. Tests the LRU eviction path
  * by writing more blocks than the cache size.
- * ============================================================ */
+ **/
 static int test_block_cache_basic(void) {
     uint8_t wbuf[BLOCK_SIZE];
     uint8_t rbuf[BLOCK_SIZE];
@@ -80,13 +80,13 @@ static int test_block_cache_basic(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 2: Block cache write-back persistence
  *
  * Writes data, calls block_sync() to force write-back, then
  * checks the underlying device has the data. Verifies the
  * write-back cache actually flushed.
- * ============================================================ */
+ **/
 static int test_block_cache_writeback(void) {
     uint8_t pattern[BLOCK_SIZE];
     uint8_t raw[BLOCK_SIZE];
@@ -120,12 +120,12 @@ static int test_block_cache_writeback(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 3: Block registration rejects non-512 block_size
  *
  * Verifies block_register() refuses devices whose block_size
  * does not match BLOCK_SIZE.
- * ============================================================ */
+ **/
 static int test_block_register_reject(void) {
     block_dev_t bad;
     kmemset(&bad, 0, sizeof(bad));
@@ -145,12 +145,12 @@ static int test_block_register_reject(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 4: Swap alloc/free cycle
  *
  * Allocates a swap slot, verifies used_slots > 0, frees it,
  * verifies used_slots back to 0.
- * ============================================================ */
+ **/
 static int test_swap_alloc_free(void) {
     int used_before = swap_used_slots();
     if (used_before != 0) {
@@ -181,12 +181,12 @@ static int test_swap_alloc_free(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 5: Swap out/in roundtrip
  *
  * Writes known data via swap_out, reads it back via swap_in,
  * verifies data matches. Uses a physical page.
- * ============================================================ */
+ **/
 static int test_swap_out_in(void) {
     uint64_t phys = pmm_alloc_page();
     if (!phys) {
@@ -238,7 +238,7 @@ static int test_swap_out_in(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 6: Journal init + empty recovery
  *
  * Initialises a journal on the test block device, then
@@ -246,7 +246,7 @@ static int test_swap_out_in(void) {
  *
  * Note: Journal uses direct bdev->read/bdev->write (bypasses
  * cache), so flush the cache before any journal test.
- * ============================================================ */
+ **/
 static int test_journal_init(void) {
     block_sync_dev(&test_bdev);
     err_t e = journal_init(&test_bdev, 0);
@@ -270,13 +270,13 @@ static int test_journal_init(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 7: Journal log + commit + recover
  *
  * Logs a data entry to a target block, commits the
  * transaction, then recovers. Verifies the committed data
  * was replayed to the target block.
- * ============================================================ */
+ **/
 static int test_journal_log_commit(void) {
     uint32_t seq;
     uint8_t ref[BLOCK_SIZE];
@@ -338,9 +338,9 @@ static int test_journal_log_commit(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 9: Journal multi-txn — three sequential transactions
- * ============================================================ */
+ **/
 static int test_journal_multi_txn(void) {
     uint8_t ref[BLOCK_SIZE];
     uint8_t actual[BLOCK_SIZE];
@@ -384,9 +384,9 @@ static int test_journal_multi_txn(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 10: Journal full + checkpoint
- * ============================================================ */
+ **/
 static int test_journal_full(void) {
     uint8_t ref[BLOCK_SIZE];
     uint8_t actual[BLOCK_SIZE];
@@ -451,7 +451,7 @@ static int test_journal_full(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 11: Journal checkpoint replays committed data
  *
  * Regression test for the crash-consistency gap: journal_checkpoint()
@@ -460,7 +460,7 @@ static int test_journal_full(void) {
  * committed metadata that only existed in the journal (or the write-back
  * cache). Checkpoint must replay the full 512-byte copies to their
  * target blocks and flush them before freeing journal space.
- * ============================================================ */
+ **/
 static int test_journal_checkpoint_replay(void) {
     uint8_t ref[BLOCK_SIZE];
     uint8_t actual[BLOCK_SIZE];
@@ -536,12 +536,12 @@ static int test_journal_checkpoint_replay(void) {
     return TEST_PASS;
 }
 
-/* ============================================================
+/*
  * Test 8: Snapshot take + info
  *
  * Takes a snapshot of the test block device, verifies the
  * info matches expected block count, then frees it.
- * ============================================================ */
+ **/
 static int test_snapshot_take_info(void) {
     /* Write identifiable data so blocks have known content */
     uint8_t wbuf[BLOCK_SIZE];

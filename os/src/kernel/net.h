@@ -155,7 +155,7 @@ typedef struct socket {
     socklen_t    udp_conn_addrlen;
 } socket_t;
 
-/* ---- Socket API (called by syscalls, wraps transport layer) ---- */
+/* Socket API (called by syscalls, wraps transport layer) */
 socket_t* socket_alloc(int family, int type, int protocol);
 void      socket_retain(socket_t* s);
 void      socket_release(socket_t* s);

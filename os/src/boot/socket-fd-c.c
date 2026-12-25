@@ -92,6 +92,60 @@ static int named(void) {
     return 0;
 }
 
+static int named_peer_ids(void) {
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    strcpy(address.sun_path,"/disposable-peer-identity");
+    int listener=socket(AF_UNIX,SOCK_STREAM,0);
+    if (listener<0 || bind(listener,(struct sockaddr*)&address,sizeof address) ||
+        listen(listener,2)) return 61;
+    pid_t server=getpid();
+    uid_t uid=geteuid();
+    gid_t gid=getegid();
+    unsigned long caps=0;
+    if (capget(server,&caps)) return 62;
+    /* The installed diagnostic console has no CAP_SYS_SETUID, even at UID 0.
+     * Test that policy rather than treating identity-change denial as an IPC failure.
+     * An authorized owner-to-admin connection is separately exercised by sudo tests. */
+    const int can_change=!uid && !gid && (caps & (1UL<<5));
+    const uid_t child_uid=can_change?1001:uid;
+    const gid_t child_gid=can_change?1002:gid;
+    pid_t child=fork();
+    if (child<0) return 62;
+    if (!child) {
+        if (close(listener)) _exit(63);
+        if (can_change) {
+            if (setgid(child_gid) || setuid(child_uid)) _exit(63);
+        } else if (!uid && !gid) {
+            if (!setgid(1002) || errno!=EPERM || !setuid(1001) || errno!=EPERM)
+                _exit(63);
+        }
+        if (geteuid()!=child_uid || getegid()!=child_gid) _exit(63);
+        int client=socket(AF_UNIX,SOCK_STREAM,0);
+        struct ucred peer={0};
+        socklen_t size=sizeof peer;
+        if (client<0 || connect(client,(struct sockaddr*)&address,sizeof address) ||
+            getsockopt(client,SOL_SOCKET,SO_PEERCRED,&peer,&size) || size!=sizeof peer ||
+            peer.pid!=(uint64_t)server || peer.uid!=(uint32_t)uid || peer.gid!=(uint32_t)gid || close(client)) _exit(64);
+        _exit(0);
+    }
+    int connection=accept(listener,NULL,NULL),status=-1;
+    struct ucred peer={0};
+    socklen_t size=sizeof peer;
+    int valid=connection>=0 && !getsockopt(connection,SOL_SOCKET,SO_PEERCRED,&peer,&size) &&
+              size==sizeof peer && peer.pid==(uint64_t)child && peer.uid==(uint32_t)child_uid &&
+              peer.gid==(uint32_t)child_gid;
+    if (connection>=0) (void)close(connection);
+    (void)close(listener);
+    if (waitpid(child,&status,0)!=child || status || !valid) {
+        printf("named peer status=%d valid=%d uid=%u gid=%u pid=%llu\n",
+               status,valid,peer.uid,peer.gid,(unsigned long long)peer.pid);
+        return 65;
+    }
+    puts(can_change?"NAMED PEER PASS: distinct endpoint credentials":
+                     "NAMED PEER PASS: both endpoint identities; unauthorized change refused when applicable");
+    return 0;
+}
+
 static int ready_wrap(void) {
     static unsigned char want[4096],have[4096];
     int sockets[2],on=1;
@@ -144,6 +198,7 @@ int main(void) {
     if (!result) result=inherit();
     if (!result) result=isolation();
     if (!result) result=named();
+    if (!result) result=named_peer_ids();
     if (!result) result=ready_wrap();
     if (result) printf("SOCKET FD FAIL %d\n",result);
     else puts("SOCKET FD PASS: dup, inheritance, exit, isolation, proc and epoll identity");

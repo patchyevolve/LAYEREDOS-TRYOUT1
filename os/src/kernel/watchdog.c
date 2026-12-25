@@ -179,7 +179,7 @@ void watchdog_timer_handler(int_frame_t* frame, void* data) {
     }
 }
 
-/* ============================================================
+/*
  * NMI lockup detector
  *
  * Uses a per-CPU NMI count that is incremented whenever the CPU
@@ -188,7 +188,7 @@ void watchdog_timer_handler(int_frame_t* frame, void* data) {
  * the interrupted RIP/RSP and detects when a CPU has not moved
  * for several consecutive NMI samples — indicating a hard lockup
  * (interrupts disabled, stuck in a tight loop, etc.).
- * ============================================================ */
+ **/
 
 /* Interval in timer ticks between NMI broadcasts */
 #define WDT_NMI_INTERVAL_TICKS  10       /* every 10ms at 1000 Hz */

@@ -1,5 +1,5 @@
 # OPERtur/TRY1 OS Build System
-# ============================
+
 
 TOOLCHAIN_PREFIX ?=
 CC  = $(TOOLCHAIN_PREFIX)gcc
@@ -80,12 +80,6 @@ BUILD_DIR = build
 # ---- Kernel sources (exclude user programs and user library) ----
 KERNEL_C_SRCS = $(filter-out $(SRC_DIR)/kernel/net_test.c $(SRC_DIR)/kernel/storage_test.c $(SRC_DIR)/kernel/kernel_test.c $(SRC_DIR)/kernel/sfs_test.c $(SRC_DIR)/kernel/process_test.c $(SRC_DIR)/kernel/security_test.c, $(wildcard $(SRC_DIR)/kernel/*.c)) \
                 $(wildcard $(SRC_DIR)/lib/*.c)
-# The tracked xHCI driver is dormant without the local USB bring-up tree.
-# Keep it enabled in that tree, but do not require its untracked helpers
-# to build a normal Git checkout.
-ifeq ($(wildcard $(SRC_DIR)/kernel/usb_hid.c),)
-KERNEL_C_SRCS := $(filter-out $(SRC_DIR)/kernel/xhci.c,$(KERNEL_C_SRCS))
-endif
 ifeq ($(ENABLE_NET_TEST),1)
 KERNEL_C_SRCS += $(SRC_DIR)/kernel/net_test.c
 endif
@@ -159,9 +153,9 @@ $(BUILD_CONFIG_FILE): FORCE_COMPILE_CONFIG tools/stamp_compile_config.py
 	@mkdir -p "$(@D)"
 	@python3 tools/stamp_compile_config.py "$@"
 
-# ============================================================
+
 # Generic pattern rules (applies to kernel AND boot .S / kernel-only .c)
-# ============================================================
+
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
@@ -182,9 +176,9 @@ $(BUILD_DIR)/boot/%-c.o: $(SRC_DIR)/boot/%-c.c Makefile $(BUILD_CONFIG_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(INCLUDES) $(WARNINGS) $(OPT_FLAGS) $(DEPFLAGS) -c $< -o $@
 
-# ============================================================
+
 # libc (user-space library)
-# ============================================================
+
 
 # Compile libc .c files
 $(BUILD_DIR)/lib/libuser/%.o: $(SRC_DIR)/lib/libuser/%.c Makefile $(BUILD_CONFIG_FILE)
@@ -203,9 +197,9 @@ $(LIBC_A): $(LIBC_OBJS)
 
 libc: $(LIBC_A)
 
-# ============================================================
+
 # libtls (user-space TLS library)
-# ============================================================
+
 LIBSRC_LIBTLS = $(SRC_DIR)/libtls
 LTLSSRCS = $(wildcard $(LIBSRC_LIBTLS)/*.c)
 LTLSOBJS = $(patsubst $(LIBSRC_LIBTLS)/%.c, $(BUILD_DIR)/libtls/%.o, $(LTLSSRCS))
@@ -221,9 +215,9 @@ $(LTLSA): $(LTLSOBJS)
 
 libtls: $(LTLSA)
 
-# ============================================================
+
 # User ELF programs
-# ============================================================
+
 
 # Link user programs as PIE (ET_DYN) so kernel applies ASLR
 # Assembly-only programs (no libc) — static PIE, no interpreter:
@@ -241,9 +235,9 @@ $(BUILD_DIR)/%_embedded.o: $(BUILD_DIR)/%.elf
 	$(OBJCOPY) --input-target=binary --output-target=elf64-x86-64 \
 		--rename-section .data=.rodata $< $@
 
-# ============================================================
+
 # Kernel link
-# ============================================================
+
 
 # Generate secure boot hash table from all known-good ELF binaries
 $(SECURE_BOOT_HASHES_C): $(SECURE_BOOT_ELFS) scripts/gen_secure_boot_hashes.py
@@ -281,9 +275,9 @@ $(ROOT_SFS): $(SECURE_BOOT_ELFS) tools/mksfs.py tools/version_info.py $(VERSION_
 	@python3 tools/mksfs.py
 	@echo "[SFS] Root filesystem: $(ROOT_SFS)"
 
-# ============================================================
+
 # Convenience targets
-# ============================================================
+
 
 run: clean all
 	$(QEMU) -kernel $(KERNEL_ELF) -nographic \
@@ -378,9 +372,9 @@ size: $(KERNEL_ELF)
 	@echo ""
 	@echo "Total ELF size: $$(wc -c < $(KERNEL_ELF)) bytes"
 
-# ============================================================
+
 # Dynamic linker & shared library
-# ============================================================
+
 
 # Position-independent CFLAGS for shared objects (USER_CFLAGS already has -fPIC)
 SO_CFLAGS = $(USER_CFLAGS)
@@ -562,6 +556,16 @@ test-all:
 		-m 512M -no-reboot -no-shutdown \
 		-nic none -device e1000 > /tmp/qemu_test_all.txt 2>&1 || true
 	@grep -a 'PASS\|FAIL\|Results:' /tmp/qemu_test_all.txt || true
+
+test-xhci:
+	$(MAKE) clean >/dev/null 2>&1
+	$(MAKE) ENABLE_KERNEL_TEST=1 all
+	@echo "Running xHCI tests (q35 + usb-kbd on xhci bus)..."
+	@timeout 120 $(QEMU) -machine q35 -kernel $(KERNEL_ELF) -nographic \
+		-m 512M -no-reboot -no-shutdown \
+		-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
+		-nic none -device e1000 > /tmp/qemu_test_xhci.txt 2>&1 || true
+	@grep -a 'test_xhci_basic\|xHCI\|Results:' /tmp/qemu_test_xhci.txt || true
 
 test-net-2qemu: all
 	@QEMU="$(QEMU)" chmod +x test-2qemu.sh; \
